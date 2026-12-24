@@ -1,0 +1,3340 @@
+// ==UserScript==
+// @name         RagnaIdle — Otimizador Local
+// @namespace    ragnaidle-otimizador
+// @version      0.1.0
+// @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
+// @match        https://www.ragnaidle.com.br/play*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function rioMain() {
+  'use strict';
+
+  if (typeof window.__rioHotReloadTeardown === 'function') {
+    try { window.__rioHotReloadTeardown('reinit'); } catch (_) { /* ignore */ }
+  }
+
+  // ------------------------------------------------------------ Core Constants
+  const VERSION = '0.1.0';
+  const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
+  const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
+  const HOST_SOURCE = 'rio';
+  const HOST_EXPECTED_SOURCE = 'rio_host';
+  const GAME_ORIGIN = 'https://www.ragnaidle.com.br';
+  const PARTY_SIZE = 4;
+  const MAX_ROSTER = 16;
+  const INVENTORY_CHUNK_SIZE = 256;
+  const INVENTORY_BUDGET_MS = 8;
+  const QUARTET_CACHE_LIMIT = 32;
+  const CALIBRATION_MAX_SAMPLES = 30;
+
+  const STORAGE_KEYS = {
+    lang: 'rio.lang',
+    panelOpen: 'rio.panelOpen',
+    panelPos: 'rio.panelPos',
+    activeTab: 'rio.activeTab',
+    driftLog: 'rio.driftLog',
+    actionHistory: 'rio.actionHistory',
+    profileConfigPrefix: 'rio.profileConfig::',
+  };
+
+  const RING_LIMITS = {
+    errors: 40,
+    drift: 40,
+    history: 50,
+    calibration: 30,
+  };
+
+  const CANONICAL_EQUIP_SLOTS = [
+    'rightHand',
+    'leftHand',
+    'armor',
+    'garment',
+    'shoes',
+    'headTop',
+    'headMid',
+    'headLow',
+    'acc1',
+    'acc2',
+  ];
+
+  // 16 distinct RagnaIdle classes catalog (zero names/bosses/formulas from other games).
+  const RAGNAIDLE_CLASSES = [
+    { id: 'rune_knight', pt: 'Cavaleiro Runico', en: 'Rune Knight', defaultRole: 'tank', aliases: ['rune knight', 'cavaleiro runico', 'knight', 'lord knight', 'rk'] },
+    { id: 'royal_guard', pt: 'Guardiao Real', en: 'Royal Guard', defaultRole: 'tank', aliases: ['royal guard', 'guardiao real', 'crusader', 'paladin', 'rg'] },
+    { id: 'arch_bishop', pt: 'Arcebispo', en: 'Arch Bishop', defaultRole: 'support', aliases: ['arch bishop', 'arcebispo', 'priest', 'high priest', 'ab'] },
+    { id: 'sura', pt: 'Shura', en: 'Sura', defaultRole: 'tank', aliases: ['sura', 'shura', 'monk', 'champion'] },
+    { id: 'warlock', pt: 'Arcano', en: 'Warlock', defaultRole: 'dps', aliases: ['warlock', 'arcano', 'wizard', 'high wizard', 'wl'] },
+    { id: 'sorcerer', pt: 'Feiticeiro', en: 'Sorcerer', defaultRole: 'support', aliases: ['sorcerer', 'feiticeiro', 'sage', 'professor'] },
+    { id: 'ranger', pt: 'Sentinela', en: 'Ranger', defaultRole: 'dps', aliases: ['ranger', 'sentinela', 'hunter', 'sniper'] },
+    { id: 'minstrel_wanderer', pt: 'Trovador / Musa', en: 'Minstrel / Wanderer', defaultRole: 'support', aliases: ['minstrel', 'wanderer', 'trovador', 'musa', 'bard', 'dancer'] },
+    { id: 'guillotine_cross', pt: 'Sicario', en: 'Guillotine Cross', defaultRole: 'dps', aliases: ['guillotine cross', 'sicario', 'assassin', 'sinx', 'gx'] },
+    { id: 'shadow_chaser', pt: 'Renegado', en: 'Shadow Chaser', defaultRole: 'flex', aliases: ['shadow chaser', 'renegado', 'rogue', 'stalker', 'sc'] },
+    { id: 'mechanic', pt: 'Mecanico', en: 'Mechanic', defaultRole: 'flex', aliases: ['mechanic', 'mecanico', 'blacksmith', 'mastersmith'] },
+    { id: 'geneticist', pt: 'Bioquimico', en: 'Geneticist', defaultRole: 'flex', aliases: ['geneticist', 'bioquimico', 'alchemist', 'creator'] },
+    { id: 'rebellion', pt: 'Justiceiro', en: 'Rebellion', defaultRole: 'dps', aliases: ['rebellion', 'justiceiro', 'gunslinger'] },
+    { id: 'kagerou_oboro', pt: 'Ninja (Kagerou/Oboro)', en: 'Ninja (Kagerou/Oboro)', defaultRole: 'dps', aliases: ['kagerou', 'oboro', 'ninja'] },
+    { id: 'star_emperor', pt: 'Mestre Taekwon', en: 'Star Emperor', defaultRole: 'dps', aliases: ['star emperor', 'taekwon', 'star gladiator'] },
+    { id: 'soul_reaper', pt: 'Espiritualista', en: 'Soul Reaper', defaultRole: 'support', aliases: ['soul reaper', 'espiritualista', 'soul linker'] },
+  ];
+
+  // ------------------------------------------------------- Centralized BALANCE_CONFIG
+  const BALANCE_CONFIG = {
+    version: '2.0-ragnaidle-local',
+    defaultPreset: 'balanced',
+    defaultMode: 'covil',
+    equipSlots: CANONICAL_EQUIP_SLOTS.slice(),
+    slotWeights: {
+      rightHand: 1.35,
+      leftHand: 1.05,
+      armor: 1.10,
+      garment: 0.90,
+      shoes: 0.90,
+      headTop: 1.00,
+      headMid: 0.72,
+      headLow: 0.60,
+      acc1: 0.95,
+      acc2: 0.95,
+    },
+    slotAliases: {
+      righthand: 'rightHand',
+      right_hand: 'rightHand',
+      weapon: 'rightHand',
+      mainhand: 'rightHand',
+      main_hand: 'rightHand',
+      lefthand: 'leftHand',
+      left_hand: 'leftHand',
+      offhand: 'leftHand',
+      off_hand: 'leftHand',
+      shield: 'leftHand',
+      armor: 'armor',
+      body: 'armor',
+      chest: 'armor',
+      garment: 'garment',
+      cloak: 'garment',
+      mantle: 'garment',
+      cape: 'garment',
+      robe: 'garment',
+      shoes: 'shoes',
+      boots: 'shoes',
+      foot: 'shoes',
+      footwear: 'shoes',
+      headtop: 'headTop',
+      head_top: 'headTop',
+      helm: 'headTop',
+      helmet: 'headTop',
+      hat: 'headTop',
+      headmid: 'headMid',
+      head_mid: 'headMid',
+      middle: 'headMid',
+      headlow: 'headLow',
+      head_low: 'headLow',
+      lower: 'headLow',
+      acc1: 'acc1',
+      acc_1: 'acc1',
+      accessory1: 'acc1',
+      accessory_1: 'acc1',
+      ring1: 'acc1',
+      acc2: 'acc2',
+      acc_2: 'acc2',
+      accessory2: 'acc2',
+      accessory_2: 'acc2',
+      ring2: 'acc2',
+    },
+    caps: {
+      crit: 100,
+      aspd: 193,
+      flee: 450,
+      dmgRed: 0.80,
+      cdr: 0.50,
+    },
+    hysteresis: {
+      minDeltaThreshold: 0.025, // 2.5% minimum relative improvement to avoid micro-swap churn
+      minAbsNetGainPerHour: 250,
+    },
+    protections: {
+      hardVetoMatFav: true,
+      defaultMinRefineProtect: 7,
+      protectAegis: true,
+      quarantineUnidentified: true,
+    },
+    presets: {
+      dps: {
+        combatWeight: 1.45,
+        survivalWeight: 0.70,
+        zenyWeight: 0.65,
+        expWeight: 0.85,
+        dropWeight: 0.75,
+        potionBias: 1.15,
+      },
+      farm: {
+        combatWeight: 0.90,
+        survivalWeight: 0.90,
+        zenyWeight: 1.60,
+        expWeight: 1.25,
+        dropWeight: 1.50,
+        potionBias: 0.90,
+      },
+      balanced: {
+        combatWeight: 1.05,
+        survivalWeight: 1.00,
+        zenyWeight: 1.05,
+        expWeight: 1.05,
+        dropWeight: 1.05,
+        potionBias: 1.00,
+      },
+    },
+    roleWeights: {
+      tank: {
+        atk: 0.55, matk: 0.15, def: 2.50, mdef: 2.10, hp: 0.16, sp: 0.04,
+        crit: 0.45, critDmg: 0.50, aspd: 0.75, flee: 1.25, hit: 0.60,
+        str: 1.10, agi: 0.90, vit: 3.90, int: 0.60, dex: 0.85, luk: 0.50,
+        refinePerLevel: 6.2, cardValue: 22, gemValue: 14,
+        zenyBonus: 95, expBonus: 65, dropBonus: 90,
+      },
+      support: {
+        atk: 0.25, matk: 1.25, def: 1.20, mdef: 1.40, hp: 0.10, sp: 0.18,
+        crit: 0.30, critDmg: 0.30, aspd: 0.70, flee: 0.85, hit: 0.35,
+        str: 0.25, agi: 0.80, vit: 2.30, int: 3.20, dex: 2.00, luk: 0.85,
+        refinePerLevel: 4.5, cardValue: 20, gemValue: 14,
+        zenyBonus: 110, expBonus: 90, dropBonus: 100,
+      },
+      dps: {
+        atk: 1.45, matk: 0.35, def: 0.35, mdef: 0.30, hp: 0.03, sp: 0.03,
+        crit: 2.30, critDmg: 2.65, aspd: 2.35, flee: 0.45, hit: 1.00,
+        str: 3.15, agi: 1.80, vit: 0.60, int: 0.80, dex: 2.15, luk: 1.45,
+        refinePerLevel: 5.0, cardValue: 24, gemValue: 16,
+        zenyBonus: 120, expBonus: 85, dropBonus: 115,
+      },
+      flex: {
+        atk: 1.05, matk: 1.05, def: 0.90, mdef: 0.90, hp: 0.07, sp: 0.07,
+        crit: 1.35, critDmg: 1.45, aspd: 1.40, flee: 0.80, hit: 0.80,
+        str: 1.80, agi: 1.30, vit: 1.50, int: 1.80, dex: 1.55, luk: 1.10,
+        refinePerLevel: 4.8, cardValue: 21, gemValue: 14,
+        zenyBonus: 125, expBonus: 100, dropBonus: 120,
+      },
+    },
+    ascensionWeights: {
+      rcPrefixBonus: 16,
+      szPrefixBonus: 14,
+      lethal: 26,
+      slayer: 24,
+      bulwark: 22,
+      endure: 20,
+      greed: 28,
+      fortune: 26,
+    },
+    pairSynergy: {
+      sameSetBonus: 32,
+      dualStatBonus: 14,
+      overcapPenalty: 0.45,
+    },
+    modes: {
+      torre: {
+        labelPt: 'Torre',
+        labelEn: 'Tower',
+        baseFloorThreat: 180,
+        threatPerFloor: 32,
+        survivalWeight: 1.35,
+        clearSpeedWeight: 1.05,
+        wipePenaltyWeight: 1.80,
+      },
+      wb: {
+        labelPt: 'WB / Boss de Cla',
+        labelEn: 'WB / Guild Boss',
+        burstWeight: 1.30,
+        sustainedWeight: 1.25,
+        ascensionBonusWeight: 1.45,
+        supportUptimeBonus: 1.22,
+      },
+      covil: {
+        labelPt: 'Covil',
+        labelEn: 'Lair',
+        baseKillsPerHour: 190,
+        scoreToKillsFactor: 0.42,
+        zenyPerKill: 130,
+        expValuePerKill: 45,
+        materialValuePerKill: 75,
+        potionCostPerHour: 3600,
+        afkCompraCostPerHour: 2100,
+      },
+      abismo: {
+        labelPt: 'Abismo',
+        labelEn: 'Abyss',
+        baseDepthThreat: 260,
+        threatPerDepth: 48,
+        mitigationWeight: 1.40,
+        sustainedDpsWeight: 1.15,
+        depthPenaltyPerLevel: 0.015,
+        wipePenaltyWeight: 2.00,
+      },
+    },
+  };
+
+  // ------------------------------------------------------- Bounded Ring Buffer
+  function createRingBuffer(maxSize, initialItems) {
+    const cap = Math.max(1, Number(maxSize) || 32);
+    const items = Array.isArray(initialItems) ? initialItems.slice(-cap) : [];
+    return {
+      push(entry) {
+        items.push(entry);
+        while (items.length > cap) items.shift();
+      },
+      getAll() {
+        return items.slice();
+      },
+      clear() {
+        items.length = 0;
+      },
+      size() {
+        return items.length;
+      },
+      capacity() {
+        return cap;
+      },
+    };
+  }
+
+  // --------------------------------------------------------- Lifecycle & Utils
+  const ACTIVE_INTERVALS = new Set();
+  const ACTIVE_TIMEOUTS = new Set();
+  const CLEANUP_FNS = [];
+
+  function lsGet(key, fallback) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (raw === null || raw === undefined) return fallback;
+      return JSON.parse(raw);
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function lsSet(key, value) {
+    try {
+      // Hard read-only boundary: NEVER write to the game's save keys.
+      if (String(key || '').startsWith(SAVE_PREFIX)) return false;
+      window.localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const ERROR_RING = createRingBuffer(RING_LIMITS.errors);
+  const DRIFT_RING = createRingBuffer(RING_LIMITS.drift, lsGet(STORAGE_KEYS.driftLog, []));
+  const ACTION_HISTORY_RING = createRingBuffer(RING_LIMITS.history, lsGet(STORAGE_KEYS.actionHistory, []));
+
+  function recordError(section, err, extra) {
+    // Strictly isolated: never calls console.error or leaks to game Sentry.
+    const msg = err && err.message ? String(err.message) : String(err || 'unknown_error');
+    const entry = {
+      ts: new Date().toISOString(),
+      section: String(section || 'core'),
+      message: msg.slice(0, 260),
+      extra: extra ? String(extra).slice(0, 120) : '',
+    };
+    const all = ERROR_RING.getAll();
+    const last = all.length ? all[all.length - 1] : null;
+    if (!last || last.section !== entry.section || last.message !== entry.message) {
+      ERROR_RING.push(entry);
+    }
+  }
+
+  function pushDriftEntry(entry) {
+    const all = DRIFT_RING.getAll();
+    const sig = `${entry.code}|${(entry.modules || []).join(',')}|${entry.detail}`;
+    if (!all.some((x) => x.sig === sig)) {
+      DRIFT_RING.push(Object.assign({ sig }, entry));
+      lsSet(STORAGE_KEYS.driftLog, DRIFT_RING.getAll());
+    }
+  }
+
+  function pushHistory(entry) {
+    ACTION_HISTORY_RING.push(Object.assign({ ts: new Date().toISOString() }, entry));
+    lsSet(STORAGE_KEYS.actionHistory, ACTION_HISTORY_RING.getAll());
+  }
+
+  function safeSection(sectionName, fn, fallback) {
+    try {
+      return fn();
+    } catch (err) {
+      recordError(sectionName, err);
+      if (typeof fallback === 'function') {
+        try { return fallback(err); } catch (_) { return ''; }
+      }
+      return fallback !== undefined ? fallback : '';
+    }
+  }
+
+  function debounce(fn, delayMs) {
+    let timer = null;
+    const wrapped = function debounced() {
+      const ctx = this;
+      const args = arguments;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        try { fn.apply(ctx, args); } catch (err) { recordError('debounce', err); }
+      }, delayMs);
+    };
+    wrapped.cancel = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    return wrapped;
+  }
+
+  function rioInterval(fn, ms) {
+    const id = setInterval(() => {
+      if (document.hidden === true || STATE.disposed) return;
+      try { fn(); } catch (err) { recordError('interval', err); }
+    }, ms);
+    ACTIVE_INTERVALS.add(id);
+    return id;
+  }
+
+  function rioTimeout(fn, ms) {
+    const id = setTimeout(() => {
+      ACTIVE_TIMEOUTS.delete(id);
+      if (document.hidden === true || STATE.disposed) return;
+      try { fn(); } catch (err) { recordError('timeout', err); }
+    }, ms);
+    ACTIVE_TIMEOUTS.add(id);
+    return id;
+  }
+
+  function addTrackedListener(target, eventName, handler, options) {
+    target.addEventListener(eventName, handler, options);
+    CLEANUP_FNS.push(() => {
+      try { target.removeEventListener(eventName, handler, options); } catch (_) { /* ignore */ }
+    });
+  }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function num(value, fallback) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : (fallback !== undefined ? fallback : 0);
+  }
+
+  function fmtInt(value) {
+    const n = Math.round(num(value, 0));
+    try { return n.toLocaleString(getLang() === 'en' ? 'en-US' : 'pt-BR'); } catch (_) { return String(n); }
+  }
+
+  function fmtSigned(value, decimals) {
+    const n = num(value, 0);
+    const d = decimals !== undefined ? decimals : 0;
+    const abs = Math.abs(n);
+    const str = d > 0 ? abs.toFixed(d) : fmtInt(abs);
+    if (n > 0) return `+${str}`;
+    if (n < 0) return `-${str}`;
+    return d > 0 ? (0).toFixed(d) : '0';
+  }
+
+  function fastHash(text) {
+    const s = String(text || '');
+    let h = 2166136261;
+    const step = s.length > 8192 ? Math.floor(s.length / 4096) : 1;
+    for (let i = 0; i < s.length; i += step) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    h ^= s.length;
+    return (h >>> 0).toString(16);
+  }
+
+  function maskSensitiveText(text) {
+    return String(text || '')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '[uuid]')
+      .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[jwt]')
+      .replace(/(bearer\s+)[A-Za-z0-9._-]{12,}/gi, '$1[token]')
+      .replace(/sb-[A-Za-z0-9_-]*auth-token/gi, '[redacted-auth-key]');
+  }
+
+  function maskUuid(uuid) {
+    const s = String(uuid || '').trim();
+    if (!s) return '(none)';
+    if (s.length <= 8) return `${s.slice(0, 2)}***${s.slice(-2)}`;
+    return `${s.slice(0, 4)}...${s.slice(-4)}`;
+  }
+
+  function isPlainObject(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  function deepMerge(base, override) {
+    const out = isPlainObject(base) ? Object.assign({}, base) : {};
+    if (!isPlainObject(override)) return out;
+    const keys = Object.keys(override);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (isPlainObject(out[k]) && isPlainObject(override[k])) {
+        out[k] = deepMerge(out[k], override[k]);
+      } else {
+        out[k] = override[k];
+      }
+    }
+    return out;
+  }
+
+  // --------------------------------------------------- Centralized Profile Config
+  function getProfileId() {
+    return String(window.__rioProfile || 'default');
+  }
+
+  function getProfileConfigStorageKey() {
+    return STORAGE_KEYS.profileConfigPrefix + getProfileId();
+  }
+
+  function createDefaultProfileConfig() {
+    return {
+      schemaVersion: 1,
+      profileId: getProfileId(),
+      revision: 1,
+      updatedAt: new Date().toISOString(),
+      lang: 'pt-BR',
+      autoUpdate: true,
+      preset: BALANCE_CONFIG.defaultPreset,
+      mode: BALANCE_CONFIG.defaultMode,
+      target: '1',
+      minRefineProtect: BALANCE_CONFIG.protections.defaultMinRefineProtect,
+      roleLocks: {},
+      balanceOverrides: {},
+      schemaFingerprint: {},
+      calibration: { samples: [] },
+    };
+  }
+
+  let PROFILE_CONFIG = (function initProfileConfig() {
+    const base = createDefaultProfileConfig();
+    const fromHost = isPlainObject(window.__rioProfileConfig) ? window.__rioProfileConfig : null;
+    const fromLs = lsGet(getProfileConfigStorageKey(), null);
+    let picked = base;
+    if (fromHost && fromLs) {
+      picked = num(fromHost.revision, 0) >= num(fromLs.revision, 0)
+        ? deepMerge(base, fromHost)
+        : deepMerge(base, fromLs);
+    } else if (fromHost) {
+      picked = deepMerge(base, fromHost);
+    } else if (fromLs) {
+      picked = deepMerge(base, fromLs);
+    }
+    if (!isPlainObject(picked.roleLocks)) picked.roleLocks = {};
+    if (!isPlainObject(picked.balanceOverrides)) picked.balanceOverrides = {};
+    if (!isPlainObject(picked.schemaFingerprint)) picked.schemaFingerprint = {};
+    if (!isPlainObject(picked.calibration) || !Array.isArray(picked.calibration.samples)) {
+      picked.calibration = { samples: [] };
+    }
+    picked.calibration.samples = picked.calibration.samples.slice(-CALIBRATION_MAX_SAMPLES);
+    return picked;
+  })();
+
+  function getEffectiveBalanceConfig() {
+    return deepMerge(BALANCE_CONFIG, PROFILE_CONFIG.balanceOverrides || {});
+  }
+
+  function normalizeLang(value) {
+    return /^en/i.test(String(value || '')) ? 'en' : 'pt-BR';
+  }
+
+  function getLang() {
+    return normalizeLang(PROFILE_CONFIG.lang || window.__rioLang || lsGet(STORAGE_KEYS.lang, 'pt-BR'));
+  }
+
+  function L(pt, en) {
+    return getLang() === 'en' ? en : pt;
+  }
+
+  function postDesktop(type, payload) {
+    try {
+      const wv = window.chrome && window.chrome.webview;
+      if (wv && typeof wv.postMessage === 'function') {
+        wv.postMessage(JSON.stringify(Object.assign({ source: HOST_SOURCE, type }, payload || {})));
+      }
+    } catch (_) {
+      /* standalone browser mode */
+    }
+  }
+
+  let pendingConfigPatch = {};
+  const flushConfigPatchDebounced = debounce(() => {
+    const keys = Object.keys(pendingConfigPatch);
+    if (!keys.length) return;
+    const patch = pendingConfigPatch;
+    pendingConfigPatch = {};
+    postDesktop('profile_config_patch', { patch });
+  }, 180);
+
+  function patchProfileConfig(patch) {
+    if (!isPlainObject(patch)) return;
+    const keys = Object.keys(patch);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      PROFILE_CONFIG[k] = patch[k];
+      pendingConfigPatch[k] = patch[k];
+    }
+    PROFILE_CONFIG.revision = num(PROFILE_CONFIG.revision, 1) + 1;
+    PROFILE_CONFIG.updatedAt = new Date().toISOString();
+    lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
+    flushConfigPatchDebounced();
+  }
+
+  function applyIncomingProfileConfig(incoming) {
+    if (!isPlainObject(incoming)) return false;
+    if (num(incoming.revision, 0) < num(PROFILE_CONFIG.revision, 0)) return false;
+    PROFILE_CONFIG = deepMerge(createDefaultProfileConfig(), incoming);
+    window.__rioLang = normalizeLang(PROFILE_CONFIG.lang);
+    lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
+    quartetCache.clear();
+    scheduleRender();
+    return true;
+  }
+
+  function setLang(nextLang, fromHost) {
+    const norm = normalizeLang(nextLang);
+    PROFILE_CONFIG.lang = norm;
+    window.__rioLang = norm;
+    lsSet(STORAGE_KEYS.lang, norm);
+    if (!fromHost) {
+      patchProfileConfig({ lang: norm });
+    } else {
+      lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
+    }
+    scheduleRender();
+    return norm;
+  }
+
+  function getPreset() {
+    const p = String(PROFILE_CONFIG.preset || BALANCE_CONFIG.defaultPreset).toLowerCase();
+    return BALANCE_CONFIG.presets[p] ? p : BALANCE_CONFIG.defaultPreset;
+  }
+
+  function setPreset(preset) {
+    const p = BALANCE_CONFIG.presets[preset] ? preset : BALANCE_CONFIG.defaultPreset;
+    patchProfileConfig({ preset: p });
+    quartetCache.clear();
+    if (STATE.save) {
+      STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(STATE.save), null);
+    }
+    scheduleRender();
+    return p;
+  }
+
+  function getMode() {
+    const m = String(PROFILE_CONFIG.mode || BALANCE_CONFIG.defaultMode).toLowerCase();
+    return BALANCE_CONFIG.modes[m] ? m : BALANCE_CONFIG.defaultMode;
+  }
+
+  function setMode(mode) {
+    const m = BALANCE_CONFIG.modes[mode] ? mode : BALANCE_CONFIG.defaultMode;
+    patchProfileConfig({ mode: m });
+    scheduleRender();
+    return m;
+  }
+
+  function getTarget() {
+    return String(PROFILE_CONFIG.target || '1');
+  }
+
+  function setTarget(target) {
+    const t = String(target || '1').trim().slice(0, 64) || '1';
+    patchProfileConfig({ target: t });
+    scheduleRender();
+    return t;
+  }
+
+  function getMinRefineProtect() {
+    const eff = getEffectiveBalanceConfig();
+    const fallback = num(eff.protections && eff.protections.defaultMinRefineProtect, 7);
+    const raw = Number(PROFILE_CONFIG.minRefineProtect);
+    return Number.isFinite(raw) ? Math.max(0, Math.min(20, Math.round(raw))) : fallback;
+  }
+
+  function setMinRefineProtect(val) {
+    const n = Math.max(0, Math.min(20, Math.round(num(val, 7))));
+    patchProfileConfig({ minRefineProtect: n });
+    if (STATE.save) {
+      STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(STATE.save), null);
+    }
+    scheduleRender();
+    return n;
+  }
+
+  function getRoleLocks() {
+    return isPlainObject(PROFILE_CONFIG.roleLocks) ? PROFILE_CONFIG.roleLocks : {};
+  }
+
+  function setHeroRoleLock(heroId, role) {
+    const id = String(heroId || '').trim();
+    if (!id) return;
+    const next = Object.assign({}, getRoleLocks());
+    const r = String(role || '').trim().toLowerCase();
+    if (r === 'tank' || r === 'support' || r === 'dps' || r === 'flex') {
+      next[id] = r;
+    } else {
+      delete next[id];
+    }
+    patchProfileConfig({ roleLocks: next });
+    quartetCache.clear();
+    scheduleRender();
+  }
+
+  function getRoleLocksHash() {
+    const locks = getRoleLocks();
+    const keys = Object.keys(locks).sort();
+    return fastHash(keys.map((k) => `${k}:${locks[k]}`).join('|'));
+  }
+
+  // ------------------------------------------------------------------ App State
+  const STATE = {
+    saveKey: '',
+    saveUuidMasked: '',
+    saveSeq: null,
+    worldEpoch: null,
+    currentMap: '',
+    rawLength: 0,
+    rawHash: '',
+    save: null,
+    lastReadAt: 0,
+    lastDirtyAt: 0,
+    lastDriftReport: null,
+    lastPlan: null,
+    lastQuartets: null,
+    queue: [],
+    pendingCalibration: null,
+    toast: null,
+    toastTimer: null,
+    activeTab: String(lsGet(STORAGE_KEYS.activeTab, 'optimize')),
+    panelOpen: lsGet(STORAGE_KEYS.panelOpen, true) !== false,
+    disposed: false,
+    approvalRunning: false,
+  };
+
+  // ------------------------------------------------ Read-Only Save v3 Reader
+  function extractSaveMeta(parsed) {
+    if (!parsed || typeof parsed !== 'object') {
+      return { saveSeq: null, worldEpoch: null, currentMap: '', updatedAt: 0 };
+    }
+    const seqCandidates = [parsed.saveSeq, parsed.meta && parsed.meta.saveSeq, parsed.seq];
+    let saveSeq = null;
+    for (let i = 0; i < seqCandidates.length; i++) {
+      if (seqCandidates[i] !== undefined && seqCandidates[i] !== null && Number.isFinite(Number(seqCandidates[i]))) {
+        saveSeq = Number(seqCandidates[i]);
+        break;
+      }
+    }
+    const epochCandidates = [parsed.worldEpoch, parsed.meta && parsed.meta.worldEpoch, parsed.epoch];
+    let worldEpoch = null;
+    for (let i = 0; i < epochCandidates.length; i++) {
+      if (epochCandidates[i] !== undefined && epochCandidates[i] !== null) {
+        worldEpoch = String(epochCandidates[i]);
+        break;
+      }
+    }
+    const rawMap = parsed.currentMap !== undefined ? parsed.currentMap : (parsed.map || '');
+    const currentMap = typeof rawMap === 'string'
+      ? rawMap
+      : (rawMap && typeof rawMap === 'object' ? String(rawMap.id || rawMap.name || '') : '');
+    const updatedAt = num(parsed.updatedAt || (parsed.meta && parsed.meta.updatedAt) || parsed.savedAt || 0, 0);
+    return { saveSeq, worldEpoch, currentMap, updatedAt };
+  }
+
+  function findActiveSaveKey() {
+    const candidates = [];
+    try {
+      const len = window.localStorage.length;
+      for (let i = 0; i < len; i++) {
+        const key = window.localStorage.key(i);
+        if (!key || !key.startsWith(SAVE_PREFIX)) continue;
+        const uuid = key.slice(SAVE_PREFIX.length).trim();
+        // Strictly ignore ::guest saves
+        if (!uuid || uuid.toLowerCase() === 'guest') continue;
+        const raw = window.localStorage.getItem(key);
+        if (!raw) continue;
+        let saveSeq = -1;
+        let updatedAt = 0;
+        try {
+          const parsed = JSON.parse(raw);
+          const meta = extractSaveMeta(parsed);
+          saveSeq = meta.saveSeq !== null ? meta.saveSeq : -1;
+          updatedAt = meta.updatedAt;
+        } catch (_) {
+          continue;
+        }
+        candidates.push({ key, uuid, rawLen: raw.length, saveSeq, updatedAt });
+      }
+    } catch (err) {
+      recordError('findActiveSaveKey', err);
+      return null;
+    }
+
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => {
+      if (b.saveSeq !== a.saveSeq) return b.saveSeq - a.saveSeq;
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      return b.rawLen - a.rawLen;
+    });
+    return candidates[0];
+  }
+
+  function invalidateQueueForEpochChange(prevEpoch, nextEpoch) {
+    if (!STATE.queue.length) return;
+    const removed = STATE.queue.length;
+    STATE.queue = [];
+    pushHistory({
+      kind: 'epoch_reset',
+      status: 'aborted',
+      detail: `worldEpoch ${String(prevEpoch)} -> ${String(nextEpoch)} (${removed} cleared)`,
+    });
+    postApprovalState();
+    showToast(
+      L(
+        `worldEpoch mudou (${prevEpoch} -> ${nextEpoch}). Fila invalidada por seguranca.`,
+        `worldEpoch changed (${prevEpoch} -> ${nextEpoch}). Queue cleared for safety.`
+      ),
+      'warn'
+    );
+  }
+
+  function readSaveReadOnly(force) {
+    STATE.lastReadAt = Date.now();
+    const active = findActiveSaveKey();
+    if (!active) {
+      const hadSave = !!STATE.save;
+      STATE.saveKey = '';
+      STATE.saveUuidMasked = '';
+      STATE.saveSeq = null;
+      STATE.worldEpoch = null;
+      STATE.currentMap = '';
+      STATE.rawLength = 0;
+      STATE.rawHash = '';
+      STATE.save = null;
+      return { dirty: hadSave, found: false, save: null };
+    }
+
+    let raw = null;
+    try {
+      raw = window.localStorage.getItem(active.key);
+    } catch (err) {
+      recordError('readSaveReadOnly', err);
+      return { dirty: false, found: false, save: STATE.save };
+    }
+    if (!raw) return { dirty: false, found: false, save: STATE.save };
+
+    const hash = fastHash(raw);
+    if (!force &&
+        active.key === STATE.saveKey &&
+        raw.length === STATE.rawLength &&
+        hash === STATE.rawHash &&
+        STATE.save) {
+      return { dirty: false, found: true, save: STATE.save };
+    }
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      recordError('readSaveReadOnly.parse', err);
+      return { dirty: false, found: false, save: STATE.save };
+    }
+
+    const meta = extractSaveMeta(parsed);
+    const sameDirtyToken = !force &&
+      active.key === STATE.saveKey &&
+      meta.saveSeq !== null &&
+      meta.saveSeq === STATE.saveSeq &&
+      meta.worldEpoch === STATE.worldEpoch &&
+      hash === STATE.rawHash;
+    if (sameDirtyToken) return { dirty: false, found: true, save: STATE.save };
+
+    const prevEpoch = STATE.worldEpoch;
+    if (prevEpoch !== null && meta.worldEpoch !== null && prevEpoch !== meta.worldEpoch) {
+      invalidateQueueForEpochChange(prevEpoch, meta.worldEpoch);
+    }
+
+    STATE.saveKey = active.key;
+    STATE.saveUuidMasked = maskUuid(active.uuid);
+    STATE.saveSeq = meta.saveSeq;
+    STATE.worldEpoch = meta.worldEpoch;
+    STATE.currentMap = meta.currentMap;
+    STATE.rawLength = raw.length;
+    STATE.rawHash = hash;
+    STATE.save = parsed;
+    STATE.lastDirtyAt = Date.now();
+
+    return { dirty: true, found: true, save: parsed };
+  }
+
+  // -------------------------------------- Incremental Inventory Index (256/chunk)
+  const INVENTORY_INDEX = {
+    scopeKey: '',
+    map: new Map(),
+    cursor: 0,
+    totalItems: 0,
+    entries: [],
+    seenUids: new Set(),
+    idleHandle: null,
+    idleIsRic: false,
+    sweeping: false,
+    lastCompletedAt: 0,
+    chunkCount: 0,
+  };
+
+  function getItemRefine(item) {
+    if (!item || typeof item !== 'object') return 0;
+    if (item.refine !== undefined) return Math.max(0, num(item.refine, 0));
+    if (item.refineLevel !== undefined) return Math.max(0, num(item.refineLevel, 0));
+    if (item.plus !== undefined) return Math.max(0, num(item.plus, 0));
+    return 0;
+  }
+
+  function isItemMatFav(item) {
+    return !!(item && typeof item === 'object' && item.matFav === true);
+  }
+
+  function isItemAegis(item) {
+    return !!(item && typeof item === 'object' && (item.aegis === true || item.aegisProtected === true));
+  }
+
+  function isItemUnidentified(item) {
+    return !!(item && typeof item === 'object' && item.identified === false);
+  }
+
+  function normalizeSlotName(rawSlot) {
+    const k = String(rawSlot || '').trim().toLowerCase();
+    if (!k) return '';
+    return BALANCE_CONFIG.slotAliases[k] || '';
+  }
+
+  function computeItemSig(item) {
+    if (!item || typeof item !== 'object') return '';
+    const ref = getItemRefine(item);
+    const idf = item.identified === false ? '0' : '1';
+    const mf = item.matFav === true ? '1' : '0';
+    const ae = isItemAegis(item) ? '1' : '0';
+    const slot = normalizeSlotName(item.slot || item.equipSlot || item.type || '');
+    const cardsLen = Array.isArray(item.cards) ? item.cards.filter(Boolean).length : 0;
+    const gemsLen = Array.isArray(item.gems) ? item.gems.filter(Boolean).length : 0;
+    return `${ref}|${idf}|${mf}|${ae}|${slot}|${cardsLen}|${gemsLen}`;
+  }
+
+  // Deterministic safety precedence:
+  // 1) matFav === true (hard veto)
+  // 2) refine >= minRefineProtect OR aegis === true (protected)
+  // 3) identified === false (quarantine)
+  function classifyItemSafety(item, minRefineOverride) {
+    const minRefine = minRefineOverride !== undefined ? num(minRefineOverride, 7) : getMinRefineProtect();
+    if (!item || typeof item !== 'object') {
+      return { eligible: false, precedence: 99, vetoReason: 'missing' };
+    }
+    if (isItemMatFav(item)) {
+      return { eligible: false, precedence: 1, vetoReason: 'matFav' };
+    }
+    if (getItemRefine(item) >= minRefine) {
+      return { eligible: false, precedence: 2, vetoReason: 'minRefineProtect' };
+    }
+    if (isItemAegis(item)) {
+      return { eligible: false, precedence: 2, vetoReason: 'aegis' };
+    }
+    if (isItemUnidentified(item)) {
+      return { eligible: false, precedence: 3, vetoReason: 'unidentified' };
+    }
+    return { eligible: true, precedence: 0, vetoReason: '' };
+  }
+
+  function extractRawInventoryEntries(save) {
+    const out = [];
+    if (!save || typeof save !== 'object') return out;
+    const rawInv = save.inventory;
+    if (Array.isArray(rawInv)) {
+      for (let i = 0; i < rawInv.length; i++) {
+        const item = rawInv[i];
+        if (!item || typeof item !== 'object') continue;
+        const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : '';
+        if (uid) out.push({ uid, item });
+      }
+    } else if (isPlainObject(rawInv)) {
+      const keys = Object.keys(rawInv);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const item = rawInv[k];
+        if (!item || typeof item !== 'object') continue;
+        const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : String(k);
+        if (uid) out.push({ uid, item });
+      }
+    }
+    return out;
+  }
+
+  function cancelInventorySweep() {
+    if (INVENTORY_INDEX.idleHandle !== null) {
+      try {
+        if (INVENTORY_INDEX.idleIsRic && typeof window.cancelIdleCallback === 'function') {
+          window.cancelIdleCallback(INVENTORY_INDEX.idleHandle);
+        } else {
+          clearTimeout(INVENTORY_INDEX.idleHandle);
+        }
+      } catch (_) { /* ignore */ }
+      INVENTORY_INDEX.idleHandle = null;
+      INVENTORY_INDEX.idleIsRic = false;
+    }
+  }
+
+  function indexOneInventoryEntry(uid, item) {
+    const sig = computeItemSig(item);
+    const prev = INVENTORY_INDEX.map.get(uid);
+    if (prev && prev.sig === sig && prev.item === item) return;
+    INVENTORY_INDEX.map.set(uid, {
+      uid,
+      refine: getItemRefine(item),
+      identified: item.identified !== false,
+      aegis: isItemAegis(item),
+      matFav: isItemMatFav(item),
+      slot: normalizeSlotName(item.slot || item.equipSlot || item.type || ''),
+      sig,
+      item,
+    });
+  }
+
+  function finishInventorySweep() {
+    INVENTORY_INDEX.map.forEach((_, uid) => {
+      if (!INVENTORY_INDEX.seenUids.has(uid)) {
+        INVENTORY_INDEX.map.delete(uid);
+      }
+    });
+    INVENTORY_INDEX.sweeping = false;
+    INVENTORY_INDEX.entries = [];
+    INVENTORY_INDEX.cursor = 0;
+    INVENTORY_INDEX.lastCompletedAt = Date.now();
+  }
+
+  function runInventoryChunk(deadline) {
+    INVENTORY_INDEX.idleHandle = null;
+    if (STATE.disposed || document.hidden === true || !INVENTORY_INDEX.sweeping) return;
+
+    const start = Date.now();
+    const budget = (deadline && typeof deadline.timeRemaining === 'function')
+      ? Math.max(2, Math.min(INVENTORY_BUDGET_MS, deadline.timeRemaining()))
+      : INVENTORY_BUDGET_MS;
+    const end = Math.min(INVENTORY_INDEX.entries.length, INVENTORY_INDEX.cursor + INVENTORY_CHUNK_SIZE);
+
+    while (INVENTORY_INDEX.cursor < end) {
+      const entry = INVENTORY_INDEX.entries[INVENTORY_INDEX.cursor++];
+      INVENTORY_INDEX.seenUids.add(entry.uid);
+      indexOneInventoryEntry(entry.uid, entry.item);
+      if ((INVENTORY_INDEX.cursor % 32 === 0) && (Date.now() - start) >= budget) break;
+    }
+    INVENTORY_INDEX.chunkCount++;
+
+    if (INVENTORY_INDEX.cursor >= INVENTORY_INDEX.entries.length) {
+      finishInventorySweep();
+      scheduleRender();
+    } else {
+      scheduleNextInventoryChunk();
+    }
+  }
+
+  function scheduleNextInventoryChunk() {
+    if (STATE.disposed || document.hidden === true || !INVENTORY_INDEX.sweeping) return;
+    cancelInventorySweep();
+    if (typeof window.requestIdleCallback === 'function') {
+      INVENTORY_INDEX.idleIsRic = true;
+      INVENTORY_INDEX.idleHandle = window.requestIdleCallback(runInventoryChunk, { timeout: 120 });
+    } else {
+      INVENTORY_INDEX.idleIsRic = false;
+      INVENTORY_INDEX.idleHandle = setTimeout(() => runInventoryChunk(null), 16);
+    }
+  }
+
+  function scheduleInventoryIndexUpdate(save) {
+    const scopeKey = `${getProfileId()}::${STATE.saveKey || 'none'}`;
+    if (scopeKey !== INVENTORY_INDEX.scopeKey) {
+      cancelInventorySweep();
+      INVENTORY_INDEX.scopeKey = scopeKey;
+      INVENTORY_INDEX.map.clear();
+    }
+    if (!save || typeof save !== 'object') {
+      INVENTORY_INDEX.map.clear();
+      INVENTORY_INDEX.totalItems = 0;
+      INVENTORY_INDEX.sweeping = false;
+      return;
+    }
+    cancelInventorySweep();
+    INVENTORY_INDEX.entries = extractRawInventoryEntries(save);
+    INVENTORY_INDEX.totalItems = INVENTORY_INDEX.entries.length;
+    INVENTORY_INDEX.cursor = 0;
+    INVENTORY_INDEX.seenUids = new Set();
+    INVENTORY_INDEX.chunkCount = 0;
+    INVENTORY_INDEX.sweeping = true;
+    scheduleNextInventoryChunk();
+  }
+
+  function flushInventoryIndexSync(save) {
+    const scopeKey = `${getProfileId()}::${STATE.saveKey || 'none'}`;
+    if (scopeKey !== INVENTORY_INDEX.scopeKey) {
+      INVENTORY_INDEX.scopeKey = scopeKey;
+      INVENTORY_INDEX.map.clear();
+    }
+    cancelInventorySweep();
+    const entries = extractRawInventoryEntries(save);
+    const seen = new Set();
+    for (let i = 0; i < entries.length; i++) {
+      seen.add(entries[i].uid);
+      indexOneInventoryEntry(entries[i].uid, entries[i].item);
+    }
+    INVENTORY_INDEX.map.forEach((_, uid) => {
+      if (!seen.has(uid)) INVENTORY_INDEX.map.delete(uid);
+    });
+    INVENTORY_INDEX.totalItems = entries.length;
+    INVENTORY_INDEX.entries = [];
+    INVENTORY_INDEX.cursor = 0;
+    INVENTORY_INDEX.sweeping = false;
+    INVENTORY_INDEX.lastCompletedAt = Date.now();
+    return INVENTORY_INDEX.map;
+  }
+
+  function summarizeInventoryGuards(save) {
+    const map = INVENTORY_INDEX.map;
+    const minRefine = getMinRefineProtect();
+    const equippedUids = collectEquippedUids(save);
+    let matFavCount = 0;
+    let refineProtectedCount = 0;
+    let aegisCount = 0;
+    let quarantineCount = 0;
+
+    map.forEach((meta) => {
+      if (meta.matFav) matFavCount++;
+      else if (meta.refine >= minRefine) refineProtectedCount++;
+      else if (meta.aegis) aegisCount++;
+      else if (!meta.identified) quarantineCount++;
+    });
+
+    return {
+      total: map.size,
+      equippedCount: equippedUids.size,
+      matFavCount,
+      refineProtectedCount,
+      aegisCount,
+      quarantineCount,
+      sweeping: INVENTORY_INDEX.sweeping,
+      chunksProcessed: INVENTORY_INDEX.chunkCount,
+    };
+  }
+
+  function collectEquippedUids(save) {
+    const equipped = new Set();
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    for (let h = 0; h < heroes.length; h++) {
+      const eq = heroes[h] && heroes[h].equip;
+      if (!isPlainObject(eq)) continue;
+      const keys = Object.keys(eq);
+      for (let i = 0; i < keys.length; i++) {
+        const entry = eq[keys[i]];
+        if (!entry) continue;
+        if (typeof entry === 'string' || typeof entry === 'number') {
+          equipped.add(String(entry));
+        } else if (typeof entry === 'object' && entry.uid !== undefined && entry.uid !== null) {
+          equipped.add(String(entry.uid));
+        }
+      }
+    }
+    return equipped;
+  }
+
+  // -------------------------------------- Deep Item / Hero Scoring & Confidence
+  const KNOWN_STAT_KEYS = new Set([
+    'atk', 'matk', 'def', 'mdef', 'hp', 'sp', 'crit', 'critdmg', 'aspd',
+    'flee', 'hit', 'str', 'agi', 'vit', 'int', 'dex', 'luk',
+    'zenybonus', 'zenypct', 'zeny', 'expbonus', 'exppct', 'exp',
+    'dropbonus', 'droppct', 'drop', 'dmgred', 'cdr',
+  ]);
+
+  function getHeroId(hero, idx) {
+    if (hero && hero.id !== undefined && hero.id !== null) return String(hero.id);
+    if (hero && hero.uid !== undefined && hero.uid !== null) return String(hero.uid);
+    return `slot_${idx}`;
+  }
+
+  function isHeroCreated(hero) {
+    if (!hero || typeof hero !== 'object') return false;
+    if (hero.created === false || hero.unlocked === false || hero.locked === true) return false;
+    return true;
+  }
+
+  function detectHeroRole(hero) {
+    if (!hero || typeof hero !== 'object') return 'flex';
+    const raw = `${hero.role || ''} ${hero.job || ''} ${hero.classId || ''} ${hero.className || ''}`.toLowerCase();
+    if (/(priest|acolyte|sacerd|suport|support|healer|bishop|cleric|monk)/.test(raw)) return 'support';
+    if (/(knight|crusad|palad|tank|guard|templ|royal|cavaleir)/.test(raw)) return 'tank';
+    if (/(mage|wizard|sorc|warlock|brux|mago|arcan|sage|hunter|archer|assassin|rogue|sinx|dps|ranger|sniper)/.test(raw)) return 'dps';
+    return 'flex';
+  }
+
+  function resolveEffectiveHeroRole(hero, idx) {
+    const id = getHeroId(hero, idx);
+    const locks = getRoleLocks();
+    if (locks[id]) return locks[id];
+    return detectHeroRole(hero);
+  }
+
+  function parseAscensionBonus(hero) {
+    const asc = hero && hero.ascension;
+    const w = BALANCE_CONFIG.ascensionWeights;
+    const info = { total: 0, burst: 0, survival: 0, farm: 0, unmapped: [] };
+    if (!isPlainObject(asc)) return info;
+
+    const keys = Object.keys(asc);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const lk = k.toLowerCase();
+      const val = num(asc[k], 0);
+      if (val <= 0) continue;
+
+      if (lk.startsWith('rc_')) {
+        const b = val * w.rcPrefixBonus;
+        info.total += b; info.burst += b;
+      } else if (lk.startsWith('sz_')) {
+        const b = val * w.szPrefixBonus;
+        info.total += b; info.burst += b;
+      } else if (lk === 'lethal') {
+        const b = val * w.lethal;
+        info.total += b; info.burst += b;
+      } else if (lk === 'slayer') {
+        const b = val * w.slayer;
+        info.total += b; info.burst += b;
+      } else if (lk === 'bulwark') {
+        const b = val * w.bulwark;
+        info.total += b; info.survival += b;
+      } else if (lk === 'endure') {
+        const b = val * w.endure;
+        info.total += b; info.survival += b;
+      } else if (lk === 'greed') {
+        const b = val * w.greed;
+        info.total += b; info.farm += b;
+      } else if (lk === 'fortune') {
+        const b = val * w.fortune;
+        info.total += b; info.farm += b;
+      } else {
+        info.unmapped.push(`ascension.${k}`);
+      }
+    }
+    return info;
+  }
+
+  function parseLoadoutScale(hero) {
+    const lo = hero && hero.loadout;
+    if (!isPlainObject(lo)) return { combatMul: 1, magicBias: 0, skillMul: 1, unmapped: [] };
+    const unmapped = [];
+    let combatMul = 1;
+    let magicBias = 0;
+    let skillMul = 1;
+
+    if (isPlainObject(lo.cores) || Array.isArray(lo.cores)) {
+      const count = Array.isArray(lo.cores) ? lo.cores.length : Object.keys(lo.cores).length;
+      combatMul += Math.min(0.35, count * 0.04);
+    } else if (lo.cores !== undefined) {
+      unmapped.push('loadout.cores');
+    }
+
+    if (typeof lo.branch === 'string') {
+      const b = lo.branch.toLowerCase();
+      if (/(magic|arc|spell|int|wiz|sage|healer)/.test(b)) magicBias = 0.35;
+      else if (/(crit|atk|str|phys|blade|bow)/.test(b)) combatMul += 0.08;
+      else if (/(def|vit|guard|tank)/.test(b)) combatMul += 0.04;
+    }
+
+    if (isPlainObject(lo.levels)) {
+      const vals = Object.values(lo.levels);
+      let sum = 0;
+      for (let i = 0; i < vals.length; i++) sum += num(vals[i], 0);
+      skillMul += Math.min(0.5, sum * 0.01);
+    } else if (Array.isArray(lo.levels)) {
+      let sum = 0;
+      for (let i = 0; i < lo.levels.length; i++) sum += num(lo.levels[i], 0);
+      skillMul += Math.min(0.5, sum * 0.01);
+    }
+
+    return { combatMul, magicBias, skillMul, unmapped };
+  }
+
+  function extractItemStatsAndConfidence(item) {
+    const stats = {};
+    const unmapped = [];
+    if (!item || typeof item !== 'object') return { stats, cardsCount: 0, gemsCount: 0, unmapped };
+
+    const sources = [item.stats, item.bonus, item.bonuses, item.attrs, item.attributes];
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i];
+      if (!isPlainObject(src)) continue;
+      const keys = Object.keys(src);
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j];
+        const lk = k.toLowerCase();
+        const v = Number(src[k]);
+        if (!Number.isFinite(v)) {
+          if (src[k] !== null && src[k] !== undefined && src[k] !== '') unmapped.push(`stat.${k}`);
+          continue;
+        }
+        if (KNOWN_STAT_KEYS.has(lk)) {
+          stats[lk] = (stats[lk] || 0) + v;
+        } else {
+          unmapped.push(`stat.${k}`);
+        }
+      }
+    }
+
+    // Also pull top-level known stat numbers directly
+    const topKeys = Object.keys(item);
+    for (let i = 0; i < topKeys.length; i++) {
+      const lk = topKeys[i].toLowerCase();
+      if (KNOWN_STAT_KEYS.has(lk) && Number.isFinite(Number(item[topKeys[i]]))) {
+        stats[lk] = (stats[lk] || 0) + Number(item[topKeys[i]]);
+      }
+    }
+
+    let cardsCount = 0;
+    if (Array.isArray(item.cards)) {
+      for (let i = 0; i < item.cards.length; i++) {
+        const c = item.cards[i];
+        if (!c) continue;
+        cardsCount++;
+        if (typeof c === 'object' && !isPlainObject(c.stats) && !isPlainObject(c.bonus)) {
+          unmapped.push(`cards[${i}]`);
+        } else if (typeof c === 'object' && isPlainObject(c.stats)) {
+          Object.keys(c.stats).forEach((ck) => {
+            const clk = ck.toLowerCase();
+            if (KNOWN_STAT_KEYS.has(clk)) stats[clk] = (stats[clk] || 0) + num(c.stats[ck], 0);
+            else unmapped.push(`card.${ck}`);
+          });
+        }
+      }
+    } else if (item.cards !== undefined && item.cards !== null) {
+      unmapped.push('item.cards');
+    }
+
+    let gemsCount = 0;
+    if (Array.isArray(item.gems)) {
+      for (let i = 0; i < item.gems.length; i++) {
+        const g = item.gems[i];
+        if (!g) continue;
+        gemsCount++;
+        if (typeof g === 'object' && isPlainObject(g.stats)) {
+          Object.keys(g.stats).forEach((gk) => {
+            const glk = gk.toLowerCase();
+            if (KNOWN_STAT_KEYS.has(glk)) stats[glk] = (stats[glk] || 0) + num(g.stats[gk], 0);
+            else unmapped.push(`gem.${gk}`);
+          });
+        } else if (typeof g === 'object') {
+          unmapped.push(`gems[${i}]`);
+        }
+      }
+    } else if (item.gems !== undefined && item.gems !== null) {
+      unmapped.push('item.gems');
+    }
+
+    return { stats, cardsCount, gemsCount, unmapped };
+  }
+
+  function computeConfidence(unmappedList) {
+    const uniq = Array.from(new Set(unmappedList || []));
+    const count = uniq.length;
+    if (count === 0) return { level: 'high', score: 0.96, unmappedFields: [] };
+    if (count <= 2) return { level: 'medium', score: 0.72, unmappedFields: uniq.slice(0, 8) };
+    return { level: 'low', score: Math.max(0.35, 0.65 - (count * 0.06)), unmappedFields: uniq.slice(0, 8) };
+  }
+
+  function getCalibrationFactor() {
+    const samples = (PROFILE_CONFIG.calibration && Array.isArray(PROFILE_CONFIG.calibration.samples))
+      ? PROFILE_CONFIG.calibration.samples
+      : [];
+    if (!samples.length) return 1.0;
+    let ratioSum = 0;
+    let count = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      if (!s || !Number.isFinite(Number(s.ratio))) continue;
+      ratioSum += num(s.ratio, 1);
+      count++;
+    }
+    if (!count) return 1.0;
+    const avg = ratioSum / count;
+    return Math.max(0.65, Math.min(1.35, avg));
+  }
+
+  function recordCalibrationObservation(save) {
+    const pending = STATE.pendingCalibration;
+    if (!pending || !save) return;
+    const meta = extractSaveMeta(save);
+    if (meta.worldEpoch !== pending.worldEpoch || meta.currentMap !== pending.currentMap) {
+      STATE.pendingCalibration = null;
+      return;
+    }
+    if (meta.saveSeq === null || pending.saveSeq === null || meta.saveSeq <= pending.saveSeq) return;
+
+    const currentEst = estimatePartyNetGainPerHour(save, null, false);
+    const observedDelta = currentEst.netPerHour - pending.baselineNetPerHour;
+    const expected = pending.expectedDelta;
+    if (Math.abs(expected) >= 1) {
+      const ratio = Math.max(0.4, Math.min(1.8, observedDelta / expected));
+      const samples = ((PROFILE_CONFIG.calibration && PROFILE_CONFIG.calibration.samples) || []).slice();
+      samples.push({
+        ts: new Date().toISOString(),
+        mode: getMode(),
+        map: meta.currentMap || '',
+        expectedDelta: Math.round(expected),
+        observedDelta: Math.round(observedDelta),
+        ratio: Number(ratio.toFixed(3)),
+      });
+      patchProfileConfig({ calibration: { samples: samples.slice(-CALIBRATION_MAX_SAMPLES) } });
+    }
+    STATE.pendingCalibration = null;
+  }
+
+  function resolveEquipEntry(hero, canonicalSlot, invMap) {
+    if (!hero || typeof hero !== 'object' || !isPlainObject(hero.equip)) {
+      return { nativeKey: canonicalSlot, uid: null, item: null };
+    }
+    const eq = hero.equip;
+    const keys = Object.keys(eq);
+    let nativeKey = null;
+    for (let i = 0; i < keys.length; i++) {
+      if (normalizeSlotName(keys[i]) === canonicalSlot) {
+        nativeKey = keys[i];
+        break;
+      }
+    }
+    if (!nativeKey) nativeKey = canonicalSlot;
+    const raw = eq[nativeKey];
+    if (!raw) return { nativeKey, uid: null, item: null };
+    if (typeof raw === 'string' || typeof raw === 'number') {
+      const uid = String(raw);
+      const indexed = invMap && invMap.get(uid);
+      return { nativeKey, uid, item: indexed ? indexed.item : { uid, name: uid } };
+    }
+    if (typeof raw === 'object') {
+      const uid = raw.uid !== undefined && raw.uid !== null ? String(raw.uid) : null;
+      const indexed = (uid && invMap) ? invMap.get(uid) : null;
+      return { nativeKey, uid, item: indexed ? indexed.item : raw };
+    }
+    return { nativeKey, uid: null, item: null };
+  }
+
+  function scoreItemForHero(hero, heroIdx, item, canonicalSlot, currentMap) {
+    if (!item || typeof item !== 'object') {
+      return { score: 0, zenyPct: 0, expPct: 0, dropPct: 0, unmapped: [] };
+    }
+    const eff = getEffectiveBalanceConfig();
+    const role = resolveEffectiveHeroRole(hero, heroIdx);
+    const rw = eff.roleWeights[role] || eff.roleWeights.dps;
+    const presetCfg = eff.presets[getPreset()] || eff.presets.balanced;
+    const slotW = num(eff.slotWeights && eff.slotWeights[canonicalSlot], 1.0);
+    const loadout = parseLoadoutScale(hero);
+    const asc = parseAscensionBonus(hero);
+    const parsed = extractItemStatsAndConfidence(item);
+    const st = parsed.stats;
+    const ref = getItemRefine(item);
+
+    let combat = 0;
+    const atkW = num(rw.atk, 1) * (1 - loadout.magicBias * 0.4);
+    const matkW = num(rw.matk, 0.5) * (1 + loadout.magicBias);
+    combat += num(st.atk, 0) * atkW;
+    combat += num(st.matk, 0) * matkW;
+    combat += num(st.crit, 0) * num(rw.crit, 1);
+    combat += num(st.critdmg, 0) * num(rw.critDmg, 1);
+    combat += num(st.aspd, 0) * num(rw.aspd, 1);
+    combat += num(st.hit, 0) * num(rw.hit, 0.5);
+    combat += num(st.str, 0) * num(rw.str, 1);
+    combat += num(st.agi, 0) * num(rw.agi, 1);
+    combat += num(st.int, 0) * num(rw.int, 1);
+    combat += num(st.dex, 0) * num(rw.dex, 1);
+    combat += num(st.luk, 0) * num(rw.luk, 1);
+
+    let survival = 0;
+    survival += num(st.def, 0) * num(rw.def, 1);
+    survival += num(st.mdef, 0) * num(rw.mdef, 1);
+    survival += num(st.hp, 0) * num(rw.hp, 0.05);
+    survival += num(st.sp, 0) * num(rw.sp, 0.04);
+    survival += num(st.flee, 0) * num(rw.flee, 0.6);
+    survival += num(st.vit, 0) * num(rw.vit, 1);
+
+    const refBonus = ref * num(rw.refinePerLevel, 4.8);
+    const slotBonus = parsed.cardsCount * num(rw.cardValue, 20) + parsed.gemsCount * num(rw.gemValue, 14);
+    const zenyPct = num(st.zenybonus || st.zenypct || st.zeny, 0);
+    const expPct = num(st.expbonus || st.exppct || st.exp, 0);
+    const dropPct = num(st.dropbonus || st.droppct || st.drop, 0);
+
+    // Map-aware subtle scaling (without bundling any game tables)
+    const mapStr = String(currentMap || '').toLowerCase();
+    const mapSurvMul = /(torre|tower|abismo|abyss|pesadelo|nightmare|covil|lair)/.test(mapStr) ? 1.15 : 1.0;
+
+    let score = (combat * loadout.combatMul * loadout.skillMul * presetCfg.combatWeight)
+      + (survival * presetCfg.survivalWeight * mapSurvMul)
+      + refBonus
+      + slotBonus
+      + (zenyPct * (num(rw.zenyBonus, 100) / 100) * presetCfg.zenyWeight)
+      + (expPct * (num(rw.expBonus, 80) / 100) * presetCfg.expWeight)
+      + (dropPct * (num(rw.dropBonus, 100) / 100) * presetCfg.dropWeight);
+
+    // Small ascension synergy reflection
+    if (asc.burst > 0) score += (combat > survival ? 1 : 0.4) * Math.min(25, asc.burst * 0.12);
+    if (asc.survival > 0) score += (survival > 0 ? 1 : 0.4) * Math.min(20, asc.survival * 0.10);
+
+    if (score === 0) {
+      score = (num(item.power || item.score || item.ilvl || item.itemLevel, 0) + num(item.rarity, 0) * 16 + refBonus) * presetCfg.combatWeight;
+    }
+
+    score *= slotW;
+    const unmapped = parsed.unmapped.concat(loadout.unmapped, asc.unmapped);
+    if (hero && hero.skills !== undefined && hero.skills !== null && !Array.isArray(hero.skills) && !isPlainObject(hero.skills)) {
+      unmapped.push('hero.skills');
+    }
+
+    return {
+      score: Number.isFinite(score) ? Math.max(0, score) : 0,
+      zenyPct,
+      expPct,
+      dropPct,
+      unmapped,
+    };
+  }
+
+  function scoreAccPairSynergy(item1, item2) {
+    if (!item1 || !item2) return 0;
+    const syn = BALANCE_CONFIG.pairSynergy;
+    let bonus = 0;
+    if (item1.setId && item2.setId && String(item1.setId) === String(item2.setId)) {
+      bonus += num(syn.sameSetBonus, 32);
+    }
+    const s1 = extractItemStatsAndConfidence(item1).stats;
+    const s2 = extractItemStatsAndConfidence(item2).stats;
+    const hasAtk1 = num(s1.atk, 0) > 0 || num(s1.matk, 0) > 0;
+    const hasDef2 = num(s2.def, 0) > 0 || num(s2.vit, 0) > 0;
+    const hasAtk2 = num(s2.atk, 0) > 0 || num(s2.matk, 0) > 0;
+    const hasDef1 = num(s1.def, 0) > 0 || num(s1.vit, 0) > 0;
+    if ((hasAtk1 && hasDef2) || (hasAtk2 && hasDef1)) {
+      bonus += num(syn.dualStatBonus, 14);
+    }
+    const totalCrit = num(s1.crit, 0) + num(s2.crit, 0);
+    if (totalCrit > BALANCE_CONFIG.caps.crit) {
+      bonus -= (totalCrit - BALANCE_CONFIG.caps.crit) * num(syn.overcapPenalty, 0.45);
+    }
+    return bonus;
+  }
+
+  function estimatePartyNetGainPerHour(save, overrides, applyCal) {
+    const eff = getEffectiveBalanceConfig();
+    const presetCfg = eff.presets[getPreset()] || eff.presets.balanced;
+    const covil = eff.modes.covil;
+    const invMap = INVENTORY_INDEX.map;
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const currentMap = extractSaveMeta(save).currentMap;
+    const ov = overrides || null;
+
+    let totalScore = 0;
+    let zenyPct = 0;
+    let expPct = 0;
+    let dropPct = 0;
+
+    for (let h = 0; h < heroes.length; h++) {
+      const hero = heroes[h];
+      if (!isHeroCreated(hero)) continue;
+      const accItems = [null, null];
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const ovKey = `${h}:${slot}`;
+        const item = (ov && Object.prototype.hasOwnProperty.call(ov, ovKey))
+          ? ov[ovKey]
+          : resolveEquipEntry(hero, slot, invMap).item;
+        if (slot === 'acc1') accItems[0] = item;
+        if (slot === 'acc2') accItems[1] = item;
+        if (!item) continue;
+        const sc = scoreItemForHero(hero, h, item, slot, currentMap);
+        totalScore += sc.score;
+        zenyPct += sc.zenyPct;
+        expPct += sc.expPct;
+        dropPct += sc.dropPct;
+      }
+      totalScore += scoreAccPairSynergy(accItems[0], accItems[1]);
+    }
+
+    const calMul = applyCal === false ? 1.0 : getCalibrationFactor();
+    const killsPerHour = Math.max(1, covil.baseKillsPerHour + totalScore * covil.scoreToKillsFactor);
+    const grossZeny = killsPerHour * covil.zenyPerKill * (1 + zenyPct / 100) * presetCfg.zenyWeight;
+    const grossExp = killsPerHour * covil.expValuePerKill * (1 + expPct / 100) * presetCfg.expWeight;
+    const grossMat = killsPerHour * covil.materialValuePerKill * (1 + dropPct / 100) * presetCfg.dropWeight;
+    const potionCost = (covil.potionCostPerHour + covil.afkCompraCostPerHour) * presetCfg.potionBias;
+    const netPerHour = (grossZeny + grossExp + grossMat - potionCost) * calMul;
+
+    return {
+      preset: getPreset(),
+      totalScore: Number.isFinite(totalScore) ? totalScore : 0,
+      killsPerHour: Number.isFinite(killsPerHour) ? killsPerHour : 0,
+      grossZeny: Number.isFinite(grossZeny) ? grossZeny : 0,
+      grossExp: Number.isFinite(grossExp) ? grossExp : 0,
+      grossMat: Number.isFinite(grossMat) ? grossMat : 0,
+      costPerHour: Number.isFinite(potionCost) ? potionCost : 0,
+      calibrationFactor: calMul,
+      netPerHour: Number.isFinite(netPerHour) ? netPerHour : 0,
+    };
+  }
+
+  function itemMatchesSlot(item, canonicalSlot) {
+    if (!item || typeof item !== 'object') return false;
+    const raw = item.slot || item.equipSlot || item.type || '';
+    const norm = normalizeSlotName(raw);
+    if (!norm) {
+      return String(raw).toLowerCase() === 'accessory' && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2');
+    }
+    if (norm === canonicalSlot) return true;
+    if ((norm === 'acc1' || norm === 'acc2') && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2')) return true;
+    return false;
+  }
+
+  function formatItemLabel(item) {
+    if (!item || typeof item !== 'object') return L('(vazio)', '(empty)');
+    const ref = getItemRefine(item);
+    const base = String(item.name || item.defName || item.defId || item.itemId || item.id || item.uid || 'item');
+    return ref > 0 ? `+${ref} ${base}` : base;
+  }
+
+  function computeSwapCostZeny(fromItem, toItem) {
+    if (toItem && Number.isFinite(Number(toItem.equipCost))) return Math.max(0, Number(toItem.equipCost));
+    if (fromItem && Number.isFinite(Number(fromItem.unequipCost))) return Math.max(0, Number(fromItem.unequipCost));
+    return 0;
+  }
+
+  // -------------------------------------- 10-Slot Optimizer + acc1/acc2 Pair Eval
+  function analyzeEquipOptimizations(save) {
+    const invMap = flushInventoryIndexSync(save);
+    const eff = getEffectiveBalanceConfig();
+    const minRefine = getMinRefineProtect();
+    const hystPct = Math.max(0, num(eff.hysteresis && eff.hysteresis.minDeltaThreshold, 0.025)) * 100;
+    const hystAbs = Math.max(0, num(eff.hysteresis && eff.hysteresis.minAbsNetGainPerHour, 250));
+    const equippedUids = collectEquippedUids(save);
+    const reservedUids = new Set();
+    const baseline = estimatePartyNetGainPerHour(save, null, true);
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const currentMap = extractSaveMeta(save).currentMap;
+    const candidates = [];
+
+    const allFree = [];
+    invMap.forEach((meta, uid) => {
+      if (equippedUids.has(uid)) return;
+      const safety = classifyItemSafety(meta.item, minRefine);
+      if (!safety.eligible) return;
+      allFree.push(meta);
+    });
+
+    for (let h = 0; h < heroes.length; h++) {
+      const hero = heroes[h];
+      if (!isHeroCreated(hero)) continue;
+      const heroId = getHeroId(hero, h);
+      const heroName = String(hero.name || hero.job || `Hero #${h + 1}`);
+
+      // 1) Standard 8 non-accessory slots
+      const nonAccSlots = ['rightHand', 'leftHand', 'armor', 'garment', 'shoes', 'headTop', 'headMid', 'headLow'];
+      for (let s = 0; s < nonAccSlots.length; s++) {
+        const slot = nonAccSlots[s];
+        const cur = resolveEquipEntry(hero, slot, invMap);
+        if (cur.item) {
+          const curSafety = classifyItemSafety(cur.item, minRefine);
+          if (!curSafety.eligible) continue;
+        }
+        const curRes = cur.item
+          ? scoreItemForHero(hero, h, cur.item, slot, currentMap)
+          : { score: 0, unmapped: [] };
+
+        let best = null;
+        for (let i = 0; i < allFree.length; i++) {
+          const meta = allFree[i];
+          if (reservedUids.has(meta.uid)) continue;
+          if (!itemMatchesSlot(meta.item, slot)) continue;
+          const sc = scoreItemForHero(hero, h, meta.item, slot, currentMap);
+          if (sc.score <= curRes.score) continue;
+          if (!best || sc.score > best.sc.score) best = { meta, sc };
+        }
+        if (!best) continue;
+
+        const ov = {};
+        ov[`${h}:${slot}`] = best.meta.item;
+        const proj = estimatePartyNetGainPerHour(save, ov, true);
+        const swapCost = computeSwapCostZeny(cur.item, best.meta.item);
+        const deltaH = proj.netPerHour - baseline.netPerHour;
+        const deltaPct = (deltaH / Math.max(1, Math.abs(baseline.netPerHour))) * 100;
+        if (deltaH < hystAbs || deltaPct < hystPct) continue;
+
+        const conf = computeConfidence(best.sc.unmapped.concat(curRes.unmapped));
+        reservedUids.add(best.meta.uid);
+        candidates.push({
+          id: `${h}:${slot}:${cur.uid || 'empty'}:${best.meta.uid}`,
+          kind: 'single_slot',
+          heroIndex: h,
+          heroId,
+          heroName,
+          slotKey: slot,
+          nativeSlotKey: cur.nativeKey,
+          fromUid: cur.uid || null,
+          fromLabel: formatItemLabel(cur.item),
+          toUid: best.meta.uid,
+          toLabel: formatItemLabel(best.meta.item),
+          costZeny: swapCost,
+          costSummary: swapCost > 0 ? `${fmtInt(swapCost)} zeny` : '0 zeny',
+          currentNetGainPerHour: baseline.netPerHour,
+          projectedNetGainPerHour: proj.netPerHour,
+          netGainDeltaPerHour: deltaH,
+          netGainDeltaPct: deltaPct,
+          confidence: conf.level,
+          confidenceScore: conf.score,
+          unmappedFields: conf.unmappedFields,
+          saveSeq: STATE.saveSeq,
+          worldEpoch: STATE.worldEpoch,
+          autoEquip: false,
+        });
+      }
+
+      // 2) Pairwise evaluation for acc1 + acc2
+      const cur1 = resolveEquipEntry(hero, 'acc1', invMap);
+      const cur2 = resolveEquipEntry(hero, 'acc2', invMap);
+      const lock1 = !!(cur1.item && !classifyItemSafety(cur1.item, minRefine).eligible);
+      const lock2 = !!(cur2.item && !classifyItemSafety(cur2.item, minRefine).eligible);
+      if (lock1 && lock2) continue;
+
+      const curScore1 = cur1.item ? scoreItemForHero(hero, h, cur1.item, 'acc1', currentMap) : { score: 0, unmapped: [] };
+      const curScore2 = cur2.item ? scoreItemForHero(hero, h, cur2.item, 'acc2', currentMap) : { score: 0, unmapped: [] };
+      const curPairTotal = curScore1.score + curScore2.score + scoreAccPairSynergy(cur1.item, cur2.item);
+
+      const topAccs = allFree
+        .filter((m) => !reservedUids.has(m.uid) && (itemMatchesSlot(m.item, 'acc1') || itemMatchesSlot(m.item, 'acc2')))
+        .map((m) => ({ meta: m, sc: scoreItemForHero(hero, h, m.item, 'acc1', currentMap) }))
+        .sort((a, b) => b.sc.score - a.sc.score)
+        .slice(0, 8);
+
+      const pool1 = lock1
+        ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }]
+        : (cur1.item ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }] : [])
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, isCur: false })));
+
+      const pool2 = lock2
+        ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }]
+        : (cur2.item ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }] : [])
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, isCur: false })));
+
+      let bestPair = null;
+      for (let i = 0; i < pool1.length; i++) {
+        for (let j = 0; j < pool2.length; j++) {
+          const a1 = pool1[i];
+          const a2 = pool2[j];
+          if (a1.uid && a2.uid && a1.uid === a2.uid) continue;
+          if (a1.uid === cur1.uid && a2.uid === cur2.uid) continue;
+          const total = a1.sc.score + a2.sc.score + scoreAccPairSynergy(a1.item, a2.item);
+          if (total <= curPairTotal) continue;
+          if (!bestPair || total > bestPair.total) bestPair = { a1, a2, total };
+        }
+      }
+
+      if (bestPair) {
+        const ov = {};
+        ov[`${h}:acc1`] = bestPair.a1.item;
+        ov[`${h}:acc2`] = bestPair.a2.item;
+        const proj = estimatePartyNetGainPerHour(save, ov, true);
+        const deltaH = proj.netPerHour - baseline.netPerHour;
+        const deltaPct = (deltaH / Math.max(1, Math.abs(baseline.netPerHour))) * 100;
+        if (deltaH >= hystAbs && deltaPct >= hystPct) {
+          const changed1 = !lock1 && bestPair.a1.uid !== cur1.uid;
+          const changed2 = !lock2 && bestPair.a2.uid !== cur2.uid;
+          if (changed1 && changed2) {
+            reservedUids.add(bestPair.a1.uid);
+            reservedUids.add(bestPair.a2.uid);
+            const conf = computeConfidence(bestPair.a1.sc.unmapped.concat(bestPair.a2.sc.unmapped));
+            const cost = computeSwapCostZeny(cur1.item, bestPair.a1.item) + computeSwapCostZeny(cur2.item, bestPair.a2.item);
+            candidates.push({
+              id: `${h}:acc1+acc2:${cur1.uid || 'empty'}+${cur2.uid || 'empty'}:${bestPair.a1.uid}+${bestPair.a2.uid}`,
+              kind: 'acc_pair',
+              heroIndex: h,
+              heroId,
+              heroName,
+              slotKey: 'acc1+acc2',
+              nativeSlotKey: 'acc1+acc2',
+              fromUid: cur1.uid || null,
+              fromUid2: cur2.uid || null,
+              fromLabel: `${formatItemLabel(cur1.item)} / ${formatItemLabel(cur2.item)}`,
+              toUid: bestPair.a1.uid,
+              toUid2: bestPair.a2.uid,
+              toLabel: `${formatItemLabel(bestPair.a1.item)} / ${formatItemLabel(bestPair.a2.item)}`,
+              costZeny: cost,
+              costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
+              currentNetGainPerHour: baseline.netPerHour,
+              projectedNetGainPerHour: proj.netPerHour,
+              netGainDeltaPerHour: deltaH,
+              netGainDeltaPct: deltaPct,
+              confidence: conf.level,
+              confidenceScore: conf.score,
+              unmappedFields: conf.unmappedFields,
+              saveSeq: STATE.saveSeq,
+              worldEpoch: STATE.worldEpoch,
+              autoEquip: false,
+            });
+          } else {
+            const slotKey = changed1 ? 'acc1' : 'acc2';
+            const curE = changed1 ? cur1 : cur2;
+            const nextE = changed1 ? bestPair.a1 : bestPair.a2;
+            reservedUids.add(nextE.uid);
+            const conf = computeConfidence(nextE.sc.unmapped);
+            const cost = computeSwapCostZeny(curE.item, nextE.item);
+            candidates.push({
+              id: `${h}:${slotKey}:${curE.uid || 'empty'}:${nextE.uid}`,
+              kind: 'single_slot',
+              heroIndex: h,
+              heroId,
+              heroName,
+              slotKey,
+              nativeSlotKey: curE.nativeKey,
+              fromUid: curE.uid || null,
+              fromLabel: formatItemLabel(curE.item),
+              toUid: nextE.uid,
+              toLabel: formatItemLabel(nextE.item),
+              costZeny: cost,
+              costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
+              currentNetGainPerHour: baseline.netPerHour,
+              projectedNetGainPerHour: proj.netPerHour,
+              netGainDeltaPerHour: deltaH,
+              netGainDeltaPct: deltaPct,
+              confidence: conf.level,
+              confidenceScore: conf.score,
+              unmappedFields: conf.unmappedFields,
+              saveSeq: STATE.saveSeq,
+              worldEpoch: STATE.worldEpoch,
+              autoEquip: false,
+            });
+          }
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.netGainDeltaPerHour - a.netGainDeltaPerHour);
+    return {
+      baseline,
+      inventorySummary: summarizeInventoryGuards(save),
+      candidates,
+      hysteresisPct: hystPct,
+      hysteresisAbs: hystAbs,
+      minRefineProtect: minRefine,
+      analyzedAt: new Date().toISOString(),
+    };
+  }
+
+  // ---------------------------- Quartet Simulator (partySize = 4, up to 16 heroes)
+  const quartetCache = new Map();
+
+  function evaluateSingleHeroForMode(hero, idx, mode, targetNum, invMap, currentMap) {
+    const role = resolveEffectiveHeroRole(hero, idx);
+    const created = isHeroCreated(hero);
+    if (!created) {
+      return {
+        heroIndex: idx,
+        heroId: getHeroId(hero, idx),
+        name: String((hero && hero.name) || `Slot #${idx + 1}`),
+        role,
+        created: false,
+        eligibleForImmediateSwap: false,
+        power: 0,
+        survival: 0,
+        farm: 0,
+        burst: 0,
+      };
+    }
+
+    const st = (hero && isPlainObject(hero.stats)) ? hero.stats : {};
+    const asc = parseAscensionBonus(hero);
+    const loadout = parseLoadoutScale(hero);
+    const lvl = Math.max(1, num(hero.level || hero.baseLevel, 1));
+    let gearScore = 0;
+    let zenyPct = 0;
+    let expPct = 0;
+    let dropPct = 0;
+
+    for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+      const slot = CANONICAL_EQUIP_SLOTS[s];
+      const item = resolveEquipEntry(hero, slot, invMap).item;
+      if (!item) continue;
+      const sc = scoreItemForHero(hero, idx, item, slot, currentMap);
+      gearScore += sc.score;
+      zenyPct += sc.zenyPct;
+      expPct += sc.expPct;
+      dropPct += sc.dropPct;
+    }
+
+    const baseAtk = num(st.atk, 0) + num(st.matk, 0) + lvl * 6;
+    const baseDef = num(st.def, 0) + num(st.mdef, 0) + num(st.hp, 0) * 0.04 + lvl * 4;
+    const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0);
+    const survival = baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0);
+    const farm = gearScore + zenyPct * 2.5 + expPct * 1.8 + dropPct * 2.2 + asc.farm;
+
+    return {
+      heroIndex: idx,
+      heroId: getHeroId(hero, idx),
+      name: String(hero.name || hero.job || `Hero #${idx + 1}`),
+      role,
+      level: lvl,
+      created: true,
+      eligibleForImmediateSwap: true,
+      power: mode === 'wb' ? burst : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
+      survival,
+      farm,
+      burst,
+    };
+  }
+
+  function scoreQuartet(team, mode, targetNum) {
+    const mCfg = BALANCE_CONFIG.modes[mode] || BALANCE_CONFIG.modes.covil;
+    const hasTank = team.some((h) => h.role === 'tank');
+    const hasSupport = team.some((h) => h.role === 'support');
+    const dpsCount = team.filter((h) => h.role === 'dps').length;
+
+    let sumBurst = 0;
+    let sumSurv = 0;
+    let sumFarm = 0;
+    for (let i = 0; i < team.length; i++) {
+      sumBurst += team[i].burst;
+      sumSurv += team[i].survival;
+      sumFarm += team[i].farm;
+    }
+
+    if (mode === 'torre') {
+      const threat = mCfg.baseFloorThreat + Math.max(1, targetNum) * mCfg.threatPerFloor;
+      const survMargin = (sumSurv * (hasTank ? 1.25 : 0.88) * (hasSupport ? 1.22 : 0.90)) / Math.max(1, threat);
+      const wipeRiskPct = Math.max(0, Math.min(99, (1.35 - survMargin) * 65));
+      const clearSpeed = sumBurst * (dpsCount >= 1 ? 1.15 : 0.95);
+      const score = (survMargin * 260 * mCfg.survivalWeight) + (clearSpeed * mCfg.clearSpeedWeight) - (wipeRiskPct * 8 * mCfg.wipePenaltyWeight);
+      return { score, wipeRiskPct, metricLabel: `Wipe: ${wipeRiskPct.toFixed(0)}%` };
+    }
+
+    if (mode === 'wb') {
+      const supportMul = hasSupport ? mCfg.supportUptimeBonus : 1.0;
+      const burst = sumBurst * mCfg.burstWeight * supportMul;
+      const sustained = (sumBurst * 0.85 + sumSurv * 0.25) * mCfg.sustainedWeight;
+      const score = burst + sustained;
+      return { score, wipeRiskPct: 0, metricLabel: `DPS est.: ${fmtInt(score)}` };
+    }
+
+    if (mode === 'abismo') {
+      const abyss = BALANCE_CONFIG.modes.abismo;
+      const threat = abyss.baseDepthThreat + Math.max(1, targetNum) * abyss.threatPerDepth;
+      const depthPenalty = Math.max(0.45, 1 - Math.max(0, targetNum - 1) * abyss.depthPenaltyPerLevel);
+      const mitMargin = (sumSurv * (hasTank ? 1.30 : 0.85) * (hasSupport ? 1.25 : 0.88)) / Math.max(1, threat);
+      const wipeRiskPct = Math.max(0, Math.min(99, (1.45 - mitMargin) * 68));
+      const sustainedDps = sumBurst * depthPenalty * (dpsCount >= 1 ? 1.15 : 0.95);
+      const score = (mitMargin * 280 * abyss.mitigationWeight) + (sustainedDps * abyss.sustainedDpsWeight) - (wipeRiskPct * 9 * abyss.wipePenaltyWeight);
+      return { score, wipeRiskPct, metricLabel: `Abismo ${targetNum} · Wipe: ${wipeRiskPct.toFixed(0)}%`, threat };
+    }
+
+    // Covil: net gain/h (XP + Zeny + non-matFav materials - potions/afkCompra)
+    const covil = BALANCE_CONFIG.modes.covil;
+    const presetCfg = (getEffectiveBalanceConfig().presets[getPreset()] || BALANCE_CONFIG.presets.balanced);
+    const gross = (covil.baseKillsPerHour + sumFarm * covil.scoreToKillsFactor) * (covil.zenyPerKill + covil.expValuePerKill + covil.materialValuePerKill) * presetCfg.zenyWeight;
+    const upkeep = (covil.potionCostPerHour + covil.afkCompraCostPerHour) * presetCfg.potionBias;
+    const netPerHour = (gross - upkeep) * getCalibrationFactor();
+    return { score: netPerHour, wipeRiskPct: 0, metricLabel: `${fmtInt(netPerHour)}/h` };
+  }
+
+  function matchHeroClassId(hero) {
+    if (!hero || typeof hero !== 'object') return '';
+    const raw = `${hero.classId || ''} ${hero.className || ''} ${hero.job || ''} ${hero.name || ''}`.toLowerCase();
+    for (let i = 0; i < RAGNAIDLE_CLASSES.length; i++) {
+      const cls = RAGNAIDLE_CLASSES[i];
+      if (raw.includes(cls.id)) return cls.id;
+      for (let j = 0; j < cls.aliases.length; j++) {
+        if (raw.includes(cls.aliases[j])) return cls.id;
+      }
+    }
+    return '';
+  }
+
+  function computeMilestoneGap(bestQuartet, mode, targetNum) {
+    if (!bestQuartet || !bestQuartet.members || !bestQuartet.members.length) {
+      return {
+        nextTarget: String(targetNum),
+        ready: false,
+        gapTextPt: 'Crie ou ative ate 4 herois para iniciar a simulacao.',
+        gapTextEn: 'Create or activate up to 4 heroes to start simulating.',
+      };
+    }
+    const nextNum = targetNum + 1;
+    if (mode === 'torre') {
+      const nextEval = scoreQuartet(bestQuartet.members, 'torre', nextNum);
+      const ready = nextEval.wipeRiskPct <= 20;
+      return {
+        nextTarget: `${L('Andar', 'Floor')} ${nextNum}`,
+        ready,
+        gapTextPt: ready
+          ? `Pronto para o andar ${nextNum} (risco de wipe ${nextEval.wipeRiskPct.toFixed(0)}%).`
+          : `Falta mitigacao/DPS para andar ${nextNum}: reduza wipe de ${nextEval.wipeRiskPct.toFixed(0)}% para <= 20%.`,
+        gapTextEn: ready
+          ? `Ready for floor ${nextNum} (wipe risk ${nextEval.wipeRiskPct.toFixed(0)}%).`
+          : `Need mitigation/DPS for floor ${nextNum}: lower wipe risk from ${nextEval.wipeRiskPct.toFixed(0)}% to <= 20%.`,
+      };
+    }
+    if (mode === 'abismo') {
+      const nextEval = scoreQuartet(bestQuartet.members, 'abismo', nextNum);
+      const ready = nextEval.wipeRiskPct <= 25;
+      return {
+        nextTarget: `${L('Camada', 'Depth')} ${nextNum}`,
+        ready,
+        gapTextPt: ready
+          ? `Pronto para camada ${nextNum} do Abismo (wipe ${nextEval.wipeRiskPct.toFixed(0)}%).`
+          : `Falta resistencia/sustained DPS para camada ${nextNum}: wipe atual ${nextEval.wipeRiskPct.toFixed(0)}% (meta <= 25%).`,
+        gapTextEn: ready
+          ? `Ready for Abyss depth ${nextNum} (wipe ${nextEval.wipeRiskPct.toFixed(0)}%).`
+          : `Need mitigation/sustained DPS for depth ${nextNum}: wipe ${nextEval.wipeRiskPct.toFixed(0)}% (target <= 25%).`,
+      };
+    }
+    if (mode === 'wb') {
+      const nextTierScore = Math.max(1000, targetNum * 1200);
+      const diff = nextTierScore - bestQuartet.score;
+      const ready = diff <= 0;
+      return {
+        nextTarget: `Tier ${nextNum}`,
+        ready,
+        gapTextPt: ready
+          ? `Meta de dano WB atingida (+${fmtInt(-diff)} acima do tier ${targetNum}).`
+          : `Faltam ~${fmtInt(diff)} de DPS/burst estimado para o marco WB tier ${targetNum}.`,
+        gapTextEn: ready
+          ? `WB damage milestone reached (+${fmtInt(-diff)} above tier ${targetNum}).`
+          : `Need ~${fmtInt(diff)} more est. burst/DPS for WB tier ${targetNum}.`,
+      };
+    }
+    const targetNet = Math.max(5000, targetNum * 8000);
+    const diff = targetNet - bestQuartet.score;
+    const ready = diff <= 0;
+    return {
+      nextTarget: `${fmtInt(targetNet)}/h`,
+      ready,
+      gapTextPt: ready
+        ? `Covil acima da meta liquida (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
+        : `Faltam ~${fmtInt(diff)}/h de ganho liquido para atingir a meta do Covil.`,
+      gapTextEn: ready
+        ? `Lair above net target (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
+        : `Need ~${fmtInt(diff)}/h more net gain to hit Lair target.`,
+    };
+  }
+
+  function buildImprovementSuggestions(save, bestQuartet, mode) {
+    const out = [];
+    const members = (bestQuartet && bestQuartet.members) || [];
+    const hasTank = members.some((m) => m.role === 'tank');
+    const hasSupport = members.some((m) => m.role === 'support');
+    const equipCands = STATE.lastPlan && Array.isArray(STATE.lastPlan.candidates) ? STATE.lastPlan.candidates.length : 0;
+
+    if (equipCands > 0) {
+      out.push({ category: 'equip', pt: `${equipCands} upgrade(s) de equipamento disponivel(is) nos 10 slots (use Otimizar).`, en: `${equipCands} free gear upgrade(s) available across 10 slots (use Optimize).` });
+    } else {
+      out.push({ category: 'equip', pt: 'Revise slots vazios ou par acc1/acc2 livre acima do limiar de histerese.', en: 'Check empty slots or free acc1/acc2 pair above hysteresis threshold.' });
+    }
+    if (!hasTank && (mode === 'torre' || mode === 'abismo')) {
+      out.push({ category: 'stats', pt: 'Priorize VIT/DEF/MDEF ou trave um Tank em roleLocks para reduzir wipe.', en: 'Prioritize VIT/DEF/MDEF or lock a Tank in roleLocks to lower wipe risk.' });
+    } else {
+      out.push({ category: 'stats', pt: 'Distribua atributos alinhados ao papel (STR/DEX DPS, INT/VIT Suporte, VIT Tank).', en: 'Align stats to role (STR/DEX DPS, INT/VIT Support, VIT Tank).' });
+    }
+    if (!hasSupport && (mode === 'torre' || mode === 'abismo' || mode === 'wb')) {
+      out.push({ category: 'skills', pt: 'Inclua Suporte (Arcebispo/Feiticeiro/Trovador) e eleve levels/cores do loadout.', en: 'Include Support (Arch Bishop/Sorcerer/Minstrel) and level loadout cores.' });
+    } else {
+      out.push({ category: 'skills', pt: 'Ajuste branch e levels de skills no loadout para o conteudo selecionado.', en: 'Tune loadout branch and skill levels for the selected content mode.' });
+    }
+    if (mode === 'wb') {
+      out.push({ category: 'ascension', pt: 'Foque ascension ofensiva: lethal, slayer, rc_* e sz_*.', en: 'Focus offensive ascension: lethal, slayer, rc_*, and sz_*.' });
+    } else if (mode === 'covil') {
+      out.push({ category: 'ascension', pt: 'Foque ascension de farm: greed e fortune (respeitando matFav).', en: 'Focus farm ascension: greed and fortune (respecting matFav).' });
+    } else {
+      out.push({ category: 'ascension', pt: 'Foque ascension defensiva: bulwark e endure para segurar o andar/camada.', en: 'Focus defensive ascension: bulwark and endure to hold floor/depth.' });
+    }
+    out.push({
+      category: 'refine',
+      pt: `Considere refino seguro ate +${getMinRefineProtect() - 1} nos slots principais (protegendo +${getMinRefineProtect()}+ e matFav).`,
+      en: `Consider safe refining up to +${Math.max(0, getMinRefineProtect() - 1)} on main slots (protecting +${getMinRefineProtect()}+ and matFav).`,
+    });
+    return out;
+  }
+
+  function simulateQuartets(save, opts) {
+    const o = opts || {};
+    const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
+    const target = String(o.target !== undefined ? o.target : getTarget());
+    const targetNum = Math.max(1, num(target, 1));
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}`;
+
+    if (!o.force && quartetCache.has(cacheKey)) {
+      return quartetCache.get(cacheKey);
+    }
+
+    const invMap = INVENTORY_INDEX.map;
+    const currentMap = extractSaveMeta(save).currentMap;
+    const rawHeroes = Array.isArray(save && save.heroes) ? save.heroes.slice(0, MAX_ROSTER) : [];
+    const roster = rawHeroes.map((h, i) => {
+      const ev = evaluateSingleHeroForMode(h, i, mode, targetNum, invMap, currentMap);
+      ev.classId = matchHeroClassId(h);
+      return ev;
+    });
+    const matchedClassIds = new Set(roster.map((r) => r.classId).filter(Boolean));
+    const uncreatedClasses = RAGNAIDLE_CLASSES
+      .filter((c) => !matchedClassIds.has(c.id))
+      .map((c) => ({
+        classId: c.id,
+        name: getLang() === 'en' ? c.en : c.pt,
+        defaultRole: c.defaultRole,
+        created: false,
+        eligibleForImmediateSwap: false,
+      }));
+
+    const createdHeroes = roster.filter((h) => h.created);
+
+    // Role-based pruning: keep top candidates per role bucket
+    const byRole = { tank: [], support: [], dps: [], flex: [] };
+    createdHeroes.forEach((h) => { (byRole[h.role] || byRole.flex).push(h); });
+    Object.keys(byRole).forEach((r) => byRole[r].sort((a, b) => b.power - a.power));
+
+    const pruned = []
+      .concat(byRole.tank.slice(0, 3))
+      .concat(byRole.support.slice(0, 3))
+      .concat(byRole.dps.slice(0, 5))
+      .concat(byRole.flex.slice(0, 3));
+    const seenIds = new Set();
+    const pool = pruned.filter((h) => {
+      if (seenIds.has(h.heroId)) return false;
+      seenIds.add(h.heroId);
+      return true;
+    }).slice(0, 10);
+
+    const results = [];
+    const needSize = Math.min(PARTY_SIZE, pool.length);
+    const cur = [];
+    function combine(start) {
+      if (cur.length === needSize) {
+        const evalRes = scoreQuartet(cur, mode, targetNum);
+        results.push({
+          members: cur.slice(),
+          score: evalRes.score,
+          wipeRiskPct: evalRes.wipeRiskPct,
+          metricLabel: evalRes.metricLabel,
+          uncreatedSlots: Math.max(0, PARTY_SIZE - needSize),
+        });
+        return;
+      }
+      for (let i = start; i <= pool.length - (needSize - cur.length); i++) {
+        cur.push(pool[i]);
+        combine(i + 1);
+        cur.pop();
+      }
+    }
+    if (needSize > 0) combine(0);
+    results.sort((a, b) => b.score - a.score);
+
+    const currentParty = createdHeroes.slice(0, PARTY_SIZE);
+    const currentEval = currentParty.length ? scoreQuartet(currentParty, mode, targetNum) : { score: 0, wipeRiskPct: 0, metricLabel: '-' };
+    const best = results[0] || null;
+    const fromTo = {
+      fromNames: currentParty.map((m) => m.name),
+      toNames: best ? best.members.map((m) => m.name) : [],
+      fromMetric: currentEval.metricLabel,
+      toMetric: best ? best.metricLabel : '-',
+      scoreDelta: best ? (best.score - currentEval.score) : 0,
+    };
+    const milestoneGap = computeMilestoneGap(best, mode, targetNum);
+    const improvementSuggestions = buildImprovementSuggestions(save, best, mode);
+
+    const payload = {
+      mode,
+      target,
+      partySize: PARTY_SIZE,
+      classCatalogCount: RAGNAIDLE_CLASSES.length,
+      rosterCount: roster.length,
+      roster,
+      uncreatedClasses,
+      top: results.slice(0, 3),
+      fromTo,
+      milestoneGap,
+      improvementSuggestions,
+      cacheKey,
+      computedAt: new Date().toISOString(),
+    };
+
+    if (quartetCache.size >= QUARTET_CACHE_LIMIT) {
+      const oldestKey = quartetCache.keys().next().value;
+      quartetCache.delete(oldestKey);
+    }
+    quartetCache.set(cacheKey, payload);
+    STATE.lastQuartets = payload;
+    return payload;
+  }
+
+  // ------------------------------ Schema Drift Detection + Fingerprint Diff
+  function buildSchemaFingerprint(save) {
+    const fp = {};
+    if (!save || typeof save !== 'object') return fp;
+
+    const tagOf = (v) => {
+      if (v === null) return 'null';
+      if (Array.isArray(v)) return 'array';
+      return typeof v;
+    };
+
+    const topKeys = Object.keys(save).sort().slice(0, 60);
+    for (let i = 0; i < topKeys.length; i++) {
+      const k = topKeys[i];
+      fp[k] = tagOf(save[k]);
+    }
+    const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+    if (heroes[0] && isPlainObject(heroes[0])) {
+      Object.keys(heroes[0]).sort().slice(0, 40).forEach((hk) => {
+        fp[`heroes[].${hk}`] = tagOf(heroes[0][hk]);
+      });
+      if (isPlainObject(heroes[0].equip)) {
+        Object.keys(heroes[0].equip).sort().slice(0, 20).forEach((ek) => {
+          fp[`heroes[].equip.${ek}`] = tagOf(heroes[0].equip[ek]);
+        });
+      }
+    }
+    if (Array.isArray(save.inventory) && save.inventory[0] && isPlainObject(save.inventory[0])) {
+      Object.keys(save.inventory[0]).sort().slice(0, 30).forEach((ik) => {
+        fp[`inventory[].${ik}`] = tagOf(save.inventory[0][ik]);
+      });
+    }
+    return fp;
+  }
+
+  function diffFingerprints(prevFp, curFp) {
+    const prev = isPlainObject(prevFp) ? prevFp : {};
+    const cur = isPlainObject(curFp) ? curFp : {};
+    const added = [];
+    const removed = [];
+    const typeChanged = [];
+
+    Object.keys(cur).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, k)) added.push(k);
+      else if (prev[k] !== cur[k]) typeChanged.push({ path: k, prevType: prev[k], nextType: cur[k] });
+    });
+    Object.keys(prev).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(cur, k)) removed.push(k);
+    });
+    return { added, removed, typeChanged };
+  }
+
+  function detectSchemaDrift(save, opts) {
+    const o = opts || {};
+    const modulesAffected = new Set();
+    const missingFields = [];
+    const invalidValues = [];
+    const addMissing = (mod, field) => {
+      modulesAffected.add(mod);
+      const t = `${mod}.${field}`;
+      if (!missingFields.includes(t)) missingFields.push(t);
+    };
+    const addInvalid = (mod, field, detail) => {
+      modulesAffected.add(mod);
+      const t = `${mod}.${field}: ${detail}`;
+      if (!invalidValues.includes(t) && invalidValues.length < 30) invalidValues.push(t);
+    };
+
+    const curFp = buildSchemaFingerprint(save);
+    let diff = { added: [], removed: [], typeChanged: [] };
+
+    if (!save || typeof save !== 'object') {
+      addMissing('save', SAVE_PREFIX + '<uuid>');
+    } else {
+      const meta = extractSaveMeta(save);
+      if (meta.saveSeq === null) addMissing('save', 'saveSeq');
+      if (meta.worldEpoch === null) addMissing('save', 'worldEpoch');
+      if (!Array.isArray(save.heroes)) {
+        addMissing('heroes', 'heroes[]');
+      } else {
+        for (let i = 0; i < Math.min(save.heroes.length, MAX_ROSTER); i++) {
+          const h = save.heroes[i];
+          if (!isPlainObject(h)) { addInvalid('heroes', `heroes[${i}]`, 'non-object'); continue; }
+          if (!isPlainObject(h.equip)) addMissing('equip', `heroes[${i}].equip`);
+        }
+      }
+      if (save.inventory === undefined || save.inventory === null || typeof save.inventory !== 'object') {
+        addMissing('inventory', 'inventory');
+      }
+
+      const savedFp = PROFILE_CONFIG.schemaFingerprint;
+      if (isPlainObject(savedFp) && Object.keys(savedFp).length > 0) {
+        diff = diffFingerprints(savedFp, curFp);
+        if (diff.removed.length > 0 || diff.typeChanged.length > 0) {
+          modulesAffected.add('schemaFingerprint');
+        }
+      } else if (!o.dryRun && missingFields.length === 0 && invalidValues.length === 0) {
+        patchProfileConfig({ schemaFingerprint: curFp });
+      }
+    }
+
+    const ok = missingFields.length === 0 && invalidValues.length === 0 && diff.removed.length === 0 && diff.typeChanged.length === 0;
+    const report = {
+      ok,
+      checkedAt: new Date().toISOString(),
+      modulesAffected: Array.from(modulesAffected),
+      missingFields,
+      invalidValues,
+      diff,
+      currentFingerprint: curFp,
+    };
+
+    if (!ok) {
+      pushDriftEntry({
+        ts: report.checkedAt,
+        code: 'SCHEMA_DRIFT',
+        modules: report.modulesAffected,
+        detail: maskSensitiveText(missingFields.concat(invalidValues).slice(0, 5).join('; ') || `+${diff.added.length}/-${diff.removed.length}/~${diff.typeChanged.length}`),
+      });
+    }
+    STATE.lastDriftReport = report;
+    return report;
+  }
+
+  function acceptCurrentFingerprint() {
+    if (!STATE.save) return;
+    const fp = buildSchemaFingerprint(STATE.save);
+    patchProfileConfig({ schemaFingerprint: fp });
+    detectSchemaDrift(STATE.save, { dryRun: true });
+    showToast(L('Novo schema fingerprint salvo no perfil.', 'New schema fingerprint saved to profile.'), 'ok');
+    scheduleRender();
+  }
+
+  function buildDriftDiagnosticJson() {
+    const report = STATE.lastDriftReport || detectSchemaDrift(STATE.save, { dryRun: true });
+    const rawJson = JSON.stringify({
+      scriptVersion: VERSION,
+      legacyAuto: LEGACY_AUTO,
+      profileId: getProfileId(),
+      timestamp: new Date().toISOString(),
+      saveMeta: {
+        hasSave: !!STATE.save,
+        uuidMasked: STATE.saveUuidMasked || '(none)',
+        saveSeq: STATE.saveSeq,
+        worldEpoch: STATE.worldEpoch,
+        currentMap: STATE.currentMap,
+        rawLength: STATE.rawLength,
+        rawHash: STATE.rawHash,
+      },
+      preset: getPreset(),
+      mode: getMode(),
+      target: getTarget(),
+      minRefineProtect: getMinRefineProtect(),
+      calibrationFactor: Number(getCalibrationFactor().toFixed(3)),
+      inventorySummary: summarizeInventoryGuards(STATE.save),
+      modulesAffected: report.modulesAffected,
+      missingFields: report.missingFields,
+      invalidValues: report.invalidValues,
+      fingerprintDiff: report.diff,
+      recentErrors: ERROR_RING.getAll().slice(-10),
+    }, null, 2);
+    return maskSensitiveText(rawJson);
+  }
+
+  function copyDriftDiagnostic() {
+    const text = buildDriftDiagnosticJson();
+    const ok = () => showToast(L('Diagnostico copiado (sem tokens/UUIDs crus)!', 'Diagnostics copied (no raw tokens/UUIDs)!'), 'ok');
+    const fail = () => showToast(L('Falha ao copiar diagnostico.', 'Failed to copy diagnostics.'), 'err');
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text).then(ok).catch(() => { fallbackCopy(text) ? ok() : fail(); });
+        return text;
+      }
+    } catch (_) { /* fallback */ }
+    fallbackCopy(text) ? ok() : fail();
+    return text;
+  }
+
+  function fallbackCopy(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------ Atomic Approval Queue
+  function postApprovalState() {
+    const items = STATE.queue.slice(0, 5).map((q) => ({
+      category: q.slotKey,
+      title: `${q.heroName}: ${q.fromLabel} -> ${q.toLabel} (${fmtSigned(q.netGainDeltaPct, 1)}%)`,
+    }));
+    postDesktop('approval_pending', {
+      count: STATE.queue.length,
+      summary: items.map((x) => `${x.category}: ${x.title}`).join('; '),
+      items,
+    });
+  }
+
+  function optimizeAndQueueAll() {
+    if (!STATE.save) {
+      showToast(L('Nenhum save v3 ativo encontrado.', 'No active v3 save found.'), 'warn');
+      return 0;
+    }
+    const plan = analyzeEquipOptimizations(STATE.save);
+    STATE.lastPlan = plan;
+    let added = 0;
+    for (let i = 0; i < plan.candidates.length; i++) {
+      const c = plan.candidates[i];
+      if (!STATE.queue.some((q) => q.id === c.id)) {
+        // Explicit opt-in only: ALWAYS false when queued
+        STATE.queue.push(Object.assign({}, c, { autoEquip: false, queuedAt: new Date().toISOString() }));
+        added++;
+      }
+    }
+    postApprovalState();
+    showToast(
+      added > 0
+        ? L(`${added} acao(oes) calculada(s) e enviada(s) para a Fila.`, `${added} action(s) calculated and queued.`)
+        : L('Nenhum upgrade acima da histerese encontrado.', 'No upgrade above hysteresis threshold.'),
+      added > 0 ? 'ok' : 'warn'
+    );
+    scheduleRender();
+    return added;
+  }
+
+  function enqueueCandidate(candidateId) {
+    const plan = STATE.lastPlan;
+    if (!plan || !Array.isArray(plan.candidates)) return false;
+    const cand = plan.candidates.find((c) => c.id === candidateId);
+    if (!cand) return false;
+    if (STATE.queue.some((q) => q.id === cand.id)) return false;
+    STATE.queue.push(Object.assign({}, cand, { autoEquip: false, queuedAt: new Date().toISOString() }));
+    postApprovalState();
+    showToast(L('Acao enviada para a Fila.', 'Action sent to Queue.'), 'ok');
+    scheduleRender();
+    return true;
+  }
+
+  function toggleQueueItemAutoEquip(actionId, enabled) {
+    for (let i = 0; i < STATE.queue.length; i++) {
+      if (STATE.queue[i].id === actionId) {
+        STATE.queue[i].autoEquip = !!enabled;
+        break;
+      }
+    }
+    scheduleRender();
+  }
+
+  function toggleQueueBatchAutoEquip(enabled) {
+    const flag = !!enabled;
+    for (let i = 0; i < STATE.queue.length; i++) {
+      STATE.queue[i].autoEquip = flag;
+    }
+    scheduleRender();
+  }
+
+  function removeQueueItem(actionId) {
+    STATE.queue = STATE.queue.filter((q) => q.id !== actionId);
+    postApprovalState();
+    scheduleRender();
+  }
+
+  function clearQueue() {
+    STATE.queue = [];
+    postApprovalState();
+    scheduleRender();
+  }
+
+  function tryExecuteViaGameBridge(action) {
+    const bridge = window.__ragnaidleBridge;
+    if (bridge && typeof bridge.equipItem === 'function') {
+      try {
+        const res = bridge.equipItem({
+          heroIndex: action.heroIndex,
+          heroId: action.heroId,
+          slot: action.nativeSlotKey || action.slotKey,
+          uid: action.toUid,
+          uid2: action.toUid2 || null,
+          expectedFromUid: action.fromUid,
+          expectedFromUid2: action.fromUid2 || null,
+          expectedWorldEpoch: action.worldEpoch,
+        });
+        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
+      } catch (err) {
+        recordError('gameBridge.equipItem', err);
+        return { executed: false, reason: 'bridge_error' };
+      }
+    }
+    return { executed: false, reason: 'no_live_bridge' };
+  }
+
+  function executeApprovalBatchAtomic() {
+    if (!STATE.queue.length || STATE.approvalRunning) return { ok: false, reason: 'empty_or_busy' };
+    STATE.approvalRunning = true;
+    postDesktop('approval_running', { running: true });
+
+    try {
+      const fresh = readSaveReadOnly(true);
+      if (!fresh.found || !fresh.save) {
+        pushHistory({ kind: 'batch_abort', status: 'aborted', detail: 'no_active_save' });
+        showToast(L('Abortado: save ativo nao encontrado.', 'Aborted: active save not found.'), 'err');
+        return { ok: false, reason: 'no_active_save' };
+      }
+      const save = fresh.save;
+      const meta = extractSaveMeta(save);
+      const invMap = flushInventoryIndexSync(save);
+      const minRefine = getMinRefineProtect();
+      const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+
+      // Full atomic pre-flight checks
+      for (let i = 0; i < STATE.queue.length; i++) {
+        const act = STATE.queue[i];
+        if (act.worldEpoch !== null && meta.worldEpoch !== null && String(act.worldEpoch) !== String(meta.worldEpoch)) {
+          STATE.queue = [];
+          pushHistory({ kind: 'batch_abort', status: 'aborted', detail: 'worldEpoch_mismatch' });
+          showToast(L('Lote abortado: worldEpoch mudou. Nada foi alterado.', 'Batch aborted: worldEpoch changed. Nothing modified.'), 'err');
+          return { ok: false, reason: 'worldEpoch_mismatch' };
+        }
+        const hero = heroes[act.heroIndex];
+        if (!hero || !isHeroCreated(hero)) {
+          pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `hero_unavailable:${act.heroIndex}` });
+          showToast(L('Lote abortado: heroi indisponivel.', 'Batch aborted: hero unavailable.'), 'err');
+          return { ok: false, reason: 'hero_unavailable' };
+        }
+        const slotsToCheck = act.kind === 'acc_pair'
+          ? [{ slot: 'acc1', from: act.fromUid, to: act.toUid }, { slot: 'acc2', from: act.fromUid2, to: act.toUid2 }]
+          : [{ slot: act.slotKey, from: act.fromUid, to: act.toUid }];
+
+        for (let k = 0; k < slotsToCheck.length; k++) {
+          const sc = slotsToCheck[k];
+          const cur = resolveEquipEntry(hero, sc.slot, invMap);
+          if ((cur.uid || null) !== (sc.from || null)) {
+            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `slot_changed:${sc.slot}` });
+            showToast(L(`Lote abortado: slot ${sc.slot} mudou.`, `Batch aborted: slot ${sc.slot} changed.`), 'err');
+            return { ok: false, reason: 'slot_changed' };
+          }
+          if (cur.item) {
+            const curS = classifyItemSafety(cur.item, minRefine);
+            if (!curS.eligible) {
+              pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `equipped_veto:${curS.vetoReason}` });
+              showToast(L(`Lote abortado: item equipado protegido (${curS.vetoReason}).`, `Batch aborted: equipped item protected (${curS.vetoReason}).`), 'err');
+              return { ok: false, reason: curS.vetoReason };
+            }
+          }
+          const candMeta = invMap.get(sc.to);
+          if (!candMeta) {
+            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_missing:${sc.to}` });
+            showToast(L('Lote abortado: item candidato ausente.', 'Batch aborted: candidate item missing.'), 'err');
+            return { ok: false, reason: 'cand_missing' };
+          }
+          const candS = classifyItemSafety(candMeta.item, minRefine);
+          if (!candS.eligible) {
+            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_veto:${candS.vetoReason}` });
+            showToast(L(`Lote abortado: candidato bloqueado (${candS.vetoReason}).`, `Batch aborted: candidate blocked (${candS.vetoReason}).`), 'err');
+            return { ok: false, reason: candS.vetoReason };
+          }
+        }
+      }
+
+      const baselineNet = estimatePartyNetGainPerHour(save, null, false).netPerHour;
+      const expectedTotalDelta = STATE.queue.reduce((acc, a) => acc + num(a.netGainDeltaPerHour, 0), 0);
+
+      let autoCount = 0;
+      let manualCount = 0;
+      let bridgeBlocked = 0;
+      const batch = STATE.queue.slice();
+
+      for (let i = 0; i < batch.length; i++) {
+        const act = batch[i];
+        if (!act.autoEquip) {
+          manualCount++;
+          pushHistory({ kind: 'guided_review', status: 'reviewed', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+          continue;
+        }
+        const res = tryExecuteViaGameBridge(act);
+        if (res.executed) {
+          autoCount++;
+          pushHistory({ kind: 'auto_equip', status: 'executed', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+        } else {
+          bridgeBlocked++;
+          pushHistory({ kind: 'auto_equip', status: 'blocked_no_bridge', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
+        }
+      }
+
+      STATE.pendingCalibration = {
+        saveSeq: meta.saveSeq,
+        worldEpoch: meta.worldEpoch,
+        currentMap: meta.currentMap,
+        baselineNetPerHour: baselineNet,
+        expectedDelta: expectedTotalDelta,
+      };
+      STATE.queue = [];
+
+      if (bridgeBlocked > 0) {
+        showToast(
+          L(
+            `Sem mutacao silenciosa: ${bridgeBlocked} acao(oes) aguardam bridge ao vivo.`,
+            `No silent mutation: ${bridgeBlocked} action(s) await a live bridge.`
+          ),
+          'warn'
+        );
+      } else {
+        showToast(
+          L(`Lote concluido: ${autoCount} auto-equipado(s), ${manualCount} revisado(s).`, `Done: ${autoCount} auto-equipped, ${manualCount} reviewed.`),
+          'ok'
+        );
+      }
+      return { ok: true, autoCount, manualCount, bridgeBlocked };
+    } finally {
+      STATE.approvalRunning = false;
+      postDesktop('approval_running', { running: false });
+      postApprovalState();
+      scheduleRender();
+    }
+  }
+
+  // ----------------------------------------------------------------- UI / CSS
+  const STYLE_ID = 'rio-style';
+  const ROOT_ID = 'rio-root';
+
+  function injectStyles() {
+    const old = document.getElementById(STYLE_ID);
+    if (old) old.remove();
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+#${ROOT_ID} {
+  --rio-bg: #0f1426;
+  --rio-surface: #192342;
+  --rio-surface-alt: #212e54;
+  --rio-border: #3a4a78;
+  --rio-gold: #e6b84c;
+  --rio-gold-hi: #f6d884;
+  --rio-text: #f4efe2;
+  --rio-muted: #9aa7cc;
+  --rio-ok: #3cd070;
+  --rio-warn: #f0a83c;
+  --rio-err: #e85d68;
+  position: fixed;
+  top: 64px;
+  right: 14px;
+  z-index: 2147483000;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  font-size: 12px;
+  color: var(--rio-text);
+  line-height: 1.38;
+}
+#${ROOT_ID} * { box-sizing: border-box; }
+#${ROOT_ID} .rio-pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  background: linear-gradient(135deg, #1b2547, #111830);
+  color: var(--rio-gold-hi); border: 1px solid var(--rio-gold);
+  border-radius: 999px; padding: 7px 14px; font-weight: 700; cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+#${ROOT_ID} .rio-panel {
+  width: 440px; max-width: calc(100vw - 24px); max-height: calc(100vh - 96px);
+  display: flex; flex-direction: column;
+  background: rgba(15, 20, 38, 0.96); border: 1px solid var(--rio-gold);
+  border-radius: 12px; overflow: hidden; box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62);
+}
+#${ROOT_ID} .rio-hdr {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 9px 12px; background: linear-gradient(90deg, #1d294f, #141c36);
+  border-bottom: 1px solid var(--rio-border);
+}
+#${ROOT_ID} .rio-title { font-weight: 700; color: var(--rio-gold-hi); font-size: 13px; }
+#${ROOT_ID} .rio-sub { font-size: 10px; color: var(--rio-muted); }
+#${ROOT_ID} .rio-drift-banner {
+  background: rgba(240, 168, 60, 0.16); border-bottom: 1px solid var(--rio-warn);
+  padding: 7px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  color: #ffe2a8; font-size: 11px;
+}
+#${ROOT_ID} .rio-tabs {
+  display: grid; grid-template-columns: repeat(5, 1fr);
+  background: #131a30; border-bottom: 1px solid var(--rio-border);
+}
+#${ROOT_ID} .rio-tab {
+  background: transparent; color: var(--rio-muted); border: 0; border-bottom: 2px solid transparent;
+  padding: 8px 3px; cursor: pointer; font-weight: 600; font-size: 10.5px;
+}
+#${ROOT_ID} .rio-tab.active {
+  color: var(--rio-gold-hi); border-bottom-color: var(--rio-gold); background: rgba(230, 184, 76, 0.10);
+}
+#${ROOT_ID} .rio-body { padding: 10px 12px; overflow-y: auto; flex: 1 1 auto; }
+#${ROOT_ID} .rio-card {
+  background: var(--rio-surface); border: 1px solid var(--rio-border);
+  border-radius: 8px; padding: 9px 10px; margin-bottom: 8px;
+}
+#${ROOT_ID} .rio-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+#${ROOT_ID} .rio-btn {
+  background: var(--rio-surface-alt); color: var(--rio-text); border: 1px solid var(--rio-border);
+  border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
+}
+#${ROOT_ID} .rio-btn:hover { filter: brightness(1.12); }
+#${ROOT_ID} .rio-btn.pri { background: linear-gradient(135deg, #e6b84c, #c8962e); color: #14182b; border-color: var(--rio-gold-hi); }
+#${ROOT_ID} .rio-btn.danger { background: rgba(232, 93, 104, 0.18); color: #ffb8bf; border-color: var(--rio-err); }
+#${ROOT_ID} .rio-badge {
+  display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700;
+  background: #233059; color: var(--rio-text);
+}
+#${ROOT_ID} .rio-badge.ok { background: rgba(60, 208, 112, 0.18); color: #8af0ab; border: 1px solid rgba(60, 208, 112, 0.45); }
+#${ROOT_ID} .rio-badge.warn { background: rgba(240, 168, 60, 0.2); color: #ffd486; border: 1px solid rgba(240, 168, 60, 0.5); }
+#${ROOT_ID} .rio-badge.err { background: rgba(232, 93, 104, 0.2); color: #ffb3ba; border: 1px solid rgba(232, 93, 104, 0.5); }
+#${ROOT_ID} .rio-input, #${ROOT_ID} .rio-select {
+  background: #0d1224; color: var(--rio-text); border: 1px solid var(--rio-border);
+  border-radius: 6px; padding: 4px 6px; font-size: 11px;
+}
+#${ROOT_ID} .rio-delta { color: var(--rio-ok); font-weight: 700; }
+#${ROOT_ID} .rio-mono { font-family: Consolas, monospace; font-size: 10px; color: #c8d4f4; word-break: break-word; }
+#${ROOT_ID} .rio-list { max-height: 130px; overflow-y: auto; font-size: 10.5px; }
+#${ROOT_ID} .rio-toast {
+  position: fixed; bottom: 18px; right: 18px; padding: 8px 13px; border-radius: 8px;
+  border: 1px solid var(--rio-gold); background: #161f3b; color: var(--rio-text);
+  font-size: 11.5px; font-weight: 600; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); z-index: 2147483001;
+}
+#${ROOT_ID} .rio-toast.ok { border-color: var(--rio-ok); }
+#${ROOT_ID} .rio-toast.warn { border-color: var(--rio-warn); }
+#${ROOT_ID} .rio-toast.err { border-color: var(--rio-err); }
+#${ROOT_ID} .rio-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 11px; }
+`;
+    document.head.appendChild(style);
+  }
+
+  let rootEl = null;
+
+  function ensureRoot() {
+    if (!rootEl || !document.body.contains(rootEl)) {
+      const existing = document.getElementById(ROOT_ID);
+      if (existing) existing.remove();
+      rootEl = document.createElement('div');
+      rootEl.id = ROOT_ID;
+      document.body.appendChild(rootEl);
+      clampPanelToViewport();
+    }
+    return rootEl;
+  }
+
+  function clampPanelToViewport() {
+    if (!rootEl) return;
+    const savedPos = lsGet(STORAGE_KEYS.panelPos, null);
+    const maxRight = Math.max(8, window.innerWidth - 454);
+    const maxTop = Math.max(8, window.innerHeight - 120);
+    if (savedPos && Number.isFinite(Number(savedPos.top)) && Number.isFinite(Number(savedPos.right))) {
+      rootEl.style.top = `${Math.max(8, Math.min(maxTop, Number(savedPos.top)))}px`;
+      rootEl.style.right = `${Math.max(8, Math.min(maxRight, Number(savedPos.right)))}px`;
+    } else {
+      rootEl.style.top = `${Math.min(64, maxTop)}px`;
+      rootEl.style.right = '12px';
+    }
+  }
+
+  function showToast(message, kind) {
+    STATE.toast = { message: String(message || ''), kind: kind || 'ok' };
+    if (STATE.toastTimer !== null) clearTimeout(STATE.toastTimer);
+    STATE.toastTimer = setTimeout(() => {
+      STATE.toast = null;
+      STATE.toastTimer = null;
+      scheduleRender();
+    }, 4200);
+    scheduleRender();
+  }
+
+  function renderOptimizeTab() {
+    if (!STATE.save) {
+      return `<div class="rio-card">
+        <div style="font-weight:700;margin-bottom:4px;">${L('Nenhum save v3 ativo encontrado', 'No active v3 save found')}</div>
+        <div class="rio-sub">${L(
+          'Aguardando idle-ragnarok-save-v3::<uuid> (saves ::guest sao ignorados).',
+          'Waiting for idle-ragnarok-save-v3::<uuid> (::guest saves are ignored).'
+        )}</div>
+        <button class="rio-btn pri" style="margin-top:8px;" data-act="refresh">${L('Reler save', 'Re-read save')}</button>
+      </div>`;
+    }
+
+    const plan = STATE.lastPlan || analyzeEquipOptimizations(STATE.save);
+    STATE.lastPlan = plan;
+    const base = plan.baseline;
+    const inv = plan.inventorySummary;
+    const preset = getPreset();
+
+    const candHtml = plan.candidates.length
+      ? plan.candidates.map((c) => {
+          const queued = STATE.queue.some((q) => q.id === c.id);
+          const confCls = c.confidence === 'high' ? 'ok' : (c.confidence === 'medium' ? 'warn' : 'err');
+          const unmappedTip = c.unmappedFields.length ? ` title="${esc(c.unmappedFields.join(', '))}"` : '';
+          return `<div class="rio-card">
+            <div class="rio-row">
+              <strong>${esc(c.heroName)} · ${esc(c.slotKey)}</strong>
+              <span class="rio-delta">${fmtSigned(c.netGainDeltaPerHour, 0)}/h (${fmtSigned(c.netGainDeltaPct, 2)}%)</span>
+            </div>
+            <div style="margin:3px 0;">
+              <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(c.fromLabel)}</strong> → <strong>${esc(c.toLabel)}</strong></div>
+              <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(c.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(c.confidence)}</span></div>
+            </div>
+            <div class="rio-row">
+              <span class="rio-badge ok">${c.kind === 'acc_pair' ? L('Par acc1+acc2', 'acc1+acc2 Pair') : L('10 slots', '10 slots')}</span>
+              <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue" data-id="${esc(c.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enfileirar', 'Queue')}</button>
+            </div>
+          </div>`;
+        }).join('')
+      : `<div class="rio-card"><span class="rio-sub">${L(
+          `Nenhum upgrade acima da histerese (${plan.hysteresisPct.toFixed(1)}% / ${fmtInt(plan.hysteresisAbs)}/h).`,
+          `No upgrade above hysteresis (${plan.hysteresisPct.toFixed(1)}% / ${fmtInt(plan.hysteresisAbs)}/h).`
+        )}</span></div>`;
+
+    return `
+      <div class="rio-card">
+        <div class="rio-row">
+          <div>
+            <div class="rio-sub">${L('Ganho liquido/h (calibrado)', 'Net gain/h (calibrated)')}</div>
+            <div style="font-size:16px;font-weight:800;color:var(--rio-gold-hi);">${fmtInt(base.netPerHour)} /h</div>
+            <div class="rio-sub">${L('Calib:', 'Calib:')} x${base.calibrationFactor.toFixed(2)} · ${L('Mapa:', 'Map:')} ${esc(STATE.currentMap || '-')}</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="rio-sub">seq ${esc(STATE.saveSeq)} · ep ${esc(STATE.worldEpoch)}</div>
+            <div class="rio-sub">LEGACY_AUTO: <strong>false</strong></div>
+          </div>
+        </div>
+        <div class="rio-row" style="margin-top:8px;">
+          <select class="rio-select" data-act="preset">
+            <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Preset: Balanceado', 'Preset: Balanced')}</option>
+            <option value="dps" ${preset === 'dps' ? 'selected' : ''}>${L('Preset: DPS', 'Preset: DPS')}</option>
+            <option value="farm" ${preset === 'farm' ? 'selected' : ''}>${L('Preset: Farm', 'Preset: Farm')}</option>
+          </select>
+          <div style="display:flex;gap:5px;">
+            <button class="rio-btn" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
+            <button class="rio-btn pri" data-act="optimize-queue">${L('Otimizar', 'Optimize')}</button>
+          </div>
+        </div>
+      </div>
+      <div class="rio-row" style="margin-bottom:6px;">
+        <span class="rio-badge">Inv: ${inv.total}${inv.sweeping ? '...' : ''}</span>
+        <span class="rio-badge err">matFav: ${inv.matFavCount}</span>
+        <span class="rio-badge warn">Ref+${plan.minRefineProtect}/Aegis: ${inv.refineProtectedCount + inv.aegisCount}</span>
+        <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${inv.quarantineCount}</span>
+      </div>
+      ${candHtml}
+    `;
+  }
+
+  function renderQuartetsTab() {
+    if (!STATE.save) return `<div class="rio-card"><span class="rio-sub">${L('Carregue um save v3 para simular quartetos.', 'Load a v3 save to simulate quartets.')}</span></div>`;
+    const mode = getMode();
+    const target = getTarget();
+    const sim = simulateQuartets(STATE.save, { mode, target });
+    const locks = getRoleLocks();
+
+    const topHtml = sim.top.length
+      ? sim.top.map((t, idx) => `
+        <div class="rio-card">
+          <div class="rio-row">
+            <strong>#${idx + 1} · ${L('Quarteto', 'Quartet')} (${t.members.length}/${PARTY_SIZE})</strong>
+            <span class="rio-delta">${esc(t.metricLabel)}</span>
+          </div>
+          <div class="rio-mono" style="margin-top:4px;">
+            ${t.members.map((m) => `${esc(m.name)} [${esc(m.role)}]`).join(' · ')}
+            ${t.uncreatedSlots > 0 ? `<br/>(${t.uncreatedSlots} ${L('slot(s) ainda nao criado(s) — nao elegivel', 'uncreated slot(s) — ineligible')})` : ''}
+          </div>
+        </div>`).join('')
+      : `<div class="rio-card"><span class="rio-sub">${L('Nenhum heroi criado para formar quarteto.', 'No created heroes available.')}</span></div>`;
+
+    const rosterHtml = sim.roster.map((h) => `
+      <div class="rio-row" style="border-top:1px solid rgba(58,74,120,0.4);padding:3px 0;">
+        <span>${esc(h.name)} ${h.created ? '' : `<span class="rio-badge warn">${L('bloqueado', 'locked')}</span>`}</span>
+        <select class="rio-select" data-act="role-lock" data-hero-id="${esc(h.heroId)}" ${h.created ? '' : 'disabled'}>
+          <option value="" ${!locks[h.heroId] ? 'selected' : ''}>auto (${esc(h.role)})</option>
+          <option value="tank" ${locks[h.heroId] === 'tank' ? 'selected' : ''}>Tank</option>
+          <option value="support" ${locks[h.heroId] === 'support' ? 'selected' : ''}>${L('Suporte', 'Support')}</option>
+          <option value="dps" ${locks[h.heroId] === 'dps' ? 'selected' : ''}>DPS</option>
+          <option value="flex" ${locks[h.heroId] === 'flex' ? 'selected' : ''}>Flex</option>
+        </select>
+      </div>
+    `).join('');
+
+    const gap = sim.milestoneGap;
+    const ft = sim.fromTo;
+    const suggHtml = (sim.improvementSuggestions || []).map((s) =>
+      `<div class="rio-mono" style="margin-top:2px;"><strong>[${esc(s.category)}]</strong> ${esc(getLang() === 'en' ? s.en : s.pt)}</div>`
+    ).join('');
+    const uncreatedHtml = (sim.uncreatedClasses || []).slice(0, 8).map((c) =>
+      `<span class="rio-badge">${esc(c.name)}</span>`
+    ).join(' ');
+
+    return `
+      <div class="rio-card">
+        <div class="rio-row">
+          <select class="rio-select" data-act="mode">
+            <option value="torre" ${mode === 'torre' ? 'selected' : ''}>${L('Torre', 'Tower')}</option>
+            <option value="wb" ${mode === 'wb' ? 'selected' : ''}>${L('WB / Boss de Cla', 'WB / Guild Boss')}</option>
+            <option value="covil" ${mode === 'covil' ? 'selected' : ''}>${L('Covil (liq./h)', 'Lair (net/h)')}</option>
+            <option value="abismo" ${mode === 'abismo' ? 'selected' : ''}>${L('Abismo', 'Abyss')}</option>
+          </select>
+          <input class="rio-input" style="width:90px;" data-act="target" value="${esc(target)}" placeholder="${L('Andar/Alvo', 'Floor/Target')}" />
+          <button class="rio-btn pri" data-act="sim-quartets">${L('Simular', 'Simulate')}</button>
+        </div>
+        <div class="rio-sub" style="margin-top:4px;">${L(`Grupo: ${PARTY_SIZE} herois · Catalogo: ${sim.classCatalogCount} classes (${sim.rosterCount} criadas)`, `Party: ${PARTY_SIZE} heroes · Catalog: ${sim.classCatalogCount} classes (${sim.rosterCount} created)`)}</div>
+      </div>
+      <div class="rio-card">
+        <div class="rio-row">
+          <strong>${L('De -> Para', 'From -> To')}</strong>
+          <span class="rio-delta">${fmtSigned(ft.scoreDelta, 0)}</span>
+        </div>
+        <div class="rio-mono" style="margin-top:3px;">
+          ${L('De:', 'From:')} ${esc(ft.fromNames.join(', ') || '-')} (${esc(ft.fromMetric)})<br/>
+          ${L('Para:', 'To:')} ${esc(ft.toNames.join(', ') || '-')} (${esc(ft.toMetric)})
+        </div>
+      </div>
+      <div class="rio-card">
+        <div class="rio-row">
+          <strong>${L('Proximo marco:', 'Next milestone:')} ${esc(gap.nextTarget)}</strong>
+          <span class="rio-badge ${gap.ready ? 'ok' : 'warn'}">${gap.ready ? 'OK' : 'GAP'}</span>
+        </div>
+        <div class="rio-sub" style="margin-top:3px;">${esc(getLang() === 'en' ? gap.gapTextEn : gap.gapTextPt)}</div>
+        <div style="margin-top:5px;">${suggHtml}</div>
+      </div>
+      ${topHtml}
+      <div class="rio-card">
+        <strong>${L('Papeis por hero.id (roleLocks)', 'Roles per hero.id (roleLocks)')}</strong>
+        <div class="rio-list" style="margin-top:4px;">${rosterHtml || L('Sem herois.', 'No heroes.')}</div>
+      </div>
+      ${uncreatedHtml ? `<div class="rio-card"><div class="rio-sub" style="margin-bottom:4px;">${L('Classes ainda nao criadas (indisponiveis para swap imediato):', 'Uncreated classes (unavailable for immediate swap):')}</div><div style="display:flex;gap:4px;flex-wrap:wrap;">${uncreatedHtml}</div></div>` : ''}
+    `;
+  }
+
+  function renderQueueTab() {
+    if (!STATE.queue.length) {
+      return `<div class="rio-card">
+        <div style="font-weight:700;margin-bottom:4px;">${L('Fila de Aprovacao vazia', 'Approval Queue empty')}</div>
+        <div class="rio-sub">${L(
+          'Clique em Otimizar para enfileirar acoes. "Auto-equipar" e apenas opt-in explicito por acao/lote (nunca automatico no load).',
+          'Click Optimize to queue actions. "Auto-equip" is strictly explicit opt-in per action/batch (never automatic on load).'
+        )}</div>
+      </div>`;
+    }
+    const allAuto = STATE.queue.every((q) => q.autoEquip === true);
+    const totalCost = STATE.queue.reduce((acc, q) => acc + num(q.costZeny, 0), 0);
+    const totalDelta = STATE.queue.reduce((acc, q) => acc + num(q.netGainDeltaPerHour, 0), 0);
+
+    const rows = STATE.queue.map((q) => {
+      const confCls = q.confidence === 'high' ? 'ok' : (q.confidence === 'medium' ? 'warn' : 'err');
+      return `<div class="rio-card">
+        <div class="rio-row">
+          <strong>${esc(q.heroName)} · ${esc(q.slotKey)}</strong>
+          <button class="rio-btn danger" data-act="q-remove" data-id="${esc(q.id)}">x</button>
+        </div>
+        <div style="margin:3px 0;">
+          <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(q.fromLabel)}</strong> → <strong>${esc(q.toLabel)}</strong></div>
+          <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${fmtSigned(q.netGainDeltaPerHour, 0)}/h (${fmtSigned(q.netGainDeltaPct, 2)}%)</span> · <span class="rio-badge ${confCls}">${esc(q.confidence || 'high')}</span></div>
+        </div>
+        <div class="rio-row">
+          <label class="rio-check">
+            <input type="checkbox" data-act="q-auto" data-id="${esc(q.id)}" ${q.autoEquip ? 'checked' : ''} />
+            <span>${L('Auto-equipar (explicito)', 'Auto-equip (explicit)')}</span>
+          </label>
+          <span class="rio-badge ${q.autoEquip ? 'warn' : 'ok'}">${q.autoEquip ? L('Opt-in ON', 'Opt-in ON') : L('Revisao', 'Review')}</span>
+        </div>
+      </div>`;
+    }).join('');
+
+    return `
+      <div class="rio-card">
+        <div class="rio-row">
+          <strong>${L('Lote atomico:', 'Atomic batch:')} ${STATE.queue.length}</strong>
+          <span class="rio-delta">${fmtSigned(totalDelta, 0)}/h</span>
+        </div>
+        <div class="rio-sub" style="margin:3px 0 6px;">${L('Custo total:', 'Total cost:')} <strong>${fmtInt(totalCost)} zeny</strong></div>
+        <div class="rio-row" style="margin-bottom:6px;">
+          <label class="rio-check">
+            <input type="checkbox" data-act="q-auto-batch" ${allAuto ? 'checked' : ''} />
+            <span>${L('Auto-equipar lote (opt-in)', 'Auto-equip batch (opt-in)')}</span>
+          </label>
+        </div>
+        <div class="rio-row">
+          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aprovar e Executar', 'Approve & Execute')}</button>
+          <button class="rio-btn danger" data-act="q-clear">${L('Limpar fila', 'Clear queue')}</button>
+        </div>
+      </div>
+      ${rows}
+    `;
+  }
+
+  function renderRulesTab() {
+    const minRefine = getMinRefineProtect();
+    const invSummary = summarizeInventoryGuards(STATE.save);
+    const heroes = Array.isArray(STATE.save && STATE.save.heroes) ? STATE.save.heroes : [];
+    const invMap = INVENTORY_INDEX.map;
+
+    const heroesHtml = heroes.slice(0, 4).map((hero, idx) => {
+      const rows = CANONICAL_EQUIP_SLOTS.map((slot) => {
+        const cur = resolveEquipEntry(hero, slot, invMap);
+        const safety = cur.item ? classifyItemSafety(cur.item, minRefine) : { eligible: true, vetoReason: '' };
+        const badge = safety.vetoReason ? `<span class="rio-badge ${safety.vetoReason === 'matFav' ? 'err' : 'warn'}">${esc(safety.vetoReason)}</span>` : '';
+        return `<div class="rio-row" style="border-top:1px solid rgba(58,74,120,0.35);padding:2px 0;">
+          <span class="rio-mono">${esc(slot)}</span>
+          <span>${esc(formatItemLabel(cur.item))} ${badge}</span>
+        </div>`;
+      }).join('');
+      return `<div class="rio-card">
+        <div style="font-weight:700;margin-bottom:3px;">${esc((hero && hero.name) || `Hero #${idx + 1}`)} <span class="rio-badge">${esc(resolveEffectiveHeroRole(hero, idx))}</span></div>
+        ${rows}
+      </div>`;
+    }).join('');
+
+    return `
+      <div class="rio-card">
+        <div class="rio-row">
+          <label for="rio-min-ref"><strong>minRefineProtect</strong></label>
+          <input id="rio-min-ref" class="rio-input" type="number" min="0" max="20" style="width:68px;" data-act="min-refine" value="${minRefine}" />
+        </div>
+        <div class="rio-sub" style="margin-top:4px;">${L(
+          'Precedencia: 1) matFav (hard veto) > 2) minRefineProtect / aegis > 3) identified === false (quarentena).',
+          'Precedence: 1) matFav (hard veto) > 2) minRefineProtect / aegis > 3) identified === false (quarantine).'
+        )}</div>
+        <div class="rio-row" style="margin-top:6px;">
+          <span class="rio-badge err">matFav: ${invSummary.matFavCount}</span>
+          <span class="rio-badge warn">Ref+${minRefine}: ${invSummary.refineProtectedCount}</span>
+          <span class="rio-badge warn">Aegis: ${invSummary.aegisCount}</span>
+          <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${invSummary.quarantineCount}</span>
+        </div>
+      </div>
+      ${heroesHtml || `<div class="rio-card"><span class="rio-sub">${L('Nenhum heroi carregado.', 'No heroes loaded.')}</span></div>`}
+    `;
+  }
+
+  function renderDiagnosticsTab() {
+    const report = STATE.lastDriftReport || detectSchemaDrift(STATE.save, { dryRun: true });
+    const diff = report.diff || { added: [], removed: [], typeChanged: [] };
+    const calSamples = (PROFILE_CONFIG.calibration && PROFILE_CONFIG.calibration.samples) || [];
+    const errors = ERROR_RING.getAll().slice(-8).reverse();
+    const history = ACTION_HISTORY_RING.getAll().slice(-8).reverse();
+
+    const diffSummary = (diff.added.length || diff.removed.length || diff.typeChanged.length)
+      ? `<div class="rio-mono" style="margin-top:4px;">
+           +${diff.added.length} ${esc(diff.added.slice(0, 6).join(', '))}<br/>
+           -${diff.removed.length} ${esc(diff.removed.slice(0, 6).join(', '))}<br/>
+           ~${diff.typeChanged.length} ${esc(diff.typeChanged.slice(0, 4).map((x) => `${x.path}:${x.prevType}->${x.nextType}`).join(', '))}
+         </div>`
+      : `<div class="rio-sub">${L('Sem diferencas frente ao schema fingerprint salvo.', 'No diff vs saved schema fingerprint.')}</div>`;
+
+    return `
+      <div class="rio-card">
+        <div class="rio-row">
+          <strong>${L('Schema & Fingerprint', 'Schema & Fingerprint')}</strong>
+          <span class="rio-badge ${report.ok ? 'ok' : 'warn'}">${report.ok ? 'OK' : 'DRIFT'}</span>
+        </div>
+        <div class="rio-mono" style="margin:5px 0;">
+          version: ${VERSION} | LEGACY_AUTO: ${String(LEGACY_AUTO)} | rev: ${num(PROFILE_CONFIG.revision, 1)}<br/>
+          profile: ${esc(getProfileId())} | save: ${esc(STATE.saveUuidMasked || '(none)')}<br/>
+          seq: ${esc(STATE.saveSeq)} | epoch: ${esc(STATE.worldEpoch)} | calib: x${getCalibrationFactor().toFixed(2)} (${calSamples.length})
+        </div>
+        ${diffSummary}
+        <div class="rio-row" style="margin-top:7px;">
+          <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
+          <button class="rio-btn" data-act="accept-fp">${L('Aceitar fingerprint', 'Accept fingerprint')}</button>
+          <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN -> PT-BR' : 'PT-BR -> EN'}</button>
+        </div>
+      </div>
+      <div class="rio-card">
+        <strong>${L('Historico de acoes', 'Action history')} (${ACTION_HISTORY_RING.size()}/${ACTION_HISTORY_RING.capacity()})</strong>
+        <div class="rio-list">${history.length ? history.map((h) => `<div class="rio-mono">[${esc(h.status)}] ${esc(h.detail)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
+      </div>
+      <div class="rio-card">
+        <strong>${L('Erros internos (sem Sentry)', 'Internal errors (no Sentry)')} (${ERROR_RING.size()}/${ERROR_RING.capacity()})</strong>
+        <div class="rio-list">${errors.length ? errors.map((e) => `<div class="rio-mono">[${esc(e.section)}] ${esc(e.message)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
+      </div>
+    `;
+  }
+
+  function renderNow() {
+    if (STATE.disposed || !document.body) return;
+    const root = ensureRoot();
+    if (!STATE.panelOpen) {
+      const qBadge = STATE.queue.length ? ` · ${L('Fila', 'Queue')}: ${STATE.queue.length}` : '';
+      root.innerHTML = `<button class="rio-pill" data-act="toggle-panel">RagnaIdle v${VERSION}${qBadge}</button>`
+        + (STATE.toast ? `<div class="rio-toast ${esc(STATE.toast.kind)}">${esc(STATE.toast.message)}</div>` : '');
+      bindEvents(root);
+      return;
+    }
+
+    const drift = STATE.lastDriftReport;
+    const driftBanner = drift && !drift.ok
+      ? `<div class="rio-drift-banner">
+           <span>${L('Drift:', 'Drift:')} <strong>${esc(drift.modulesAffected.join(', '))}</strong></span>
+           <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
+         </div>`
+      : '';
+
+    let bodyHtml = '';
+    if (STATE.activeTab === 'quartets') bodyHtml = safeSection('ui.quartets', renderQuartetsTab, '<div class="rio-card">Quartets error</div>');
+    else if (STATE.activeTab === 'queue') bodyHtml = safeSection('ui.queue', renderQueueTab, '<div class="rio-card">Queue error</div>');
+    else if (STATE.activeTab === 'rules') bodyHtml = safeSection('ui.rules', renderRulesTab, '<div class="rio-card">Rules error</div>');
+    else if (STATE.activeTab === 'diag') bodyHtml = safeSection('ui.diag', renderDiagnosticsTab, '<div class="rio-card">Diagnostics error</div>');
+    else bodyHtml = safeSection('ui.optimize', renderOptimizeTab, '<div class="rio-card">Optimize error</div>');
+
+    const toastHtml = STATE.toast ? `<div class="rio-toast ${esc(STATE.toast.kind)}">${esc(STATE.toast.message)}</div>` : '';
+
+    root.innerHTML = `
+      <div class="rio-panel">
+        <div class="rio-hdr">
+          <div>
+            <div class="rio-title">RagnaIdle Optimizer v${VERSION}</div>
+            <div class="rio-sub">100% local · ${esc(getProfileId())} · LEGACY_AUTO=${String(LEGACY_AUTO)}</div>
+          </div>
+          <div style="display:flex;gap:5px;">
+            <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>
+            <button class="rio-btn" data-act="toggle-panel">—</button>
+          </div>
+        </div>
+        ${driftBanner}
+        <div class="rio-tabs">
+          <button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button>
+          <button class="rio-tab ${STATE.activeTab === 'quartets' ? 'active' : ''}" data-act="tab" data-tab="quartets">${L('Quartetos', 'Quartets')}</button>
+          <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${STATE.queue.length})</button>
+          <button class="rio-tab ${STATE.activeTab === 'rules' ? 'active' : ''}" data-act="tab" data-tab="rules">${L('Regras', 'Rules')}</button>
+          <button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" data-act="tab" data-tab="diag">${L('Diag.', 'Diag.')}</button>
+        </div>
+        <div class="rio-body">${bodyHtml}</div>
+      </div>
+      ${toastHtml}
+    `;
+    bindEvents(root);
+  }
+
+  let renderQueued = false;
+  function scheduleRender() {
+    if (STATE.disposed || renderQueued) return;
+    renderQueued = true;
+    setTimeout(() => {
+      renderQueued = false;
+      safeSection('renderNow', renderNow);
+    }, 0);
+  }
+
+  function bindEvents(root) {
+    root.querySelectorAll('[data-act]').forEach((el) => {
+      const act = el.getAttribute('data-act');
+      if (act === 'preset' || act === 'mode' || act === 'target' || act === 'min-refine' || act === 'role-lock' || act === 'q-auto' || act === 'q-auto-batch') {
+        el.addEventListener('change', (ev) => {
+          const t = ev.currentTarget;
+          if (act === 'preset') setPreset(t.value);
+          else if (act === 'mode') setMode(t.value);
+          else if (act === 'target') setTarget(t.value);
+          else if (act === 'min-refine') setMinRefineProtect(t.value);
+          else if (act === 'role-lock') setHeroRoleLock(t.getAttribute('data-hero-id'), t.value);
+          else if (act === 'q-auto') toggleQueueItemAutoEquip(t.getAttribute('data-id'), t.checked);
+          else if (act === 'q-auto-batch') toggleQueueBatchAutoEquip(t.checked);
+        });
+        return;
+      }
+      el.addEventListener('click', (ev) => {
+        const t = ev.currentTarget;
+        if (act === 'toggle-panel') {
+          STATE.panelOpen = !STATE.panelOpen;
+          lsSet(STORAGE_KEYS.panelOpen, STATE.panelOpen);
+          scheduleRender();
+        } else if (act === 'tab') {
+          STATE.activeTab = String(t.getAttribute('data-tab') || 'optimize');
+          lsSet(STORAGE_KEYS.activeTab, STATE.activeTab);
+          scheduleRender();
+        } else if (act === 'lang') {
+          setLang(getLang() === 'en' ? 'pt-BR' : 'en', false);
+        } else if (act === 'refresh') {
+          refreshCycle(true);
+        } else if (act === 'optimize-queue') {
+          optimizeAndQueueAll();
+        } else if (act === 'enqueue') {
+          enqueueCandidate(t.getAttribute('data-id'));
+        } else if (act === 'sim-quartets') {
+          if (STATE.save) simulateQuartets(STATE.save, { force: true });
+          scheduleRender();
+        } else if (act === 'q-remove') {
+          removeQueueItem(t.getAttribute('data-id'));
+        } else if (act === 'q-clear') {
+          clearQueue();
+        } else if (act === 'q-exec') {
+          executeApprovalBatchAtomic();
+        } else if (act === 'copy-drift') {
+          copyDriftDiagnostic();
+        } else if (act === 'accept-fp') {
+          acceptCurrentFingerprint();
+        }
+      });
+    });
+  }
+
+  // ----------------------------------------------------------- Runtime Loops
+  function refreshCycle(force) {
+    if (STATE.disposed) return;
+    const read = readSaveReadOnly(!!force);
+    if (read.dirty || force) {
+      if (read.save) {
+        recordCalibrationObservation(read.save);
+        scheduleInventoryIndexUpdate(read.save);
+        safeSection('detectSchemaDrift', () => detectSchemaDrift(read.save));
+        STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
+      } else {
+        cancelInventorySweep();
+        STATE.lastPlan = null;
+      }
+      scheduleRender();
+    }
+  }
+
+  function handleHostMessage(ev) {
+    const data = ev && ev.data;
+    if (!data || typeof data !== 'object' || data.source !== HOST_EXPECTED_SOURCE) return;
+    if (data.type === 'set_lang') {
+      setLang(data.lang, true);
+    } else if (data.type === 'profile_config_sync' && data.config) {
+      applyIncomingProfileConfig(data.config);
+    } else if (data.type === 'focus_approval_queue') {
+      STATE.panelOpen = true;
+      STATE.activeTab = 'queue';
+      lsSet(STORAGE_KEYS.panelOpen, true);
+      lsSet(STORAGE_KEYS.activeTab, 'queue');
+      scheduleRender();
+    } else if (data.type === 'script_update_ready') {
+      showToast(L(`Hot-reload pronto (${String(data.version || 'nova')}).`, `Hot-reload ready (${String(data.version || 'new')}).`), 'warn');
+    } else if (data.type === 'hot_reload_applied') {
+      showToast(L(`Hot-reload aplicado: v${String(data.version || VERSION)}`, `Hot-reload applied: v${String(data.version || VERSION)}`), 'ok');
+    }
+  }
+
+  // ---------------------------------------------------- Hot-Reload Teardown
+  function teardown() {
+    if (STATE.disposed) return;
+    STATE.disposed = true;
+    cancelInventorySweep();
+    flushConfigPatchDebounced.cancel();
+    debouncedResize.cancel();
+    ACTIVE_INTERVALS.forEach((id) => clearInterval(id));
+    ACTIVE_INTERVALS.clear();
+    ACTIVE_TIMEOUTS.forEach((id) => clearTimeout(id));
+    ACTIVE_TIMEOUTS.clear();
+    if (STATE.toastTimer !== null) {
+      clearTimeout(STATE.toastTimer);
+      STATE.toastTimer = null;
+    }
+    for (let i = 0; i < CLEANUP_FNS.length; i++) {
+      try { CLEANUP_FNS[i](); } catch (_) { /* ignore */ }
+    }
+    CLEANUP_FNS.length = 0;
+    const el = document.getElementById(ROOT_ID);
+    if (el) el.remove();
+    const st = document.getElementById(STYLE_ID);
+    if (st) st.remove();
+    window.__rioInjected = false;
+  }
+
+  const debouncedResize = debounce(() => {
+    if (!STATE.disposed) clampPanelToViewport();
+  }, 200);
+
+  // ------------------------------------------------------------------ Debug Handle
+  function buildDebugHandle() {
+    return {
+      VERSION,
+      LEGACY_AUTO,
+      SAVE_PREFIX,
+      PARTY_SIZE,
+      MAX_ROSTER,
+      INVENTORY_CHUNK_SIZE,
+      BALANCE_CONFIG,
+      CANONICAL_EQUIP_SLOTS,
+      RAGNAIDLE_CLASSES,
+      getProfileConfig: () => deepMerge({}, PROFILE_CONFIG),
+      getEffectiveBalanceConfig,
+      getCalibrationFactor,
+      findActiveSaveKey,
+      readSaveReadOnly,
+      classifyItemSafety,
+      scheduleInventoryIndexUpdate,
+      flushInventoryIndexSync,
+      summarizeInventoryGuards,
+      scoreItemForHero,
+      scoreAccPairSynergy,
+      estimatePartyNetGainPerHour,
+      analyzeEquipOptimizations,
+      simulateQuartets,
+      detectSchemaDrift,
+      buildDriftDiagnosticJson,
+      copyDriftDiagnostic,
+      optimizeAndQueueAll,
+      enqueueCandidate,
+      toggleQueueItemAutoEquip,
+      toggleQueueBatchAutoEquip,
+      executeApprovalBatchAtomic,
+      getQueue: () => STATE.queue.slice(),
+      getState: () => ({
+        profileId: getProfileId(),
+        saveSeq: STATE.saveSeq,
+        worldEpoch: STATE.worldEpoch,
+        currentMap: STATE.currentMap,
+        uuidMasked: STATE.saveUuidMasked,
+        queueCount: STATE.queue.length,
+        errorsCount: ERROR_RING.size(),
+        driftCount: DRIFT_RING.size(),
+        minRefineProtect: getMinRefineProtect(),
+        preset: getPreset(),
+        mode: getMode(),
+        target: getTarget(),
+        lang: getLang(),
+      }),
+      teardown,
+    };
+  }
+
+  // ------------------------------------------------------------------ Boot
+  window.__rioHotReloadTeardown = teardown;
+  window.__rioDebug = buildDebugHandle();
+
+  if (window.location.origin !== GAME_ORIGIN) return;
+
+  injectStyles();
+  ensureRoot();
+
+  addTrackedListener(window, 'resize', debouncedResize);
+  addTrackedListener(document, 'visibilitychange', () => {
+    if (document.hidden === true) {
+      cancelInventorySweep();
+    } else {
+      rioTimeout(() => refreshCycle(false), 250);
+    }
+  });
+  addTrackedListener(window, 'storage', (ev) => {
+    if (ev && ev.key && ev.key.startsWith(SAVE_PREFIX)) {
+      rioTimeout(() => refreshCycle(false), 150);
+    }
+  });
+  addTrackedListener(window, 'pagehide', teardown);
+  addTrackedListener(window, 'beforeunload', teardown);
+
+  try {
+    const wv = window.chrome && window.chrome.webview;
+    if (wv && typeof wv.addEventListener === 'function') {
+      wv.addEventListener('message', handleHostMessage);
+      CLEANUP_FNS.push(() => {
+        try { wv.removeEventListener('message', handleHostMessage); } catch (_) { /* ignore */ }
+      });
+    }
+  } catch (_) { /* standalone browser */ }
+
+  postDesktop('profile_config_pull', {});
+  refreshCycle(true);
+  postDesktop('status', { state: 'assistant' });
+  postApprovalState();
+
+  rioInterval(() => refreshCycle(false), 10000);
+})();

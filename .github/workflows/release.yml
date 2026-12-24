@@ -1,0 +1,128 @@
+name: Release RagnaIdle Optimizer
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate version consistency and JS syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag -replace '^v', ''
+
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Tag '$tag' invalida. Use o formato SemVer vX.Y.Z."
+          }
+
+          $fileVer = (Get-Content -LiteralPath 'VERSION' -Raw -Encoding UTF8).Trim()
+          if ($fileVer -ne $ver) {
+            throw "Divergencia: tag '$tag' ($ver) != VERSION ('$fileVer')."
+          }
+
+          $optText = [System.IO.File]::ReadAllText((Resolve-Path 'optimizer.user.js').Path, [System.Text.Encoding]::UTF8)
+          $constMatch = [regex]::Match($optText, "const\s+VERSION\s*=\s*'([^']+)'")
+          $hdrMatch = [regex]::Match($optText, '(?m)^\s*//\s*@version\s+([0-9]+\.[0-9]+\.[0-9]+)')
+
+          if (-not $constMatch.Success -or $constMatch.Groups[1].Value -ne $ver) {
+            throw "Divergencia: tag '$tag' ($ver) != const VERSION ('$($constMatch.Groups[1].Value)') em optimizer.user.js."
+          }
+          if ($hdrMatch.Success -and $hdrMatch.Groups[1].Value -ne $ver) {
+            throw "Divergencia: tag '$tag' ($ver) != @version ('$($hdrMatch.Groups[1].Value)') em optimizer.user.js."
+          }
+
+          node --check optimizer.user.js
+          if ($LASTEXITCODE -ne 0) {
+            throw "node --check optimizer.user.js falhou (exit $LASTEXITCODE)."
+          }
+
+          Write-Host "Consistencia OK: v$ver"
+
+      - name: Build desktop app (build.ps1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "build.ps1 falhou (exit $LASTEXITCODE)."
+          }
+
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          $exePath = 'dist\RagnaIdleOptimizer.exe'
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Executavel nao encontrado apos build: $exePath"
+          }
+
+          $genText = [System.IO.File]::ReadAllText((Resolve-Path 'src\GeneratedVersion.cs').Path, [System.Text.Encoding]::UTF8)
+          $genMatch = [regex]::Match($genText, 'AppVersion\s*=\s*"([^"]+)"')
+          if (-not $genMatch.Success -or $genMatch.Groups[1].Value -ne $ver) {
+            throw "Divergencia: src\GeneratedVersion.cs ('$($genMatch.Groups[1].Value)') != '$ver'."
+          }
+
+          Write-Host "Build desktop OK: $exePath (v$ver)"
+
+      - name: Package zip and release manifest.json
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag -replace '^v', ''
+          $repo = $env:GITHUB_REPOSITORY
+          $verZipPath = Join-Path 'dist' "RagnaIdleOptimizer-v$ver-win-x64.zip"
+          if (-not (Test-Path -LiteralPath $verZipPath)) {
+            throw "Pacote minimo nao encontrado: $verZipPath"
+          }
+
+          $zipPath = 'RagnaIdleOptimizer-win-x64.zip'
+          Copy-Item -LiteralPath $verZipPath -Destination $zipPath -Force
+
+          function Get-FileEntry {
+            param([string]$LocalPath, [string]$AssetName)
+            $sha = (Get-FileHash -LiteralPath $LocalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item -LiteralPath $LocalPath).Length
+            return [ordered]@{
+              url = "https://github.com/$repo/releases/download/$tag/$AssetName"
+              sha256 = $sha
+              size = $size
+            }
+          }
+
+          $manifest = [ordered]@{
+            schemaVersion = 1
+            version = $ver
+            tag = $tag
+            optimizerVersion = $ver
+            hotReload = $true
+            createdAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            files = [ordered]@{
+              'optimizer.user.js' = Get-FileEntry -LocalPath 'optimizer.user.js' -AssetName 'optimizer.user.js'
+              'RagnaIdleOptimizer.exe' = Get-FileEntry -LocalPath 'dist\RagnaIdleOptimizer.exe' -AssetName 'RagnaIdleOptimizer.exe'
+              'RagnaIdleOptimizer-win-x64.zip' = Get-FileEntry -LocalPath $zipPath -AssetName $zipPath
+            }
+          }
+
+          $json = ($manifest | ConvertTo-Json -Depth 5) + "`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'manifest.json'), $json, $utf8NoBom)
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            optimizer.user.js
+            dist/RagnaIdleOptimizer.exe
+            RagnaIdleOptimizer-win-x64.zip
+            manifest.json
+          generate_release_notes: true

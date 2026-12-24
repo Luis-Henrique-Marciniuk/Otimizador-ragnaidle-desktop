@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.0",
+  "tag": "v0.1.0",
+  "optimizerVersion": "0.1.0",
+  "hotReload": true,
+  "createdAt": "2026-12-24T20:22:10Z",
+  "files": {
+    "optimizer.user.js": {
+      "url": "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.0/optimizer.user.js",
+      "sha256": "d813c1aeeb0382762bcab334ee64609550a04f9f7f40050a931d8125ce4bc470",
+      "size": 136146
+    }
+  }
+}

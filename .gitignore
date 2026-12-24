@@ -1,0 +1,13 @@
+dist/
+release-out/
+release-build/
+.packages/
+.update/
+*.old
+*.exe
+*.dll
+*.zip
+*.pdb
+*.tmp
+*.bak
+*.log
