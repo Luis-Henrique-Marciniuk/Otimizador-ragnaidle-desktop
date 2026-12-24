@@ -206,16 +206,30 @@ if ($LASTEXITCODE -ne 0) { throw "git commit falhou." }
 if ($LASTEXITCODE -ne 0) { throw "git tag falhou." }
 
 if ($Push) {
-    & git push -u origin $branch
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git push -u origin $branch
+        $pushBranchExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pushBranchExit -ne 0) {
         & git tag -d $tag | Out-Null
-        throw "git push da branch falhou. Tag local '$tag' removida."
+        throw "git push da branch falhou (exit $pushBranchExit). Tag local '$tag' removida."
     }
 
-    & git push origin $tag
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git push origin $tag
+        $pushTagExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pushTagExit -ne 0) {
         & git tag -d $tag | Out-Null
-        throw "git push da tag falhou. Tag local '$tag' removida."
+        throw "git push da tag falhou (exit $pushTagExit). Tag local '$tag' removida."
     }
     Write-Host "==> Release $tag publicada com sucesso!"
 } else {

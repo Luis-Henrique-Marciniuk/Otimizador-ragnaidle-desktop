@@ -165,10 +165,16 @@ namespace RagnaIdleDesktop
             d["lic.expired"] = "Otimizador bloqueado: licenca offline expirada ({0}).";
             d["lic.uuidMismatch"] = "Otimizador bloqueado: license.json pertence a outro saveUuidHash.";
             d["lic.deviceMismatch"] = "Otimizador bloqueado: license.json vinculado a outro dispositivo.";
+            d["lic.revoked"] = "Otimizador bloqueado: esta licenca foi revogada.";
             d["lic.copyId"] = "Copiar ID para ativacao";
             d["lic.copied"] = "ID copiado (saveUuidHash)!";
             d["lic.noSaveYet"] = "Save v3 ainda nao detectado.";
             d["lic.revalidate"] = "Revalidar";
+            d["lic.checking"] = "Validando licenca...";
+            d["lic.import"] = "Importar license.json";
+            d["lic.importTitle"] = "Selecionar license.json";
+            d["lic.importOk"] = "Licenca importada e validada com sucesso!";
+            d["lic.importInvalid"] = "Arquivo invalido, expirado, revogado ou de outro ID.";
             d["lic.openProfileDir"] = "Pasta do perfil";
             return d;
         }
@@ -274,10 +280,16 @@ namespace RagnaIdleDesktop
             d["lic.expired"] = "Optimizer locked: offline license expired ({0}).";
             d["lic.uuidMismatch"] = "Optimizer locked: license.json belongs to a different saveUuidHash.";
             d["lic.deviceMismatch"] = "Optimizer locked: license.json is bound to another device.";
+            d["lic.revoked"] = "Optimizer locked: this license has been revoked.";
             d["lic.copyId"] = "Copy activation ID";
             d["lic.copied"] = "Activation ID copied (saveUuidHash)!";
             d["lic.noSaveYet"] = "v3 save not detected yet.";
             d["lic.revalidate"] = "Revalidate";
+            d["lic.checking"] = "Validating license...";
+            d["lic.import"] = "Import license.json";
+            d["lic.importTitle"] = "Select license.json";
+            d["lic.importOk"] = "License imported and validated successfully!";
+            d["lic.importInvalid"] = "File is invalid, expired, revoked, or belongs to another ID.";
             d["lic.openProfileDir"] = "Profile folder";
             return d;
         }

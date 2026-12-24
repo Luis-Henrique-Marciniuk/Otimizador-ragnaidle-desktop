@@ -11,3 +11,8 @@ release-build/
 *.tmp
 *.bak
 *.log
+license.json
+*private-key*
+*.key
+*.pem
+issuer-keys/

@@ -37,12 +37,15 @@ namespace RagnaIdleDesktop
         private readonly FlowLayoutPanel _licenseActions;
         private readonly Button _copyIdBtn;
         private readonly Button _revalidateBtn;
+        private readonly Button _importLicenseBtn;
         private readonly Button _openProfileDirBtn;
         private readonly JavaScriptSerializer _json;
 
         private FileSystemWatcher _licenseWatcher;
         private Mutex _secondaryMutex;
         private bool _ownsSecondaryMutex;
+        private bool _suppressLicenseWatcher;
+        private bool _licenseCheckBusy;
         private string _appDir;
         private string _probeScriptId;
         private string _registeredScriptId;
@@ -134,7 +137,19 @@ namespace RagnaIdleDesktop
             _revalidateBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
             _revalidateBtn.Cursor = Cursors.Hand;
             _revalidateBtn.Margin = new Padding(0, 0, 6, 0);
-            _revalidateBtn.Click += async delegate { await EvaluateLicenseAndSyncAsync(); };
+            _revalidateBtn.Click += async delegate { await EvaluateLicenseAndSyncAsync(true); };
+
+            _importLicenseBtn = new Button();
+            _importLicenseBtn.AutoSize = true;
+            _importLicenseBtn.Height = 26;
+            _importLicenseBtn.FlatStyle = FlatStyle.Flat;
+            _importLicenseBtn.FlatAppearance.BorderColor = Color.FromArgb(88, 104, 148);
+            _importLicenseBtn.BackColor = ColBtnDark;
+            _importLicenseBtn.ForeColor = ColCream;
+            _importLicenseBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _importLicenseBtn.Cursor = Cursors.Hand;
+            _importLicenseBtn.Margin = new Padding(0, 0, 6, 0);
+            _importLicenseBtn.Click += OnImportLicenseClick;
 
             _openProfileDirBtn = new Button();
             _openProfileDirBtn.AutoSize = true;
@@ -150,6 +165,7 @@ namespace RagnaIdleDesktop
 
             _licenseActions.Controls.Add(_copyIdBtn);
             _licenseActions.Controls.Add(_revalidateBtn);
+            _licenseActions.Controls.Add(_importLicenseBtn);
             _licenseActions.Controls.Add(_openProfileDirBtn);
 
             _licenseLabel = new Label();
@@ -292,41 +308,80 @@ namespace RagnaIdleDesktop
 
         private async void OnLicenseFileEvent(object sender, FileSystemEventArgs e)
         {
-            await EvaluateLicenseAndSyncAsync();
+            if (_suppressLicenseWatcher) return;
+            await EvaluateLicenseAndSyncAsync(false);
         }
 
         private async void OnLicenseFileRenamed(object sender, RenamedEventArgs e)
         {
-            await EvaluateLicenseAndSyncAsync();
+            if (_suppressLicenseWatcher) return;
+            await EvaluateLicenseAndSyncAsync(false);
         }
 
-        private async Task EvaluateLicenseAndSyncAsync()
+        private async Task EvaluateLicenseAndSyncAsync(bool checkRemote)
         {
-            if (IsDisposed)
+            if (IsDisposed || _licenseCheckBusy)
             {
                 return;
             }
 
-            LicenseValidationResult res = LicenseValidator.ValidateProfileLicense(_profileName, _currentSaveUuidHash);
-            _licenseResult = res;
-            UpdateLicenseBannerUi();
-
-            if (!res.IsValid)
+            _licenseCheckBusy = true;
+            _suppressLicenseWatcher = true;
+            try
             {
-                RemoveRegisteredOptimizerScript();
-                if (_optimizerInjected)
+                if (checkRemote && !string.IsNullOrEmpty(_currentSaveUuidHash))
                 {
-                    _optimizerInjected = false;
-                    await TeardownOptimizerInPageAsync();
+                    _revalidateBtn.Enabled = false;
+                    _licenseLabel.Text = I18n.T(_lang, "lic.checking");
                 }
-                _pendingCount = 0;
-                _pendingSummary = string.Empty;
-                RaiseStateChanged();
-                return;
-            }
 
-            await HotReloadScriptAsync(_appDir);
-            RaiseStateChanged();
+                LicenseValidationResult res;
+                if (checkRemote && !string.IsNullOrEmpty(_currentSaveUuidHash))
+                {
+                    res = await RemoteLicenseClient.FetchAndSyncAsync(_appDir, _profileName, _currentSaveUuidHash);
+                }
+                else
+                {
+                    res = LicenseValidator.ValidateProfileLicense(_profileName, _currentSaveUuidHash);
+                }
+
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                _licenseResult = res;
+                UpdateLicenseBannerUi();
+
+                if (!res.IsValid)
+                {
+                    RemoveRegisteredOptimizerScript();
+                    if (_optimizerInjected)
+                    {
+                        _optimizerInjected = false;
+                        await TeardownOptimizerInPageAsync();
+                    }
+                    _pendingCount = 0;
+                    _pendingSummary = string.Empty;
+                    RaiseStateChanged();
+                    return;
+                }
+
+                await HotReloadScriptAsync(_appDir);
+                RaiseStateChanged();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _suppressLicenseWatcher = false;
+                _licenseCheckBusy = false;
+                if (!IsDisposed && _revalidateBtn != null)
+                {
+                    _revalidateBtn.Enabled = true;
+                }
+            }
         }
 
         private void UpdateLicenseBannerUi()
@@ -338,6 +393,7 @@ namespace RagnaIdleDesktop
 
             _copyIdBtn.Text = I18n.T(_lang, "lic.copyId");
             _revalidateBtn.Text = I18n.T(_lang, "lic.revalidate");
+            _importLicenseBtn.Text = I18n.T(_lang, "lic.import");
             _openProfileDirBtn.Text = I18n.T(_lang, "lic.openProfileDir");
             _copyIdBtn.Enabled = !string.IsNullOrEmpty(_currentSaveUuidHash);
 
@@ -353,6 +409,10 @@ namespace RagnaIdleDesktop
             if (code == "waiting_save")
             {
                 _licenseLabel.Text = I18n.T(_lang, "lic.waitingSave");
+            }
+            else if (code == "revoked")
+            {
+                _licenseLabel.Text = I18n.T(_lang, "lic.revoked");
             }
             else if (code == "expired")
             {
@@ -377,6 +437,64 @@ namespace RagnaIdleDesktop
             else
             {
                 _licenseLabel.Text = I18n.T(_lang, "lic.missing");
+            }
+        }
+
+        private async void OnImportLicenseClick(object sender, EventArgs e)
+        {
+            if (string.IsNullOrEmpty(_currentSaveUuidHash))
+            {
+                RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.noSaveYet"), ToolTipIcon.Info);
+                return;
+            }
+
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = I18n.T(_lang, "lic.importTitle");
+                ofd.Filter = "License JSON (*.json)|*.json";
+                ofd.CheckFileExists = true;
+                ofd.Multiselect = false;
+
+                if (ofd.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                try
+                {
+                    string raw = File.ReadAllText(ofd.FileName, Encoding.UTF8);
+                    List<RevokedEntry> revoked = LicenseValidator.LoadCachedRevokedList(_profileName);
+                    string deviceHash = LicenseValidator.ComputeDeviceHash();
+                    LicenseValidationResult check = LicenseValidator.ValidateLicenseJson(
+                        raw,
+                        _currentSaveUuidHash,
+                        deviceHash,
+                        LicenseValidator.PublicKeyXml,
+                        revoked);
+
+                    if (!check.IsValid)
+                    {
+                        RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importInvalid"), ToolTipIcon.Warning);
+                        return;
+                    }
+
+                    _suppressLicenseWatcher = true;
+                    try
+                    {
+                        LicenseValidator.SaveProfileLicenseAtomic(_profileName, raw);
+                    }
+                    finally
+                    {
+                        _suppressLicenseWatcher = false;
+                    }
+
+                    RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importOk"), ToolTipIcon.Info);
+                    await EvaluateLicenseAndSyncAsync(false);
+                }
+                catch
+                {
+                    RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importInvalid"), ToolTipIcon.Warning);
+                }
             }
         }
 
@@ -818,7 +936,7 @@ namespace RagnaIdleDesktop
                     if (!string.Equals(_currentSaveUuidHash, hash, StringComparison.OrdinalIgnoreCase))
                     {
                         _currentSaveUuidHash = hash;
-                        await EvaluateLicenseAndSyncAsync();
+                        await EvaluateLicenseAndSyncAsync(true);
                     }
                 }
                 else if (string.Equals(type, "approval_pending", StringComparison.OrdinalIgnoreCase))

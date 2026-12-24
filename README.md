@@ -1,6 +1,6 @@
 # Otimizador RagnaIdle Desktop (`RagnaIdleOptimizer.exe`)
 
-Aplicativo desktop Windows **100% local-first** (sem módulo de mercado, sem telemetria, sem servidores externos de terceiros, sem `creatorKey`) para **RagnaIdle** (`https://www.ragnaidle.com.br/play`).
+Aplicativo desktop Windows **100% local-first** (sem módulo de mercado, sem telemetria, sem servidores externos de terceiros e sem chaves de criador) para **RagnaIdle** (`https://www.ragnaidle.com.br/play`).
 
 Combina shell nativo **C# (.NET Framework 4.8 + Microsoft WebView2)** gerando **`RagnaIdleOptimizer.exe`** com **`optimizer.user.js`** (`LEGACY_AUTO = false` por padrão, UI bilíngue **PT-BR / EN** com identidade visual própria do RagnaIdle).
 
@@ -11,17 +11,44 @@ Combina shell nativo **C# (.NET Framework 4.8 + Microsoft WebView2)** gerando **
 - **Grupo ativo:** exatamente **4 heróis** (`partySize = 4`).
 - **Roster / classes:** catálogo com **16 classes distintas do RagnaIdle** (suporta contas com menos heróis criados; classes ainda não criadas aparecem marcadas como indisponíveis para troca imediata).
 - **Sem módulo de mercado.**
-- **Zero leitura/exposição de credenciais:** nunca lê, exibe ou envia `sb-*-auth-token` do Supabase.
+- **Zero leitura/exposição de credenciais:** nunca lê, exibe ou envia tokens de sessão do Supabase.
 
-## Licença Offline (C# — `LicenseValidator.cs`)
+## Licença Offline e Ativação Remota Assinada (C# — `LicenseValidator.cs` + `RemoteLicenseClient.cs`)
 
-- Validada exclusivamente no **lado C#** em `%USERPROFILE%\.ragnaidle-desktop\profiles\<conta>\license.json`.
-- Verifica assinatura criptográfica **RSA-2048 (`RS256`)** com chave pública embutida, `expiresAt`, vínculo obrigatório com **`saveUuidHash`** (SHA-256 do `<uuid>` de `idle-ragnarok-save-v3::<uuid>`, ignorando `::guest`) e suporte opcional a `deviceHash`.
+- Validada exclusivamente no **lado C#** com chave pública RSA-2048 (`RS256`) embutida (idêntica a `ragnaidle-license-issuer/config/public-key.xml`).
+- **Opção B (zero-clique):** ao detectar o `saveUuidHash` (SHA-256 de `<uuid>` em `idle-ragnarok-save-v3::<uuid>`, ignorando `::guest`) ou ao clicar em **"Revalidar"**, o cliente faz GET estático somente-leitura (timeout 5s, sem cookies, sem headers de rastreamento/auth) em:
+  - `<baseUrl>/revoked.json` (assinado em `RS256` / `RAGNAIDLE-REV-V1`, com cache local anti-rollback em `revoked-cache.json`)
+  - `<baseUrl>/<saveUuidHash>.json` (assinado em `RS256` / `RAGNAIDLE-LIC-V1`)
+  - O `baseUrl` padrão aponta para `https://luis-henrique-marciniuk.github.io/ragnaidle-licenses-public` e pode ser sobrescrito por `license-source.txt` (HTTPS).
+- Se válida e não revogada, salva atomicamente em `%USERPROFILE%\.ragnaidle-desktop\profiles\<conta>\license.json` e desbloqueia o painel ao vivo. Se offline, 404 ou falha de rede, cai silenciosamente para o `license.json` local (também validado contra revogação).
 - Formato canônico assinado:
   ```text
   RAGNAIDLE-LIC-V1|<licenseId>|<issuedAt>|<expiresAt>|<saveUuidHash>|<deviceHash>|<tier>
+  RAGNAIDLE-REV-V1|<updatedAt>|<saveUuidHash>:<licenseId>:<revokedAt>:<reason>|...
   ```
-- Quando ausente, inválida, expirada ou vinculada a outro UUID/dispositivo: o **jogo permanece 100% aberto e jogável**, apenas o painel do otimizador fica bloqueado com banner PT-BR / EN e botão **"Copiar ID para ativação"** (copia somente `saveUuidHash`).
+- Quando ausente, inválida, expirada, revogada ou vinculada a outro UUID/dispositivo: o **jogo permanece 100% aberto e jogável**, apenas o painel do otimizador fica bloqueado com banner PT-BR / EN e botões **"Copiar ID para ativação"** (somente `saveUuidHash`), **"Revalidar"**, **"Importar license.json"** e **"Pasta do perfil"**.
+
+### Como gerar e emitir licenças (dono do projeto)
+
+1. **Gerar seu par RSA-2048 (apenas uma vez, salvo fora do repositório):**
+   ```powershell
+   .\scripts\keygen-license.ps1
+   .\build.ps1
+   ```
+   A chave **privada** fica em `%USERPROFILE%\.ragnaidle-desktop\issuer-keys\private-key.xml` (faça backup e **nunca** compartilhe ou faça commit). Somente a chave **pública** é embutida em `src\LicenseValidator.cs`.
+
+2. **Testar no seu PC / emitir para um amigo:**
+   - Abra `.\dist\RagnaIdleOptimizer.exe`, entre no jogo e clique em **"Copiar ID para ativação"** para copiar o `saveUuidHash`.
+   - Para ativar diretamente em um perfil seu:
+     ```powershell
+     .\scripts\issue-license.ps1 -SaveUuidHash "<HASH_COPIADO>" -Profile default -Days 365 -Tier owner
+     ```
+   - Para gerar um arquivo para enviar a um amigo:
+     ```powershell
+     .\scripts\issue-license.ps1 -SaveUuidHash "<HASH_DO_AMIGO>" -Days 30 -Tier friend
+     ```
+     O arquivo gerado em `%USERPROFILE%\.ragnaidle-desktop\issued-licenses\license-<prefixo>.json` deve ser salvo pelo amigo como:
+     `%USERPROFILE%\.ragnaidle-desktop\profiles\<conta>\license.json` (o app detecta automaticamente sem fechar o jogo).
 
 ## Recursos Principais
 

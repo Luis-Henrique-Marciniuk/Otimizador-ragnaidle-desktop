@@ -10,6 +10,23 @@ using Microsoft.Win32;
 
 namespace RagnaIdleDesktop
 {
+    public sealed class RevokedEntry
+    {
+        public string SaveUuidHash { get; set; }
+        public string LicenseId { get; set; }
+        public string RevokedAt { get; set; }
+        public string Reason { get; set; }
+    }
+
+    public sealed class RevokedListResult
+    {
+        public bool IsValid { get; set; }
+        public string StatusCode { get; set; }
+        public string UpdatedAt { get; set; }
+        public DateTime UpdatedAtUtc { get; set; }
+        public List<RevokedEntry> Entries { get; set; }
+    }
+
     public sealed class LicenseValidationResult
     {
         public bool IsValid { get; set; }
@@ -24,21 +41,50 @@ namespace RagnaIdleDesktop
     public static class LicenseValidator
     {
         public const string LicenseFileName = "license.json";
+        public const string RevokedCacheFileName = "revoked-cache.json";
         private const string PayloadPrefix = "RAGNAIDLE-LIC-V1";
+        private const string RevokedPayloadPrefix = "RAGNAIDLE-REV-V1";
         private const string RequiredAlg = "RS256";
 
-        // Public RSA-2048 key (XML format) used exclusively for offline license signature verification.
-        // Replace with your production issuer public key before distributing paid licenses.
+        // Public RSA-2048 key (XML format) used exclusively for offline and remote license signature verification.
+        // Must stay byte-for-byte identical to ragnaidle-license-issuer/config/public-key.xml.
         // NEVER store or commit any private key in this repository.
         private const string EmbeddedPublicKeyXml =
-            "<RSAKeyValue><Modulus>tQj+HSV14PNFlTw7UqzxYNSx/mask60qnTuyxI+56U/LbWvTG3dTUNpPqCpl7VMvellVs81HvsCoCaLdauVDnBLIa6gg4ER5HbOZveTfLuX6SG0h86lEMY7zkGSH8fhIjTriQ2gjiNYEs+aj3a8H539ZBSb0ijiWwlgthe7R1SYMCABv+1s1djFnThIMBDvuS9hbP3UApJgGK0pdlOxmn5y1AKV98GB+G9BYUADMC6S1nhKaqFi3cSt4lp8zYOwoj2PW+K5ouyX/pABLPRmNCxkGzo6h0DLaJqqaFvdom/o/OKcH+IQDEtPFrc50HNevLdXxf1N5Ke0RgUzlvfmMbQ==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
+            "<RSAKeyValue><Modulus>sVTo0HWSDZg2KrjCM8H8dStLdrZLG/gGIR/gc/xmA2R+x1WqOeoBZAVZ9EjF6oi0k1i18/3wWky183WGWj1awAbgfEjg1f+HFxw6GGlRV6tr3S4LehZk+fhObVlSq6eyucEWN2G5FzzY+y/lQtjN3PpwpiIVi0Bxt4qnoXTB0px2Sr9HbAhC0zL/AB6g8U33Tj+WflYcMUg8Q3eIqMVWfgXZ5j+D+Ao2wPkIkcxQThhPVUvuF1VUgPnRPSA3iDYaKFYWTV76cdcrt0zJ0960Vm4+pclKGu4SpbaFZD1ZXVG+Qc3pqLXQtcO8yczc32LrEoxivmXEoN74CB0ned+z8Q==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
 
         private static readonly Regex Sha256HexRegex =
             new Regex("^[0-9a-fA-F]{64}$", RegexOptions.Compiled);
 
+        private static readonly HashSet<string> AllowedRevokedRootKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "schemaVersion",
+            "updatedAt",
+            "revoked",
+            "alg",
+            "signature"
+        };
+
+        private static readonly HashSet<string> AllowedRevokedEntryKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "saveUuidHash",
+            "licenseId",
+            "revokedAt",
+            "reason"
+        };
+
+        public static string PublicKeyXml
+        {
+            get { return EmbeddedPublicKeyXml; }
+        }
+
         public static string GetLicenseFilePath(string profile)
         {
             return Path.Combine(ProfileManager.GetProfileDataDir(profile), LicenseFileName);
+        }
+
+        public static string GetRevokedCacheFilePath(string profile)
+        {
+            return Path.Combine(ProfileManager.GetProfileDataDir(profile), RevokedCacheFileName);
         }
 
         public static string ComputeSha256Hex(string input)
@@ -106,7 +152,266 @@ namespace RagnaIdleDesktop
             });
         }
 
+        public static string BuildRevokedCanonicalPayload(string updatedAt, List<RevokedEntry> sortedEntries)
+        {
+            List<string> parts = new List<string>();
+            parts.Add(RevokedPayloadPrefix);
+            parts.Add((updatedAt ?? string.Empty).Trim());
+            if (sortedEntries != null)
+            {
+                for (int i = 0; i < sortedEntries.Count; i++)
+                {
+                    RevokedEntry e = sortedEntries[i];
+                    parts.Add(
+                        (e.SaveUuidHash ?? string.Empty) + ":" +
+                        (e.LicenseId ?? string.Empty) + ":" +
+                        (e.RevokedAt ?? string.Empty) + ":" +
+                        (e.Reason ?? string.Empty));
+                }
+            }
+            return string.Join("|", parts.ToArray());
+        }
+
+        public static RevokedListResult ValidateRevokedJson(string rawJson, string publicKeyXml)
+        {
+            if (string.IsNullOrEmpty(rawJson))
+            {
+                return CreateRevokedResult(false, "invalid_json", string.Empty, DateTime.MinValue, new List<RevokedEntry>());
+            }
+
+            Dictionary<string, object> root;
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = 512 * 1024;
+                root = serializer.Deserialize<Dictionary<string, object>>(rawJson);
+            }
+            catch
+            {
+                return CreateRevokedResult(false, "invalid_json", string.Empty, DateTime.MinValue, new List<RevokedEntry>());
+            }
+
+            if (root == null)
+            {
+                return CreateRevokedResult(false, "invalid_json", string.Empty, DateTime.MinValue, new List<RevokedEntry>());
+            }
+
+            foreach (string k in root.Keys)
+            {
+                if (!AllowedRevokedRootKeys.Contains(k))
+                {
+                    return CreateRevokedResult(false, "extra_field", string.Empty, DateTime.MinValue, new List<RevokedEntry>());
+                }
+            }
+
+            string alg = ReadString(root, "alg");
+            string updatedAtStr = ReadString(root, "updatedAt");
+            string signatureB64 = ReadString(root, "signature");
+
+            object revokedObj;
+            if (!string.Equals(alg, RequiredAlg, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(updatedAtStr) ||
+                string.IsNullOrEmpty(signatureB64) ||
+                !root.TryGetValue("revoked", out revokedObj) ||
+                revokedObj == null ||
+                revokedObj is string ||
+                !(revokedObj is System.Collections.IEnumerable))
+            {
+                return CreateRevokedResult(false, "invalid_json", updatedAtStr, DateTime.MinValue, new List<RevokedEntry>());
+            }
+
+            DateTime updatedAtUtc;
+            if (!DateTime.TryParse(
+                updatedAtStr,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                out updatedAtUtc))
+            {
+                return CreateRevokedResult(false, "invalid_json", updatedAtStr, DateTime.MinValue, new List<RevokedEntry>());
+            }
+
+            List<RevokedEntry> entries = new List<RevokedEntry>();
+            foreach (object item in (System.Collections.IEnumerable)revokedObj)
+            {
+                Dictionary<string, object> dict = item as Dictionary<string, object>;
+                if (dict == null)
+                {
+                    return CreateRevokedResult(false, "invalid_json", updatedAtStr, updatedAtUtc, new List<RevokedEntry>());
+                }
+                foreach (string ek in dict.Keys)
+                {
+                    if (!AllowedRevokedEntryKeys.Contains(ek))
+                    {
+                        return CreateRevokedResult(false, "extra_field", updatedAtStr, updatedAtUtc, new List<RevokedEntry>());
+                    }
+                }
+
+                string hash = ReadString(dict, "saveUuidHash").ToLowerInvariant();
+                if (!Sha256HexRegex.IsMatch(hash))
+                {
+                    return CreateRevokedResult(false, "invalid_json", updatedAtStr, updatedAtUtc, new List<RevokedEntry>());
+                }
+
+                string licId = ReadString(dict, "licenseId");
+                string revAt = ReadString(dict, "revokedAt");
+                string reason = ReadString(dict, "reason");
+                if (string.IsNullOrEmpty(reason))
+                {
+                    reason = "manual";
+                }
+
+                RevokedEntry entry = new RevokedEntry();
+                entry.SaveUuidHash = hash;
+                entry.LicenseId = licId;
+                entry.RevokedAt = revAt;
+                entry.Reason = reason;
+                entries.Add(entry);
+            }
+
+            entries.Sort(CompareRevokedEntries);
+            string payload = BuildRevokedCanonicalPayload(updatedAtStr, entries);
+            if (!VerifyRsaSha256(payload, signatureB64, publicKeyXml))
+            {
+                return CreateRevokedResult(false, "invalid_signature", updatedAtStr, updatedAtUtc, new List<RevokedEntry>());
+            }
+
+            return CreateRevokedResult(true, "valid", updatedAtStr, updatedAtUtc, entries);
+        }
+
+        private static int CompareRevokedEntries(RevokedEntry a, RevokedEntry b)
+        {
+            int c = string.Compare(a.SaveUuidHash, b.SaveUuidHash, StringComparison.OrdinalIgnoreCase);
+            if (c != 0) return c;
+            c = string.Compare(a.LicenseId, b.LicenseId, StringComparison.OrdinalIgnoreCase);
+            if (c != 0) return c;
+            c = string.Compare(a.RevokedAt, b.RevokedAt, StringComparison.OrdinalIgnoreCase);
+            if (c != 0) return c;
+            return string.Compare(a.Reason, b.Reason, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsLicenseRevoked(string licenseId, string saveUuidHash, List<RevokedEntry> revokedEntries)
+        {
+            if (revokedEntries == null || revokedEntries.Count == 0)
+            {
+                return false;
+            }
+
+            string cleanLicId = (licenseId ?? string.Empty).Trim();
+            string cleanSaveHash = (saveUuidHash ?? string.Empty).Trim().ToLowerInvariant();
+
+            for (int i = 0; i < revokedEntries.Count; i++)
+            {
+                RevokedEntry entry = revokedEntries[i];
+                if (entry == null) continue;
+
+                string rLic = (entry.LicenseId ?? string.Empty).Trim();
+                string rHash = (entry.SaveUuidHash ?? string.Empty).Trim().ToLowerInvariant();
+
+                if (!string.IsNullOrEmpty(rLic) && string.Equals(rLic, cleanLicId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                if (string.IsNullOrEmpty(rLic) && !string.IsNullOrEmpty(cleanSaveHash) && string.Equals(rHash, cleanSaveHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static List<RevokedEntry> LoadCachedRevokedList(string profile)
+        {
+            try
+            {
+                string path = GetRevokedCacheFilePath(profile);
+                if (!File.Exists(path))
+                {
+                    return new List<RevokedEntry>();
+                }
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                RevokedListResult res = ValidateRevokedJson(raw, EmbeddedPublicKeyXml);
+                if (res.IsValid && res.Entries != null)
+                {
+                    return res.Entries;
+                }
+            }
+            catch
+            {
+            }
+            return new List<RevokedEntry>();
+        }
+
+        public static bool SaveCachedRevokedList(string profile, string rawJson)
+        {
+            RevokedListResult incoming = ValidateRevokedJson(rawJson, EmbeddedPublicKeyXml);
+            if (!incoming.IsValid)
+            {
+                return false;
+            }
+
+            try
+            {
+                string path = GetRevokedCacheFilePath(profile);
+                if (File.Exists(path))
+                {
+                    string existingRaw = File.ReadAllText(path, Encoding.UTF8);
+                    RevokedListResult existing = ValidateRevokedJson(existingRaw, EmbeddedPublicKeyXml);
+                    if (existing.IsValid && incoming.UpdatedAtUtc < existing.UpdatedAtUtc)
+                    {
+                        // Refuse stale rollback of revocation list.
+                        return false;
+                    }
+                }
+                WriteFileAtomic(path, rawJson);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SaveProfileLicenseAtomic(string profile, string rawJson)
+        {
+            try
+            {
+                string path = GetLicenseFilePath(profile);
+                WriteFileAtomic(path, rawJson);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void WriteFileAtomic(string path, string content)
+        {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tmpPath = path + ".tmp";
+            File.WriteAllText(tmpPath, content, new UTF8Encoding(false));
+            File.Copy(tmpPath, path, true);
+            if (File.Exists(tmpPath))
+            {
+                File.Delete(tmpPath);
+            }
+        }
+
         public static LicenseValidationResult ValidateProfileLicense(string profile, string currentSaveUuidHash)
+        {
+            List<RevokedEntry> cachedRevoked = LoadCachedRevokedList(profile);
+            return ValidateProfileLicense(profile, currentSaveUuidHash, cachedRevoked);
+        }
+
+        public static LicenseValidationResult ValidateProfileLicense(
+            string profile,
+            string currentSaveUuidHash,
+            List<RevokedEntry> revokedEntries)
         {
             string deviceHash = ComputeDeviceHash();
             string cleanSaveHash = (currentSaveUuidHash ?? string.Empty).Trim().ToLowerInvariant();
@@ -132,7 +437,7 @@ namespace RagnaIdleDesktop
                 return CreateResult(false, "invalid_json", cleanSaveHash, deviceHash, string.Empty, string.Empty, string.Empty);
             }
 
-            return ValidateLicenseJson(rawJson, cleanSaveHash, deviceHash, EmbeddedPublicKeyXml);
+            return ValidateLicenseJson(rawJson, cleanSaveHash, deviceHash, EmbeddedPublicKeyXml, revokedEntries);
         }
 
         public static LicenseValidationResult ValidateLicenseJson(
@@ -140,6 +445,16 @@ namespace RagnaIdleDesktop
             string currentSaveUuidHash,
             string currentDeviceHash,
             string publicKeyXml)
+        {
+            return ValidateLicenseJson(rawJson, currentSaveUuidHash, currentDeviceHash, publicKeyXml, null);
+        }
+
+        public static LicenseValidationResult ValidateLicenseJson(
+            string rawJson,
+            string currentSaveUuidHash,
+            string currentDeviceHash,
+            string publicKeyXml,
+            List<RevokedEntry> revokedEntries)
         {
             string cleanSaveHash = (currentSaveUuidHash ?? string.Empty).Trim().ToLowerInvariant();
             string cleanDeviceHash = (currentDeviceHash ?? string.Empty).Trim().ToLowerInvariant();
@@ -234,6 +549,11 @@ namespace RagnaIdleDesktop
                 return CreateResult(false, "device_mismatch", cleanSaveHash, cleanDeviceHash, expiresAtStr, licenseId, tier);
             }
 
+            if (IsLicenseRevoked(licenseId, licSaveHash, revokedEntries))
+            {
+                return CreateResult(false, "revoked", cleanSaveHash, cleanDeviceHash, expiresAtStr, licenseId, tier);
+            }
+
             return CreateResult(true, "valid", cleanSaveHash, cleanDeviceHash, expiresAtStr, licenseId, tier);
         }
 
@@ -288,6 +608,22 @@ namespace RagnaIdleDesktop
             res.ExpiresAt = expiresAt ?? string.Empty;
             res.LicenseId = licenseId ?? string.Empty;
             res.Tier = tier ?? string.Empty;
+            return res;
+        }
+
+        private static RevokedListResult CreateRevokedResult(
+            bool isValid,
+            string statusCode,
+            string updatedAt,
+            DateTime updatedAtUtc,
+            List<RevokedEntry> entries)
+        {
+            RevokedListResult res = new RevokedListResult();
+            res.IsValid = isValid;
+            res.StatusCode = statusCode;
+            res.UpdatedAt = updatedAt ?? string.Empty;
+            res.UpdatedAtUtc = updatedAtUtc;
+            res.Entries = entries ?? new List<RevokedEntry>();
             return res;
         }
     }
