@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.3
+// @version      0.1.4
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.3';
+  const VERSION = '0.1.4';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -61,6 +61,7 @@
     drift: 40,
     history: 50,
     calibration: 30,
+    executionLog: 20,
   };
 
   const CANONICAL_EQUIP_SLOTS = [
@@ -342,6 +343,7 @@
   const ERROR_RING = createRingBuffer(RING_LIMITS.errors);
   const DRIFT_RING = createRingBuffer(RING_LIMITS.drift, lsGet(STORAGE_KEYS.driftLog, []));
   const ACTION_HISTORY_RING = createRingBuffer(RING_LIMITS.history, lsGet(STORAGE_KEYS.actionHistory, []));
+  const EXECUTION_LOG_RING = createRingBuffer(RING_LIMITS.executionLog);
 
   function recordError(section, err, extra) {
     // Strictly isolated: never calls console.error or leaks to game Sentry.
@@ -738,7 +740,11 @@
     lastQuartets: null,
     lastSimulation: null,
     simFilter: 'all',
+    expandedSimCats: { equip: true, gems: false, cards: false, skills: false, stats: false, characters: true },
     queue: [],
+    executionMode: 'readonly_sim',
+    lastExecutionLog: null,
+    pendingFullTeamConfirm: false,
     pendingCalibration: null,
     toast: null,
     toastTimer: null,
@@ -2359,6 +2365,8 @@
       minRefineProtect: getMinRefineProtect(),
       calibrationFactor: Number(getCalibrationFactor().toFixed(3)),
       inventorySummary: summarizeInventoryGuards(STATE.save),
+      executionMode: STATE.executionMode,
+      lastExecutionLog: STATE.lastExecutionLog,
       modulesAffected: report.modulesAffected,
       missingFields: report.missingFields,
       invalidValues: report.invalidValues,
@@ -2484,8 +2492,39 @@
 
   function tryExecuteViaGameBridge(action) {
     const bridge = window.__ragnaidleBridge;
-    if (bridge && typeof bridge.equipItem === 'function') {
-      try {
+    if (!bridge || typeof bridge !== 'object') {
+      return { executed: false, reason: 'no_live_bridge' };
+    }
+    const cat = String((action && action.category) || 'equip');
+    try {
+      if (cat === 'characters') {
+        const fn = typeof bridge.swapParty === 'function'
+          ? bridge.swapParty
+          : (typeof bridge.setParty === 'function' ? bridge.setParty : null);
+        if (!fn) return { executed: false, reason: 'no_live_bridge' };
+        const res = fn.call(bridge, {
+          party: action.toPartyNames || action.toLabel,
+          expectedWorldEpoch: action.worldEpoch,
+        });
+        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
+      }
+      if (cat === 'gems' || cat === 'cards' || cat === 'skills' || cat === 'stats') {
+        if (typeof bridge.applyAction !== 'function') {
+          return { executed: false, reason: 'no_live_bridge' };
+        }
+        const res = bridge.applyAction({
+          category: cat,
+          heroIndex: action.heroIndex,
+          heroId: action.heroId,
+          slot: action.slotKey,
+          fromUid: action.fromUid,
+          toUid: action.toUid,
+          toLabel: action.toLabel,
+          expectedWorldEpoch: action.worldEpoch,
+        });
+        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
+      }
+      if (typeof bridge.equipItem === 'function') {
         const res = bridge.equipItem({
           heroIndex: action.heroIndex,
           heroId: action.heroId,
@@ -2497,16 +2536,40 @@
           expectedWorldEpoch: action.worldEpoch,
         });
         return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
-      } catch (err) {
-        recordError('gameBridge.equipItem', err);
-        return { executed: false, reason: 'bridge_error' };
       }
+    } catch (err) {
+      recordError('gameBridge.' + cat, err);
+      return { executed: false, reason: 'bridge_error' };
     }
     return { executed: false, reason: 'no_live_bridge' };
   }
 
   // ----------------------- Detailed Before -> After Simulation Report (6 Domains)
   const SIM_CATEGORIES = ['equip', 'gems', 'cards', 'skills', 'stats', 'characters'];
+
+  function computeTeamDpsSnapshot(members, mode, targetNum) {
+    const list = Array.isArray(members) ? members.filter(Boolean) : [];
+    if (!list.length) return { modeDps: 0, wbDps: 0 };
+    const wbEval = scoreQuartet(list, 'wb', targetNum);
+    const wbDps = Math.max(0, num(wbEval.score, 0));
+    if (mode === 'wb') {
+      return { modeDps: Math.round(wbDps), wbDps: Math.round(wbDps) };
+    }
+    const hasSupport = list.some((h) => h.role === 'support');
+    const dpsCount = list.filter((h) => h.role === 'dps').length;
+    let sumBurst = 0;
+    for (let i = 0; i < list.length; i++) {
+      sumBurst += Math.max(0, num(list[i].burst, 0));
+    }
+    const synergyMul = (hasSupport ? 1.18 : 1.0) * (dpsCount >= 1 ? 1.12 : 0.95);
+    const depthMul = mode === 'abismo'
+      ? Math.max(0.45, 1 - Math.max(0, targetNum - 1) * BALANCE_CONFIG.modes.abismo.depthPenaltyPerLevel)
+      : 1.0;
+    return {
+      modeDps: Math.round(sumBurst * synergyMul * depthMul),
+      wbDps: Math.round(wbDps),
+    };
+  }
 
   function computeGapSnapshot(mode, targetNum, scoreValue, wipeRiskPct) {
     const nextNum = targetNum + 1;
@@ -2922,7 +2985,86 @@
 
     const totalDeltaH = items.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
     const countsByCategory = { equip: 0, gems: 0, cards: 0, skills: 0, stats: 0, characters: 0 };
-    items.forEach((it) => { countsByCategory[it.category] = (countsByCategory[it.category] || 0) + 1; });
+    const groupedByCategory = { equip: [], gems: [], cards: [], skills: [], stats: [], characters: [] };
+    items.forEach((it) => {
+      countsByCategory[it.category] = (countsByCategory[it.category] || 0) + 1;
+      if (!groupedByCategory[it.category]) groupedByCategory[it.category] = [];
+      groupedByCategory[it.category].push(it);
+    });
+
+    const locks = getRoleLocks();
+    const currentParty = (quartetSim.roster || []).filter((h) => h.created).slice(0, PARTY_SIZE);
+    const bestMembers = (quartetSim.top && quartetSim.top[0] && Array.isArray(quartetSim.top[0].members))
+      ? quartetSim.top[0].members
+      : currentParty;
+
+    const dpsBefore = computeTeamDpsSnapshot(currentParty, mode, targetNum);
+    const baseDpsAfter = computeTeamDpsSnapshot(bestMembers, mode, targetNum);
+    const itemGainPct = Math.min(
+      85,
+      items.filter((x) => x.category !== 'characters').reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPct, 0)), 0)
+    );
+    const dpsAfter = {
+      modeDps: Math.round(baseDpsAfter.modeDps * (1 + itemGainPct / 100)),
+      wbDps: Math.round(baseDpsAfter.wbDps * (1 + itemGainPct / 100)),
+    };
+    const dpsDeltaAbs = dpsAfter.modeDps - dpsBefore.modeDps;
+    const dpsDeltaPct = dpsBefore.modeDps > 0
+      ? (dpsDeltaAbs / dpsBefore.modeDps) * 100
+      : (dpsAfter.modeDps > 0 ? 100 : 0);
+    const wbDpsDeltaAbs = dpsAfter.wbDps - dpsBefore.wbDps;
+    const wbDpsDeltaPct = dpsBefore.wbDps > 0
+      ? (wbDpsDeltaAbs / dpsBefore.wbDps) * 100
+      : (dpsAfter.wbDps > 0 ? 100 : 0);
+    const wbMilestoneGap = computeMilestoneGap({ members: bestMembers, score: dpsAfter.wbDps }, 'wb', targetNum);
+
+    // Attach per-item estimated DPS/s delta
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      it.estimatedDpsDelta = Math.round(dpsBefore.modeDps * (Math.max(0, num(it.netGainDeltaPct, 0)) / 100));
+    }
+
+    // Build compact 4-slot proposed team roster (explicitly marking uncreated classes unavailable)
+    const proposedTeamSlots = [];
+    for (let i = 0; i < bestMembers.length && proposedTeamSlots.length < PARTY_SIZE; i++) {
+      const m = bestMembers[i];
+      proposedTeamSlots.push({
+        slotNum: proposedTeamSlots.length + 1,
+        created: true,
+        eligibleForImmediateSwap: true,
+        heroId: m.heroId,
+        name: m.name,
+        role: m.role,
+        roleLocked: !!locks[m.heroId],
+        classId: m.classId || '',
+        dpsEst: Math.round(num(m.burst, 0)),
+      });
+    }
+    const uncreatedList = quartetSim.uncreatedClasses || [];
+    for (let i = 0; i < uncreatedList.length && proposedTeamSlots.length < PARTY_SIZE; i++) {
+      const u = uncreatedList[i];
+      proposedTeamSlots.push({
+        slotNum: proposedTeamSlots.length + 1,
+        created: false,
+        eligibleForImmediateSwap: false,
+        heroId: '',
+        name: u.name,
+        role: u.defaultRole || 'flex',
+        roleLocked: false,
+        classId: u.classId || '',
+        dpsEst: 0,
+      });
+    }
+
+    // Atomic full-team package ordering: characters -> equip -> gems -> cards -> skills -> stats
+    const pkgOrder = ['characters', 'equip', 'gems', 'cards', 'skills', 'stats'];
+    const fullTeamPackageIds = [];
+    for (let p = 0; p < pkgOrder.length; p++) {
+      const list = groupedByCategory[pkgOrder[p]] || [];
+      for (let k = 0; k < list.length; k++) {
+        if (list[k].executableImmediate !== false) fullTeamPackageIds.push(list[k].id);
+      }
+    }
 
     const report = {
       mode,
@@ -2941,13 +3083,73 @@
         totalDeltaPerHour: totalDeltaH,
         milestoneGapLabel: quartetSim.milestoneGap ? (getLang() === 'en' ? quartetSim.milestoneGap.gapTextEn : quartetSim.milestoneGap.gapTextPt) : '-',
       },
+      dps: {
+        before: dpsBefore,
+        after: dpsAfter,
+        deltaAbs: dpsDeltaAbs,
+        deltaPct: dpsDeltaPct,
+        wbDeltaAbs: wbDpsDeltaAbs,
+        wbDeltaPct: wbDpsDeltaPct,
+        wbMilestoneGap,
+      },
+      proposedTeamSlots,
+      rosterCreatedCount: currentParty.length < (quartetSim.roster || []).filter((h) => h.created).length
+        ? (quartetSim.roster || []).filter((h) => h.created).length
+        : currentParty.length,
+      classCatalogCount: RAGNAIDLE_CLASSES.length,
       countsByCategory,
+      groupedByCategory,
+      fullTeamPackageIds,
       items,
-      uncreatedClasses: quartetSim.uncreatedClasses || [],
+      uncreatedClasses: uncreatedList,
       generatedAt: new Date().toISOString(),
     };
     STATE.lastSimulation = report;
     return report;
+  }
+
+  function queueFullTeamSwapPackage() {
+    if (!STATE.save) {
+      showToast(L('Nenhum save v3 ativo encontrado.', 'No active v3 save found.'), 'warn');
+      return { queued: 0, totalInQueue: STATE.queue.length };
+    }
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget() });
+    STATE.lastSimulation = sim;
+    const ids = Array.isArray(sim.fullTeamPackageIds) ? sim.fullTeamPackageIds : [];
+    let queued = 0;
+    for (let i = 0; i < ids.length; i++) {
+      const it = sim.items.find((x) => x.id === ids[i]);
+      if (!it || it.executableImmediate === false) continue;
+      if (!STATE.queue.some((q) => q.id === it.id)) {
+        // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
+        STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+        queued++;
+      }
+    }
+    if (queued === 0 && STATE.queue.length === 0) {
+      showToast(
+        L(
+          'Time atual ja esta otimo acima da histerese (minDeltaThreshold).',
+          'Current team is already optimal above hysteresis (minDeltaThreshold).'
+        ),
+        'warn'
+      );
+      scheduleRender();
+      return { queued: 0, totalInQueue: 0 };
+    }
+    STATE.pendingFullTeamConfirm = true;
+    STATE.activeTab = 'queue';
+    lsSet(STORAGE_KEYS.activeTab, 'queue');
+    postApprovalState();
+    showToast(
+      L(
+        `Pacote do Time Completo pronto (${STATE.queue.length} etapa(s)). Confirme na Fila de Aprovacao.`,
+        `Full Team package ready (${STATE.queue.length} step(s)). Confirm in the Approval Queue.`
+      ),
+      'ok'
+    );
+    scheduleRender();
+    return { queued, totalInQueue: STATE.queue.length };
   }
 
   function enqueueSimulationItem(itemId) {
@@ -3001,39 +3203,99 @@
     return res;
   }
 
+  function recordExecutionLog(execLog) {
+    STATE.lastExecutionLog = execLog;
+    EXECUTION_LOG_RING.push(execLog);
+    return execLog;
+  }
+
   function executeApprovalBatchAtomic() {
     if (!STATE.queue.length || STATE.approvalRunning) return { ok: false, reason: 'empty_or_busy' };
     STATE.approvalRunning = true;
+    const startedAt = new Date().toISOString();
+    const saveSeqBefore = STATE.saveSeq;
+    const worldEpochBefore = STATE.worldEpoch;
+    const batch = STATE.queue.slice();
+    const anyAutoDispatch = batch.some((act) => act.autoEquip === true);
+    const executionModeUsed = anyAutoDispatch ? 'dispatching_to_game' : 'readonly_sim';
+    STATE.executionMode = executionModeUsed;
     postDesktop('approval_running', { running: true });
+    scheduleRender();
+
+    const makeAbortLog = (reasonCode, detailPt, detailEn, blockedByDrift) => {
+      const steps = batch.map((act) => ({
+        id: act.id,
+        category: act.category || 'equip',
+        heroName: act.heroName,
+        slotKey: act.slotKey,
+        fromLabel: act.fromLabel,
+        toLabel: act.toLabel,
+        status: 'failed',
+        reasonCode,
+        detailPt,
+        detailEn,
+      }));
+      const execLog = {
+        timestamp: startedAt,
+        mode: getMode(),
+        executionModeUsed,
+        saveSeqBefore,
+        worldEpochBefore,
+        saveSeqAfter: STATE.saveSeq,
+        worldEpochAfter: STATE.worldEpoch,
+        totalSteps: steps.length,
+        okCount: 0,
+        pendingInGameCount: 0,
+        failedCount: steps.length,
+        blockedByConfidenceOrDriftCount: blockedByDrift ? steps.length : 0,
+        steps,
+      };
+      recordExecutionLog(execLog);
+      return execLog;
+    };
 
     try {
       const fresh = readSaveReadOnly(true);
       if (!fresh.found || !fresh.save) {
         pushHistory({ kind: 'batch_abort', status: 'aborted', detail: 'no_active_save' });
+        makeAbortLog('no_active_save', 'Abortado: save ativo nao encontrado', 'Aborted: active save not found', false);
         showToast(L('Abortado: save ativo nao encontrado.', 'Aborted: active save not found.'), 'err');
-        return { ok: false, reason: 'no_active_save' };
+        return { ok: false, reason: 'no_active_save', executionLog: STATE.lastExecutionLog };
       }
       const save = fresh.save;
       const meta = extractSaveMeta(save);
       const invMap = flushInventoryIndexSync(save);
       const minRefine = getMinRefineProtect();
       const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+      const driftReport = STATE.lastDriftReport;
 
       // Full atomic pre-flight checks
-      for (let i = 0; i < STATE.queue.length; i++) {
-        const act = STATE.queue[i];
+      for (let i = 0; i < batch.length; i++) {
+        const act = batch[i];
         if (act.worldEpoch !== null && meta.worldEpoch !== null && String(act.worldEpoch) !== String(meta.worldEpoch)) {
           STATE.queue = [];
+          STATE.pendingFullTeamConfirm = false;
           pushHistory({ kind: 'batch_abort', status: 'aborted', detail: 'worldEpoch_mismatch' });
+          makeAbortLog('worldEpoch_mismatch', 'Abortado: worldEpoch mudou', 'Aborted: worldEpoch changed', false);
           showToast(L('Lote abortado: worldEpoch mudou. Nada foi alterado.', 'Batch aborted: worldEpoch changed. Nothing modified.'), 'err');
-          return { ok: false, reason: 'worldEpoch_mismatch' };
+          return { ok: false, reason: 'worldEpoch_mismatch', executionLog: STATE.lastExecutionLog };
+        }
+        if (act.autoEquip && driftReport && !driftReport.ok) {
+          const targetMod = act.category === 'equip' ? 'equip' : 'save';
+          if (driftReport.modulesAffected.includes(targetMod) || driftReport.modulesAffected.includes('schemaFingerprint')) {
+            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `schema_drift_block:${targetMod}` });
+            makeAbortLog('schema_drift_block', 'Bloqueado por schema drift ativo', 'Blocked by active schema drift', true);
+            showToast(L('Lote bloqueado: schema drift detectado no modulo alvo.', 'Batch blocked: schema drift detected on target module.'), 'err');
+            return { ok: false, reason: 'schema_drift_block', executionLog: STATE.lastExecutionLog };
+          }
         }
         const hero = heroes[act.heroIndex];
         if (act.category === 'equip' || !act.category) {
           if (!hero || !isHeroCreated(hero)) {
             pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `hero_unavailable:${act.heroIndex}` });
+            makeAbortLog('hero_unavailable', 'Abortado: heroi indisponivel', 'Aborted: hero unavailable', false);
             showToast(L('Lote abortado: heroi indisponivel.', 'Batch aborted: hero unavailable.'), 'err');
-            return { ok: false, reason: 'hero_unavailable' };
+            return { ok: false, reason: 'hero_unavailable', executionLog: STATE.lastExecutionLog };
           }
           const slotsToCheck = act.kind === 'acc_pair'
             ? [{ slot: 'acc1', from: act.fromUid, to: act.toUid }, { slot: 'acc2', from: act.fromUid2, to: act.toUid2 }]
@@ -3044,57 +3306,150 @@
             const cur = resolveEquipEntry(hero, sc.slot, invMap);
             if ((cur.uid || null) !== (sc.from || null)) {
               pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `slot_changed:${sc.slot}` });
+              makeAbortLog('slot_changed', `Abortado: slot ${sc.slot} mudou`, `Aborted: slot ${sc.slot} changed`, false);
               showToast(L(`Lote abortado: slot ${sc.slot} mudou.`, `Batch aborted: slot ${sc.slot} changed.`), 'err');
-              return { ok: false, reason: 'slot_changed' };
+              return { ok: false, reason: 'slot_changed', executionLog: STATE.lastExecutionLog };
             }
             if (cur.item) {
               const curS = classifyItemSafety(cur.item, minRefine);
               if (!curS.eligible) {
                 pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `equipped_veto:${curS.vetoReason}` });
+                makeAbortLog(curS.vetoReason, `Abortado: item protegido (${curS.vetoReason})`, `Aborted: protected item (${curS.vetoReason})`, false);
                 showToast(L(`Lote abortado: item equipado protegido (${curS.vetoReason}).`, `Batch aborted: equipped item protected (${curS.vetoReason}).`), 'err');
-                return { ok: false, reason: curS.vetoReason };
+                return { ok: false, reason: curS.vetoReason, executionLog: STATE.lastExecutionLog };
               }
             }
             const candMeta = invMap.get(sc.to);
             if (!candMeta) {
               pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_missing:${sc.to}` });
+              makeAbortLog('cand_missing', 'Abortado: item candidato ausente', 'Aborted: candidate item missing', false);
               showToast(L('Lote abortado: item candidato ausente.', 'Batch aborted: candidate item missing.'), 'err');
-              return { ok: false, reason: 'cand_missing' };
+              return { ok: false, reason: 'cand_missing', executionLog: STATE.lastExecutionLog };
             }
             const candS = classifyItemSafety(candMeta.item, minRefine);
             if (!candS.eligible) {
               pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_veto:${candS.vetoReason}` });
+              makeAbortLog(candS.vetoReason, `Abortado: candidato bloqueado (${candS.vetoReason})`, `Aborted: candidate blocked (${candS.vetoReason})`, false);
               showToast(L(`Lote abortado: candidato bloqueado (${candS.vetoReason}).`, `Batch aborted: candidate blocked (${candS.vetoReason}).`), 'err');
-              return { ok: false, reason: candS.vetoReason };
+              return { ok: false, reason: candS.vetoReason, executionLog: STATE.lastExecutionLog };
             }
           }
         }
       }
 
       const baselineNet = estimatePartyNetGainPerHour(save, null, false).netPerHour;
-      const expectedTotalDelta = STATE.queue.reduce((acc, a) => acc + num(a.netGainDeltaPerHour, 0), 0);
+      const expectedTotalDelta = batch.reduce((acc, a) => acc + num(a.netGainDeltaPerHour, 0), 0);
 
-      let autoCount = 0;
-      let manualCount = 0;
-      let bridgeBlocked = 0;
-      const batch = STATE.queue.slice();
+      let okCount = 0;
+      let pendingInGameCount = 0;
+      let failedCount = 0;
+      let blockedByConfidenceOrDriftCount = 0;
+      const steps = [];
 
       for (let i = 0; i < batch.length; i++) {
         const act = batch[i];
+        if (act.autoEquip && act.confidence === 'low') {
+          failedCount++;
+          blockedByConfidenceOrDriftCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            status: 'failed',
+            reasonCode: 'low_confidence_block',
+            detailPt: 'Bloqueado: confianca baixa (revise no jogo)',
+            detailEn: 'Blocked: low confidence (review in game)',
+          });
+          pushHistory({ kind: 'auto_equip', status: 'blocked_low_confidence', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+          continue;
+        }
         if (!act.autoEquip) {
-          manualCount++;
-          pushHistory({ kind: 'guided_review', status: 'reviewed', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+          pendingInGameCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            status: 'pending_in_game',
+            reasonCode: 'auto_equip_off',
+            detailPt: 'Pendente no jogo (Auto-equipar desligado / LEGACY_AUTO=false)',
+            detailEn: 'Pending in game (Auto-equip off / LEGACY_AUTO=false)',
+          });
+          pushHistory({ kind: 'guided_review', status: 'pending_in_game', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
           continue;
         }
         const res = tryExecuteViaGameBridge(act);
         if (res.executed) {
-          autoCount++;
-          pushHistory({ kind: 'auto_equip', status: 'executed', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+          okCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            status: 'ok',
+            reasonCode: res.reason,
+            detailPt: 'OK - aplicado no jogo',
+            detailEn: 'OK - applied in game',
+          });
+          pushHistory({ kind: 'auto_equip', status: 'ok', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+        } else if (res.reason === 'no_live_bridge' || res.reason === 'unsupported_slot') {
+          pendingInGameCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            status: 'pending_in_game',
+            reasonCode: res.reason,
+            detailPt: 'Pendente no jogo (WebView2/jogo sem bridge automatica p/ este slot)',
+            detailEn: 'Pending in game (game/WebView2 has no automatic swap bridge for this slot)',
+          });
+          pushHistory({ kind: 'auto_equip', status: 'pending_in_game', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
         } else {
-          bridgeBlocked++;
-          pushHistory({ kind: 'auto_equip', status: 'blocked_no_bridge', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
+          failedCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            status: 'failed',
+            reasonCode: res.reason,
+            detailPt: `Falhou no bridge do jogo (${res.reason})`,
+            detailEn: `Failed in game bridge (${res.reason})`,
+          });
+          pushHistory({ kind: 'auto_equip', status: 'failed', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
         }
       }
+
+      const afterRead = readSaveReadOnly(true);
+      const afterMeta = afterRead && afterRead.save ? extractSaveMeta(afterRead.save) : meta;
+
+      const execLog = recordExecutionLog({
+        timestamp: startedAt,
+        mode: getMode(),
+        executionModeUsed,
+        saveSeqBefore,
+        worldEpochBefore,
+        saveSeqAfter: afterMeta.saveSeq,
+        worldEpochAfter: afterMeta.worldEpoch,
+        totalSteps: steps.length,
+        okCount,
+        pendingInGameCount,
+        failedCount,
+        blockedByConfidenceOrDriftCount,
+        steps,
+      });
 
       STATE.pendingCalibration = {
         saveSeq: meta.saveSeq,
@@ -3104,23 +3459,29 @@
         expectedDelta: expectedTotalDelta,
       };
       STATE.queue = [];
+      STATE.pendingFullTeamConfirm = false;
 
-      if (bridgeBlocked > 0) {
-        showToast(
-          L(
-            `Sem mutacao silenciosa: ${bridgeBlocked} acao(oes) aguardam bridge ao vivo.`,
-            `No silent mutation: ${bridgeBlocked} action(s) await a live bridge.`
-          ),
-          'warn'
-        );
-      } else {
-        showToast(
-          L(`Lote concluido: ${autoCount} auto-equipado(s), ${manualCount} revisado(s).`, `Done: ${autoCount} auto-equipped, ${manualCount} reviewed.`),
-          'ok'
-        );
-      }
-      return { ok: true, autoCount, manualCount, bridgeBlocked };
+      const toastKind = failedCount > 0 ? 'err' : (pendingInGameCount > 0 ? 'warn' : 'ok');
+      showToast(
+        L(
+          `Execucao concluida: ${okCount} OK · ${pendingInGameCount} pendente(s) no jogo · ${failedCount} falha(s).`,
+          `Execution finished: ${okCount} OK · ${pendingInGameCount} pending in game · ${failedCount} failed.`
+        ),
+        toastKind
+      );
+      return {
+        ok: true,
+        autoCount: okCount,
+        manualCount: pendingInGameCount,
+        bridgeBlocked: pendingInGameCount,
+        okCount,
+        pendingInGameCount,
+        failedCount,
+        blockedByConfidenceOrDriftCount,
+        executionLog: execLog,
+      };
     } finally {
+      STATE.executionMode = 'readonly_sim';
       STATE.approvalRunning = false;
       postDesktop('approval_running', { running: false });
       postApprovalState();
@@ -3232,6 +3593,59 @@
 #${ROOT_ID} .rio-toast.warn { border-color: var(--rio-warn); }
 #${ROOT_ID} .rio-toast.err { border-color: var(--rio-err); }
 #${ROOT_ID} .rio-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 11px; }
+#${ROOT_ID} .rio-hero-card {
+  background: linear-gradient(155deg, #212f5a 0%, #151e3b 65%, #1d2236 100%);
+  border: 1.5px solid var(--rio-gold); border-radius: 10px; padding: 10px; margin-bottom: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(246, 216, 132, 0.22);
+}
+#${ROOT_ID} .rio-mode-pills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 7px; }
+#${ROOT_ID} .rio-mode-pill {
+  background: rgba(13, 18, 36, 0.75); color: var(--rio-muted); border: 1px solid var(--rio-border);
+  border-radius: 6px; padding: 4px 3px; font-size: 10px; font-weight: 700; cursor: pointer; text-align: center;
+}
+#${ROOT_ID} .rio-mode-pill.active {
+  background: rgba(230, 184, 76, 0.22); color: var(--rio-gold-hi); border-color: var(--rio-gold);
+}
+#${ROOT_ID} .rio-dps-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 6px 0;
+}
+#${ROOT_ID} .rio-dps-box {
+  background: rgba(13, 18, 36, 0.72); border: 1px solid var(--rio-border); border-radius: 7px; padding: 6px 8px;
+}
+#${ROOT_ID} .rio-dps-box.after { border-color: rgba(60, 208, 112, 0.55); background: rgba(21, 46, 38, 0.45); }
+#${ROOT_ID} .rio-dps-val { font-size: 15px; font-weight: 800; color: var(--rio-text); line-height: 1.2; }
+#${ROOT_ID} .rio-dps-box.after .rio-dps-val { color: #8af0ab; }
+#${ROOT_ID} .rio-wb-strip {
+  background: rgba(230, 184, 76, 0.13); border: 1px solid rgba(230, 184, 76, 0.55);
+  border-radius: 7px; padding: 5px 8px; margin-bottom: 7px; font-size: 10.5px;
+}
+#${ROOT_ID} .rio-team-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin: 6px 0 8px; }
+#${ROOT_ID} .rio-team-slot {
+  background: rgba(13, 18, 36, 0.75); border: 1px solid var(--rio-border); border-radius: 7px; padding: 5px 7px;
+}
+#${ROOT_ID} .rio-team-slot.uncreated {
+  border-style: dashed; border-color: rgba(240, 168, 60, 0.5); opacity: 0.78;
+}
+#${ROOT_ID} .rio-btn.hero-cta {
+  width: 100%; padding: 8px 10px; font-size: 11.5px; font-weight: 800;
+  background: linear-gradient(135deg, #f0c558, #c8962e); color: #12172a; border: 1px solid var(--rio-gold-hi);
+  border-radius: 7px; cursor: pointer; letter-spacing: 0.2px;
+}
+#${ROOT_ID} .rio-btn.hero-cta:disabled { opacity: 0.55; cursor: not-allowed; }
+#${ROOT_ID} .rio-details {
+  background: var(--rio-surface); border: 1px solid var(--rio-border); border-radius: 8px;
+  margin-bottom: 6px; overflow: hidden;
+}
+#${ROOT_ID} .rio-details > summary {
+  cursor: pointer; list-style: none; padding: 7px 10px; font-weight: 700; font-size: 11px;
+  display: flex; align-items: center; justify-content: space-between; background: rgba(25, 35, 66, 0.9);
+}
+#${ROOT_ID} .rio-details > summary::-webkit-details-marker { display: none; }
+#${ROOT_ID} .rio-details-body { padding: 6px 8px 2px; border-top: 1px solid rgba(58, 74, 120, 0.45); }
+#${ROOT_ID} .rio-exec-log {
+  background: rgba(13, 18, 36, 0.85); border: 1px solid var(--rio-border); border-radius: 8px;
+  padding: 8px 9px; margin-bottom: 8px;
+}
 `;
     document.head.appendChild(style);
   }
@@ -3275,6 +3689,38 @@
     scheduleRender();
   }
 
+  function renderLastExecutionLogCard() {
+    const log = STATE.lastExecutionLog;
+    if (!log) return '';
+    const modeLabel = log.executionModeUsed === 'dispatching_to_game'
+      ? L('Enviando comando de troca ao jogo', 'Dispatching swap command to game')
+      : L('Simulacao / Read-only', 'Simulation / Read-only');
+    const stepRows = (log.steps || []).slice(0, 12).map((st) => {
+      const badgeCls = st.status === 'ok' ? 'ok' : (st.status === 'pending_in_game' ? 'warn' : 'err');
+      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Pendente no jogo', 'Pending in game') : L('Falhou', 'Failed'));
+      const detail = getLang() === 'en' ? st.detailEn : st.detailPt;
+      return `<div class="rio-mono" style="border-top:1px solid rgba(58,74,120,0.35);padding:3px 0;">
+        <span class="rio-badge ${badgeCls}">${esc(badgeTxt)}</span>
+        <strong>${esc(st.heroName)} · ${esc(st.slotKey)}</strong> — ${esc(detail)}
+      </div>`;
+    }).join('');
+    return `<div class="rio-exec-log">
+      <div class="rio-row" style="margin-bottom:4px;">
+        <strong>${L('Ultima execucao', 'Last execution')}</strong>
+        <button class="rio-btn" data-act="clear-exec-log">${L('Limpar', 'Clear')}</button>
+      </div>
+      <div class="rio-mono" style="margin-bottom:4px;">
+        ${esc(log.timestamp)} · ${esc(modeLabel)}<br/>
+        seq: ${esc(log.saveSeqBefore)} → ${esc(log.saveSeqAfter)} · ep: ${esc(log.worldEpochBefore)} → ${esc(log.worldEpochAfter)}<br/>
+        <span class="rio-badge ok">OK: ${num(log.okCount, 0)}</span>
+        <span class="rio-badge warn">${L('Pendente:', 'Pending:')} ${num(log.pendingInGameCount, 0)}</span>
+        <span class="rio-badge err">${L('Falhou:', 'Failed:')} ${num(log.failedCount, 0)}</span>
+        ${num(log.blockedByConfidenceOrDriftCount, 0) > 0 ? `<span class="rio-badge warn">${L('Bloq. conf./drift:', 'Blocked conf./drift:')} ${num(log.blockedByConfidenceOrDriftCount, 0)}</span>` : ''}
+      </div>
+      <div class="rio-list">${stepRows}</div>
+    </div>`;
+  }
+
   function renderOptimizeTab() {
     if (!STATE.save) {
       return `<div class="rio-card">
@@ -3295,85 +3741,151 @@
     const plan = STATE.lastPlan || analyzeEquipOptimizations(STATE.save);
     STATE.lastPlan = plan;
     const inv = plan.inventorySummary;
-    const filter = STATE.simFilter || 'all';
-    const filteredItems = filter === 'all' ? sim.items : sim.items.filter((x) => x.category === filter);
-
-    const catLabels = {
-      all: L('Tudo', 'All'),
-      equip: L('Equip', 'Gear'),
-      gems: L('Gemas', 'Gems'),
-      cards: L('Cartas', 'Cards'),
-      skills: 'Skills',
-      stats: L('Atrib.', 'Stats'),
-      characters: L('Herois', 'Heroes'),
+    const dps = sim.dps || {
+      before: { modeDps: 0, wbDps: 0 },
+      after: { modeDps: 0, wbDps: 0 },
+      deltaAbs: 0,
+      deltaPct: 0,
+      wbDeltaAbs: 0,
+      wbDeltaPct: 0,
+      wbMilestoneGap: { ready: false, gapTextPt: '-', gapTextEn: '-' },
     };
-    const pillsHtml = ['all'].concat(SIM_CATEGORIES).map((cat) => {
-      const cnt = cat === 'all' ? sim.items.length : num(sim.countsByCategory[cat], 0);
-      return `<button class="rio-btn ${filter === cat ? 'pri' : ''}" data-act="sim-filter" data-cat="${cat}">${catLabels[cat]} (${cnt})</button>`;
-    }).join(' ');
 
-    const cardsHtml = filteredItems.length
-      ? filteredItems.map((it) => {
-          const queued = STATE.queue.some((q) => q.id === it.id);
-          const confCls = it.confidence === 'high' ? 'ok' : (it.confidence === 'medium' ? 'warn' : 'err');
-          const unmappedTip = (it.unmappedFields || []).length ? ` title="${esc(it.unmappedFields.join(', '))}"` : '';
-          return `<div class="rio-card">
-            <div class="rio-row">
-              <strong>[${esc(catLabels[it.category] || it.category)}] ${esc(it.heroName)} · ${esc(it.slotKey)}</strong>
-              <span class="rio-delta">${esc(it.estimatedGainLabel)}</span>
-            </div>
-            <div style="margin:3px 0;">
-              <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(it.fromLabel)}</strong> → <strong>${esc(it.toLabel)}</strong></div>
-              <div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(getLang() === 'en' ? it.milestoneGapDeltaEn : it.milestoneGapDeltaPt)}</div>
-              <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(it.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(it.confidence)}</span></div>
-            </div>
-            <div class="rio-row">
-              <span class="rio-badge">${L('Requer aprovacao', 'Approval required')}</span>
-              <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enviar p/ Fila', 'Send to Queue')}</button>
-            </div>
-          </div>`;
-        }).join('')
-      : `<div class="rio-card"><span class="rio-sub">${L(
-          'Nenhuma recomendacao neste filtro acima da histerese.',
-          'No recommendations in this filter above hysteresis.'
-        )}</span></div>`;
+    const modeLabels = {
+      torre: L('Torre', 'Tower'),
+      wb: L('WB / Cla', 'WB / Guild'),
+      covil: L('Covil', 'Lair'),
+      abismo: L('Abismo', 'Abyss'),
+    };
+    const modePillsHtml = ['torre', 'wb', 'covil', 'abismo'].map((mKey) =>
+      `<button class="rio-mode-pill ${mode === mKey ? 'active' : ''}" data-act="mode-pill" data-mode="${mKey}">${modeLabels[mKey]}</button>`
+    ).join('');
 
-    return `
-      <div class="rio-card">
-        <div class="rio-row" style="margin-bottom:6px;">
-          <select class="rio-select" data-act="mode">
-            <option value="torre" ${mode === 'torre' ? 'selected' : ''}>${L('Torre', 'Tower')}</option>
-            <option value="wb" ${mode === 'wb' ? 'selected' : ''}>${L('WB / Boss de Cla', 'WB / Guild Boss')}</option>
-            <option value="covil" ${mode === 'covil' ? 'selected' : ''}>${L('Covil', 'Lair')}</option>
-            <option value="abismo" ${mode === 'abismo' ? 'selected' : ''}>${L('Abismo', 'Abyss')}</option>
-          </select>
-          <input class="rio-input" style="width:62px;" data-act="target" value="${esc(target)}" placeholder="${L('Alvo', 'Target')}" />
-          <select class="rio-select" data-act="preset">
-            <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Balanceado', 'Balanced')}</option>
-            <option value="dps" ${preset === 'dps' ? 'selected' : ''}>DPS</option>
-            <option value="farm" ${preset === 'farm' ? 'selected' : ''}>Farm</option>
-          </select>
-        </div>
-        <div class="rio-mono" style="margin-bottom:6px;">
-          <strong>${L('Antes:', 'Before:')}</strong> ${fmtInt(sim.before.netPerHour)}/h · ${esc(sim.before.metricLabel)} (${esc(sim.before.milestoneGapLabel)})<br/>
-          <strong>${L('Depois:', 'After:')}</strong> ${fmtInt(sim.after.netPerHour)}/h (<span class="rio-delta">${fmtSigned(sim.after.totalDeltaPerHour, 0)}/h</span>) · ${esc(sim.after.milestoneGapLabel)}
-        </div>
+    const teamSlotsHtml = (sim.proposedTeamSlots || []).map((sl) => `
+      <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}">
         <div class="rio-row">
-          <span class="rio-sub">seq ${esc(STATE.saveSeq)} · ep ${esc(STATE.worldEpoch)} · LEGACY_AUTO=false</span>
-          <div style="display:flex;gap:5px;">
-            <button class="rio-btn" data-act="refresh">${L('Simular', 'Simulate')}</button>
-            <button class="rio-btn pri" data-act="optimize-queue">${L('Enfileirar', 'Queue all')}</button>
-          </div>
+          <strong style="font-size:10.5px;">#${sl.slotNum} ${esc(sl.name)}</strong>
+          <span class="rio-badge">${esc(sl.role)}${sl.roleLocked ? ' 🔒' : ''}</span>
+        </div>
+        <div class="rio-sub" style="margin-top:2px;">
+          ${sl.created
+            ? `${L('DPS est.:', 'Est. DPS:')} ${fmtInt(sl.dpsEst)}/s`
+            : `<span style="color:#ffd486;">${L('Nao criada (indisponivel p/ swap)', 'Uncreated (unavailable for swap)')}</span>`}
         </div>
       </div>
-      <div class="rio-row" style="margin-bottom:6px;gap:4px;">${pillsHtml}</div>
+    `).join('');
+
+    const wbGapText = dps.wbMilestoneGap
+      ? (getLang() === 'en' ? dps.wbMilestoneGap.gapTextEn : dps.wbMilestoneGap.gapTextPt)
+      : '-';
+
+    const catLabels = {
+      equip: L('Equipamentos (10 slots)', 'Equipment (10 slots)'),
+      gems: L('Gemas', 'Gems'),
+      cards: L('Cartas', 'Cards'),
+      skills: L('Skills / Rotacao', 'Skills / Rotation'),
+      stats: L('Atributos', 'Attributes'),
+      characters: L('Personagens (Grupo 4)', 'Characters (Party 4)'),
+    };
+
+    const grouped = sim.groupedByCategory || {};
+    const expanded = STATE.expandedSimCats || {};
+    const groupedHtml = SIM_CATEGORIES.map((cat) => {
+      const list = Array.isArray(grouped[cat]) ? grouped[cat] : [];
+      const subGainH = list.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
+      const isOpen = !!expanded[cat] && list.length > 0;
+      const body = list.length
+        ? list.map((it) => {
+            const queued = STATE.queue.some((q) => q.id === it.id);
+            const confCls = it.confidence === 'high' ? 'ok' : (it.confidence === 'medium' ? 'warn' : 'err');
+            const unmappedTip = (it.unmappedFields || []).length ? ` title="${esc(it.unmappedFields.join(', '))}"` : '';
+            const dpsTip = num(it.estimatedDpsDelta, 0) > 0 ? ` · +${fmtInt(it.estimatedDpsDelta)} DPS/s` : '';
+            return `<div class="rio-card" style="margin-bottom:6px;">
+              <div class="rio-row">
+                <strong>${esc(it.heroName)} · ${esc(it.slotKey)}</strong>
+                <span class="rio-delta">${esc(it.estimatedGainLabel)}${dpsTip}</span>
+              </div>
+              <div style="margin:3px 0;">
+                <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(it.fromLabel)}</strong> → <strong>${esc(it.toLabel)}</strong></div>
+                <div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(getLang() === 'en' ? it.milestoneGapDeltaEn : it.milestoneGapDeltaPt)}</div>
+                <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(it.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(it.confidence)}</span></div>
+              </div>
+              <div class="rio-row">
+                <span class="rio-badge">${L('Requer aprovacao', 'Approval required')}</span>
+                <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enviar p/ Fila', 'Send to Queue')}</button>
+              </div>
+            </div>`;
+          }).join('')
+        : `<div class="rio-sub" style="padding:2px 2px 6px;">${L('Sem alteracoes acima da histerese nesta categoria.', 'No changes above hysteresis in this category.')}</div>`;
+      return `<details class="rio-details" ${isOpen ? 'open' : ''}>
+        <summary>
+          <span>${catLabels[cat]} (${list.length})</span>
+          <span class="${subGainH > 0 ? 'rio-delta' : 'rio-sub'}">${subGainH > 0 ? fmtSigned(subGainH, 0) + '/h' : '-'}</span>
+        </summary>
+        <div class="rio-details-body">${body}</div>
+      </details>`;
+    }).join('');
+
+    const pkgCount = (sim.fullTeamPackageIds || []).length;
+    const uncreatedCount = (sim.uncreatedClasses || []).length;
+    const createdCount = Math.max(0, sim.classCatalogCount - uncreatedCount);
+
+    return `
+      <div class="rio-hero-card">
+        <div class="rio-row" style="margin-bottom:5px;">
+          <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Melhor Time · Simulador de Dano', 'Best Team · Damage Simulator')}</strong>
+          <span class="rio-badge ${mode === 'wb' ? 'ok' : ''}">${esc(modeLabels[mode] || mode)}</span>
+        </div>
+        <div class="rio-mode-pills">${modePillsHtml}</div>
+        <div class="rio-row" style="margin-bottom:5px;">
+          <div style="display:flex;align-items:center;gap:5px;">
+            <span class="rio-sub">${L('Alvo:', 'Target:')}</span>
+            <input class="rio-input" style="width:58px;" data-act="target" value="${esc(target)}" placeholder="${L('Alvo', 'Target')}" />
+            <select class="rio-select" data-act="preset">
+              <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Balanceado', 'Balanced')}</option>
+              <option value="dps" ${preset === 'dps' ? 'selected' : ''}>DPS</option>
+              <option value="farm" ${preset === 'farm' ? 'selected' : ''}>Farm</option>
+            </select>
+          </div>
+          <button class="rio-btn" data-act="refresh">${L('Recalcular', 'Recalculate')}</button>
+        </div>
+        <div class="rio-dps-grid">
+          <div class="rio-dps-box">
+            <div class="rio-sub">${L('Atual (Antes)', 'Current (Before)')}</div>
+            <div class="rio-dps-val">${fmtInt(dps.before.modeDps)} <span style="font-size:10px;font-weight:600;color:var(--rio-muted);">DPS/s</span></div>
+            <div class="rio-sub">${fmtInt(sim.before.netPerHour)}/h</div>
+          </div>
+          <div class="rio-dps-box after">
+            <div class="rio-sub">${L('Proposto (Depois)', 'Proposed (After)')}</div>
+            <div class="rio-dps-val">${fmtInt(dps.after.modeDps)} <span style="font-size:10px;font-weight:600;">DPS/s</span></div>
+            <div class="rio-delta" style="font-size:10px;">${fmtSigned(dps.deltaAbs, 0)} DPS/s (${fmtSigned(dps.deltaPct, 1)}%)</div>
+          </div>
+        </div>
+        <div class="rio-wb-strip">
+          <div class="rio-row">
+            <strong>${L('WB / Boss de Cla:', 'WB / Guild Boss:')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
+            <span class="rio-delta">${fmtSigned(dps.wbDeltaAbs, 0)} (${fmtSigned(dps.wbDeltaPct, 1)}%)</span>
+          </div>
+          <div class="rio-sub" style="margin-top:2px;color:#ffe7ad;">${esc(wbGapText)}</div>
+        </div>
+        <div class="rio-sub" style="margin-bottom:3px;">${L(`Marco (${modeLabels[mode]}):`, `Milestone (${modeLabels[mode]}):`)} ${esc(sim.after.milestoneGapLabel)}</div>
+        <div class="rio-team-grid">${teamSlotsHtml}</div>
+        <div class="rio-sub" style="margin-bottom:6px;">${L(`Classes criadas: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} indisponivel(is) p/ swap imediato)`, `Created classes: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} unavailable for immediate swap)`)}</div>
+        <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
+          ${L(`Aprovar e Trocar Time Completo (${pkgCount})`, `Approve & Swap Full Team (${pkgCount})`)}
+        </button>
+        <div class="rio-sub" style="margin-top:4px;text-align:center;">
+          ${L('Envia o pacote para a Fila de Aprovacao (sem mutacao automatica no load).', 'Sends the package to the Approval Queue (no automatic mutation on load).')}
+        </div>
+      </div>
       <div class="rio-row" style="margin-bottom:6px;">
         <span class="rio-badge">Inv: ${inv.total}${inv.sweeping ? '...' : ''}</span>
         <span class="rio-badge err">matFav: ${inv.matFavCount}</span>
         <span class="rio-badge warn">Ref+${plan.minRefineProtect}/Aegis: ${inv.refineProtectedCount + inv.aegisCount}</span>
         <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${inv.quarantineCount}</span>
       </div>
-      ${cardsHtml}
+      ${renderLastExecutionLogCard()}
+      ${groupedHtml}
     `;
   }
 
@@ -3463,17 +3975,26 @@
 
   function renderQueueTab() {
     if (!STATE.queue.length) {
-      return `<div class="rio-card">
+      return `${renderLastExecutionLogCard()}<div class="rio-card">
         <div style="font-weight:700;margin-bottom:4px;">${L('Fila de Aprovacao vazia', 'Approval Queue empty')}</div>
         <div class="rio-sub">${L(
-          'Clique em Otimizar para enfileirar acoes. "Auto-equipar" e apenas opt-in explicito por acao/lote (nunca automatico no load).',
-          'Click Optimize to queue actions. "Auto-equip" is strictly explicit opt-in per action/batch (never automatic on load).'
+          'Use "Aprovar e Trocar Time Completo" ou envie itens individuais. "Auto-equipar" e apenas opt-in explicito por acao/lote (nunca automatico no load).',
+          'Use "Approve & Swap Full Team" or send individual items. "Auto-equip" is strictly explicit opt-in per action/batch (never automatic on load).'
         )}</div>
       </div>`;
     }
     const allAuto = STATE.queue.every((q) => q.autoEquip === true);
     const totalCost = STATE.queue.reduce((acc, q) => acc + num(q.costZeny, 0), 0);
     const totalDelta = STATE.queue.reduce((acc, q) => acc + num(q.netGainDeltaPerHour, 0), 0);
+    const confirmBanner = STATE.pendingFullTeamConfirm
+      ? `<div class="rio-card" style="border-color:var(--rio-gold);background:rgba(230,184,76,0.14);">
+          <strong style="color:var(--rio-gold-hi);">${L('Confirmacao obrigatoria: Pacote do Time Completo', 'Required confirmation: Full Team Package')}</strong>
+          <div class="rio-sub" style="margin-top:2px;">${L(
+            'Nenhuma troca foi executada ainda. Revise os itens abaixo e clique em "Confirmar e Executar Lote Atomico" ou aprove item por item.',
+            'No swap has been executed yet. Review the items below and click "Confirm & Execute Atomic Batch" or approve item by item.'
+          )}</div>
+        </div>`
+      : '';
 
     const rows = STATE.queue.map((q) => {
       const confCls = q.confidence === 'high' ? 'ok' : (q.confidence === 'medium' ? 'warn' : 'err');
@@ -3499,6 +4020,7 @@
     }).join('');
 
     return `
+      ${confirmBanner}
       <div class="rio-card">
         <div class="rio-row">
           <strong>${L('Lote atomico:', 'Atomic batch:')} ${STATE.queue.length}</strong>
@@ -3512,11 +4034,12 @@
           </label>
         </div>
         <div class="rio-row">
-          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aprovar e Executar', 'Approve & Execute')}</button>
+          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Confirmar e Executar Lote Atomico', 'Confirm & Execute Atomic Batch')}</button>
           <button class="rio-btn danger" data-act="q-clear">${L('Limpar fila', 'Clear queue')}</button>
         </div>
       </div>
       ${rows}
+      ${renderLastExecutionLogCard()}
     `;
   }
 
@@ -3600,6 +4123,7 @@
         <strong>${L('Historico de acoes', 'Action history')} (${ACTION_HISTORY_RING.size()}/${ACTION_HISTORY_RING.capacity()})</strong>
         <div class="rio-list">${history.length ? history.map((h) => `<div class="rio-mono">[${esc(h.status)}] ${esc(h.detail)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
       </div>
+      ${renderLastExecutionLogCard()}
       <div class="rio-card">
         <strong>${L('Erros internos (sem Sentry)', 'Internal errors (no Sentry)')} (${ERROR_RING.size()}/${ERROR_RING.capacity()})</strong>
         <div class="rio-list">${errors.length ? errors.map((e) => `<div class="rio-mono">[${esc(e.section)}] ${esc(e.message)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
@@ -3634,13 +4158,16 @@
     else bodyHtml = safeSection('ui.optimize', renderOptimizeTab, '<div class="rio-card">Optimize error</div>');
 
     const toastHtml = STATE.toast ? `<div class="rio-toast ${esc(STATE.toast.kind)}">${esc(STATE.toast.message)}</div>` : '';
+    const modeBadgeHtml = STATE.executionMode === 'dispatching_to_game'
+      ? `<span class="rio-badge warn">${L('Enviando comando de troca ao jogo', 'Dispatching swap command to game')}</span>`
+      : `<span class="rio-badge">${L('Simulacao / Read-only', 'Simulation / Read-only')}</span>`;
 
     root.innerHTML = `
       <div class="rio-panel">
         <div class="rio-hdr">
           <div>
             <div class="rio-title">RagnaIdle Optimizer v${VERSION}</div>
-            <div class="rio-sub">100% local · ${esc(getProfileId())} · LEGACY_AUTO=${String(LEGACY_AUTO)}</div>
+            <div class="rio-sub">100% local · ${esc(getProfileId())} · LEGACY_AUTO=${String(LEGACY_AUTO)} · ${modeBadgeHtml}</div>
           </div>
           <div style="display:flex;gap:5px;">
             <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>
@@ -3704,6 +4231,13 @@
           refreshCycle(true);
         } else if (act === 'sim-filter') {
           STATE.simFilter = String(t.getAttribute('data-cat') || 'all');
+          scheduleRender();
+        } else if (act === 'mode-pill') {
+          setMode(String(t.getAttribute('data-mode') || 'covil'));
+        } else if (act === 'queue-full-team') {
+          queueFullTeamSwapPackage();
+        } else if (act === 'clear-exec-log') {
+          STATE.lastExecutionLog = null;
           scheduleRender();
         } else if (act === 'enqueue-sim') {
           enqueueSimulationItem(t.getAttribute('data-id'));
@@ -3791,10 +4325,14 @@
     }
     CLEANUP_FNS.length = 0;
     STATE.queue = [];
+    STATE.pendingFullTeamConfirm = false;
+    STATE.executionMode = 'readonly_sim';
+    STATE.lastExecutionLog = null;
     STATE.save = null;
     STATE.lastPlan = null;
     STATE.lastSimulation = null;
     STATE.lastQuartets = null;
+    try { EXECUTION_LOG_RING.clear(); } catch (_) { /* ignore */ }
     try { quartetCache.clear(); } catch (_) { /* ignore */ }
     try { INVENTORY_INDEX.map.clear(); } catch (_) { /* ignore */ }
     const el = document.getElementById(ROOT_ID);
@@ -3844,10 +4382,13 @@
       enqueueCandidate,
       enqueueSimulationItem,
       enqueueSimulationBatch,
+      queueFullTeamSwapPackage,
       executeSingleApprovalItemAtomic,
       toggleQueueItemAutoEquip,
       toggleQueueBatchAutoEquip,
       executeApprovalBatchAtomic,
+      getLastExecutionLog: () => STATE.lastExecutionLog,
+      getExecutionLogs: () => EXECUTION_LOG_RING.getAll(),
       getQueue: () => STATE.queue.slice(),
       getState: () => ({
         profileId: getProfileId(),
@@ -3855,6 +4396,8 @@
         worldEpoch: STATE.worldEpoch,
         currentMap: STATE.currentMap,
         uuidMasked: STATE.saveUuidMasked,
+        executionMode: STATE.executionMode,
+        pendingFullTeamConfirm: STATE.pendingFullTeamConfirm,
         queueCount: STATE.queue.length,
         errorsCount: ERROR_RING.size(),
         driftCount: DRIFT_RING.size(),

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -166,7 +167,31 @@ namespace RagnaIdleDesktop
         public bool IsPrimaryTab { get { return _isPrimary; } }
         public string Language { get { return _lang; } }
         public bool IsInitialized { get { return _initialized; } }
-        public bool IsLicenseValid { get { return _licenseResult != null && _licenseResult.IsValid; } }
+        public bool IsLicenseValid
+        {
+            get
+            {
+                return _licenseResult != null && _licenseResult.IsValid && !IsLicenseResultExpired(_licenseResult);
+            }
+        }
+
+        private static bool IsLicenseResultExpired(LicenseValidationResult res)
+        {
+            if (res == null || string.IsNullOrEmpty(res.ExpiresAt))
+            {
+                return true;
+            }
+            DateTime expiresUtc;
+            if (!DateTime.TryParse(
+                res.ExpiresAt,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                out expiresUtc))
+            {
+                return true;
+            }
+            return DateTime.UtcNow > expiresUtc;
+        }
         public bool AssistantModeOn { get { return _assistantModeOn; } }
         public bool IsApprovalRunning { get { return _approvalRunning; } }
         public int PendingCount { get { return _pendingCount; } }
@@ -819,6 +844,20 @@ namespace RagnaIdleDesktop
                 // Fail-closed IPC gate: ignore all optimizer messages while unlicensed/revoked.
                 if (!IsLicenseValid)
                 {
+                    if (_licenseResult != null && _licenseResult.IsValid && IsLicenseResultExpired(_licenseResult))
+                    {
+                        string prevExpires = _licenseResult.ExpiresAt;
+                        LicenseValidationResult expired = LicenseValidator.CreateBlockedResult("expired", _currentSaveUuidHash, _licenseResult.DeviceHash);
+                        expired.ExpiresAt = prevExpires;
+                        _licenseResult = expired;
+                        _sessionAuthNonce = string.Empty;
+                        RemoveRegisteredOptimizerScript();
+                        await TeardownOptimizerInPageAsync();
+                        _pendingCount = 0;
+                        _pendingSummary = string.Empty;
+                        UpdateLicenseBannerUi();
+                        RaiseStateChanged();
+                    }
                     return;
                 }
 
