@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.1
+// @version      0.1.2
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -16,7 +16,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.1';
+  const VERSION = '0.1.2';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -627,6 +627,7 @@
     quartetCache.clear();
     if (STATE.save) {
       STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(STATE.save), null);
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
     }
     scheduleRender();
     return p;
@@ -640,6 +641,9 @@
   function setMode(mode) {
     const m = BALANCE_CONFIG.modes[mode] ? mode : BALANCE_CONFIG.defaultMode;
     patchProfileConfig({ mode: m });
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { mode: m, force: true }), null);
+    }
     scheduleRender();
     return m;
   }
@@ -651,6 +655,9 @@
   function setTarget(target) {
     const t = String(target || '1').trim().slice(0, 64) || '1';
     patchProfileConfig({ target: t });
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { target: t, force: true }), null);
+    }
     scheduleRender();
     return t;
   }
@@ -712,6 +719,8 @@
     lastDriftReport: null,
     lastPlan: null,
     lastQuartets: null,
+    lastSimulation: null,
+    simFilter: 'all',
     queue: [],
     pendingCalibration: null,
     toast: null,
@@ -2479,6 +2488,502 @@
     return { executed: false, reason: 'no_live_bridge' };
   }
 
+  // ----------------------- Detailed Before -> After Simulation Report (6 Domains)
+  const SIM_CATEGORIES = ['equip', 'gems', 'cards', 'skills', 'stats', 'characters'];
+
+  function computeGapSnapshot(mode, targetNum, scoreValue, wipeRiskPct) {
+    const nextNum = targetNum + 1;
+    if (mode === 'torre') {
+      const gap = Math.max(0, wipeRiskPct - 20);
+      return { value: gap, unit: '% wipe', ready: gap <= 0, label: `Andar ${nextNum}: wipe ${wipeRiskPct.toFixed(0)}%` };
+    }
+    if (mode === 'abismo') {
+      const gap = Math.max(0, wipeRiskPct - 25);
+      return { value: gap, unit: '% wipe', ready: gap <= 0, label: `Camada ${nextNum}: wipe ${wipeRiskPct.toFixed(0)}%` };
+    }
+    if (mode === 'wb') {
+      const targetScore = Math.max(1000, targetNum * 1200);
+      const gap = Math.max(0, targetScore - scoreValue);
+      return { value: gap, unit: 'DPS', ready: gap <= 0, label: `Tier ${nextNum}: ${fmtInt(gap)} DPS` };
+    }
+    const targetNet = Math.max(5000, targetNum * 8000);
+    const gap = Math.max(0, targetNet - scoreValue);
+    return { value: gap, unit: '/h', ready: gap <= 0, label: `${fmtInt(targetNet)}/h` };
+  }
+
+  function formatGapDelta(deltaGainPct, gapBefore, mode) {
+    const deltaRatio = Math.max(0, num(deltaGainPct, 0)) / 100;
+    const estReduction = gapBefore.value * Math.min(0.85, deltaRatio * 1.4);
+    const gapAfterVal = Math.max(0, gapBefore.value - estReduction);
+    if (mode === 'torre' || mode === 'abismo') {
+      const red = Math.max(0.1, estReduction).toFixed(1);
+      return {
+        before: gapBefore.value,
+        after: gapAfterVal,
+        pt: gapBefore.ready ? 'Marco alcancado' : `-${red}% risco de wipe p/ proximo marco`,
+        en: gapBefore.ready ? 'Milestone reached' : `-${red}% wipe risk toward next milestone`,
+      };
+    }
+    const redInt = Math.round(estReduction);
+    return {
+      before: gapBefore.value,
+      after: gapAfterVal,
+      pt: gapBefore.ready ? 'Marco alcancado' : `-${fmtInt(redInt)} ${gapBefore.unit} p/ proximo marco`,
+      en: gapBefore.ready ? 'Milestone reached' : `-${fmtInt(redInt)} ${gapBefore.unit} toward next milestone`,
+    };
+  }
+
+  function buildDetailedSimulationReport(save, opts) {
+    const o = opts || {};
+    const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
+    const target = String(o.target !== undefined ? o.target : getTarget());
+    const targetNum = Math.max(1, num(target, 1));
+    const minRefine = getMinRefineProtect();
+    const hystPct = Math.max(0, num(getEffectiveBalanceConfig().hysteresis.minDeltaThreshold, 0.025)) * 100;
+
+    const equipPlan = analyzeEquipOptimizations(save);
+    const quartetSim = simulateQuartets(save, { mode, target, force: !!o.force });
+    const invMap = INVENTORY_INDEX.map;
+    const equippedUids = collectEquippedUids(save);
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const currentMap = extractSaveMeta(save).currentMap;
+
+    const beforeScore = quartetSim.top[0] ? quartetSim.fromTo.fromMetric : `${fmtInt(equipPlan.baseline.netPerHour)}/h`;
+    const beforeWipe = quartetSim.top[0] ? num(quartetSim.top[0].wipeRiskPct, 0) : 0;
+    const beforeNumericScore = quartetSim.top[0]
+      ? Math.max(0, quartetSim.top[0].score - quartetSim.fromTo.scoreDelta)
+      : equipPlan.baseline.netPerHour;
+    const gapBefore = computeGapSnapshot(mode, targetNum, beforeNumericScore, beforeWipe);
+
+    const items = [];
+
+    // 1) Equip (10 slots + acc1/acc2 pair)
+    for (let i = 0; i < equipPlan.candidates.length; i++) {
+      const c = equipPlan.candidates[i];
+      const gd = formatGapDelta(c.netGainDeltaPct, gapBefore, mode);
+      items.push(Object.assign({}, c, {
+        category: 'equip',
+        milestoneGapBefore: gd.before,
+        milestoneGapAfter: gd.after,
+        milestoneGapDeltaPt: gd.pt,
+        milestoneGapDeltaEn: gd.en,
+        estimatedGainLabel: `${fmtSigned(c.netGainDeltaPerHour, 0)}/h (${fmtSigned(c.netGainDeltaPct, 2)}%)`,
+        executableImmediate: true,
+        autoEquip: false,
+      }));
+    }
+
+    // Collect free gems & cards from save.gems / save.cards / INVENTORY_INDEX
+    const freeGems = [];
+    const freeCards = [];
+    if (Array.isArray(save && save.gems)) {
+      save.gems.forEach((g, idx) => {
+        if (!g || typeof g !== 'object') return;
+        const safety = classifyItemSafety(g, minRefine);
+        if (!safety.eligible || g.equipped === true) return;
+        freeGems.push({ uid: String(g.uid || `gem_${idx}`), item: g, tier: num(g.tier || g.level, 1) });
+      });
+    }
+    if (Array.isArray(save && save.cards)) {
+      save.cards.forEach((cd, idx) => {
+        if (!cd || typeof cd !== 'object') return;
+        const safety = classifyItemSafety(cd, minRefine);
+        if (!safety.eligible || cd.equipped === true) return;
+        freeCards.push({ uid: String(cd.uid || `card_${idx}`), item: cd });
+      });
+    }
+    invMap.forEach((meta, uid) => {
+      if (equippedUids.has(uid)) return;
+      if (!classifyItemSafety(meta.item, minRefine).eligible) return;
+      const t = String(meta.item.type || meta.item.kind || meta.item.category || '').toLowerCase();
+      if (t === 'gem' || t === 'gema') freeGems.push({ uid, item: meta.item, tier: num(meta.item.tier || meta.item.level, 1) });
+      if (t === 'card' || t === 'carta') freeCards.push({ uid, item: meta.item });
+    });
+
+    // 2) Gems & 3) Cards (socket, swap, or remove off-role per equip slot)
+    for (let h = 0; h < Math.min(heroes.length, PARTY_SIZE); h++) {
+      const hero = heroes[h];
+      if (!isHeroCreated(hero)) continue;
+      const heroId = getHeroId(hero, h);
+      const heroName = String(hero.name || hero.job || `Hero #${h + 1}`);
+      const role = resolveEffectiveHeroRole(hero, h);
+
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const cur = resolveEquipEntry(hero, slot, invMap);
+        if (!cur.item) continue;
+        if (!classifyItemSafety(cur.item, minRefine).eligible) continue;
+
+        // Gems analysis
+        const gemArr = Array.isArray(cur.item.gems) ? cur.item.gems : null;
+        const gemSlots = num(cur.item.gemSlots, gemArr ? gemArr.length : 0);
+        if (gemSlots > 0 || (gemArr && gemArr.length > 0)) {
+          const curGem = gemArr && gemArr[0] ? gemArr[0] : null;
+          const curTier = curGem && typeof curGem === 'object' ? num(curGem.tier || curGem.level, 1) : (curGem ? 1 : 0);
+          const bestGem = freeGems.slice().sort((a, b) => b.tier - a.tier)[0] || null;
+          if (!curGem && bestGem) {
+            const gainPct = Math.max(hystPct, bestGem.tier * 1.4);
+            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            const gd = formatGapDelta(gainPct, gapBefore, mode);
+            const conf = computeConfidence(bestGem.item.stats ? [] : ['gem.stats']);
+            items.push({
+              id: `gem:${h}:${slot}:add:${bestGem.uid}`,
+              category: 'gems',
+              heroIndex: h,
+              heroId,
+              heroName,
+              slotKey: slot,
+              fromUid: null,
+              fromLabel: L('Slot de gema vazio', 'Empty gem socket'),
+              toUid: bestGem.uid,
+              toLabel: `${formatItemLabel(bestGem.item)} (T${bestGem.tier})`,
+              costZeny: num(bestGem.item.socketCost, 5000),
+              costSummary: `${fmtInt(num(bestGem.item.socketCost, 5000))} zeny + 1 gema`,
+              currentNetGainPerHour: equipPlan.baseline.netPerHour,
+              projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+              netGainDeltaPerHour: deltaH,
+              netGainDeltaPct: gainPct,
+              estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+              milestoneGapBefore: gd.before,
+              milestoneGapAfter: gd.after,
+              milestoneGapDeltaPt: gd.pt,
+              milestoneGapDeltaEn: gd.en,
+              confidence: conf.level,
+              confidenceScore: conf.score,
+              unmappedFields: conf.unmappedFields,
+              saveSeq: STATE.saveSeq,
+              worldEpoch: STATE.worldEpoch,
+              executableImmediate: true,
+              autoEquip: false,
+            });
+          } else if (curGem && bestGem && bestGem.tier > curTier) {
+            const gainPct = Math.max(hystPct, (bestGem.tier - curTier) * 1.3);
+            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            const gd = formatGapDelta(gainPct, gapBefore, mode);
+            const conf = computeConfidence(['gem.swapCost']);
+            items.push({
+              id: `gem:${h}:${slot}:swap:${bestGem.uid}`,
+              category: 'gems',
+              heroIndex: h,
+              heroId,
+              heroName,
+              slotKey: slot,
+              fromUid: curGem.uid || null,
+              fromLabel: `${formatItemLabel(curGem)} (T${curTier})`,
+              toUid: bestGem.uid,
+              toLabel: `${formatItemLabel(bestGem.item)} (T${bestGem.tier})`,
+              costZeny: num(bestGem.item.socketCost, 12000),
+              costSummary: `${fmtInt(num(bestGem.item.socketCost, 12000))} zeny (troca/tier)`,
+              currentNetGainPerHour: equipPlan.baseline.netPerHour,
+              projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+              netGainDeltaPerHour: deltaH,
+              netGainDeltaPct: gainPct,
+              estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+              milestoneGapBefore: gd.before,
+              milestoneGapAfter: gd.after,
+              milestoneGapDeltaPt: gd.pt,
+              milestoneGapDeltaEn: gd.en,
+              confidence: conf.level,
+              confidenceScore: conf.score,
+              unmappedFields: conf.unmappedFields,
+              saveSeq: STATE.saveSeq,
+              worldEpoch: STATE.worldEpoch,
+              executableImmediate: true,
+              autoEquip: false,
+            });
+          }
+        }
+
+        // Cards analysis
+        const cardArr = Array.isArray(cur.item.cards) ? cur.item.cards : null;
+        const cardSlots = num(cur.item.cardSlots, cardArr ? cardArr.length : 0);
+        if (cardSlots > 0 || (cardArr && cardArr.length > 0)) {
+          const emptyIdx = cardArr ? cardArr.findIndex((c) => !c) : (cardSlots > 0 ? 0 : -1);
+          const bestCard = freeCards.slice().sort((a, b) =>
+            scoreItemForHero(hero, h, b.item, slot, currentMap).score - scoreItemForHero(hero, h, a.item, slot, currentMap).score
+          )[0] || null;
+          if (emptyIdx >= 0 && bestCard) {
+            const gainPct = Math.max(hystPct, 2.2);
+            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            const gd = formatGapDelta(gainPct, gapBefore, mode);
+            const conf = computeConfidence(bestCard.item.stats ? [] : ['card.stats']);
+            items.push({
+              id: `card:${h}:${slot}:add:${bestCard.uid}`,
+              category: 'cards',
+              heroIndex: h,
+              heroId,
+              heroName,
+              slotKey: slot,
+              fromUid: null,
+              fromLabel: L(`Slot de carta vazio (#${emptyIdx + 1})`, `Empty card slot (#${emptyIdx + 1})`),
+              toUid: bestCard.uid,
+              toLabel: formatItemLabel(bestCard.item),
+              costZeny: 0,
+              costSummary: L('1 carta livre (encaixe)', '1 free card (socket)'),
+              currentNetGainPerHour: equipPlan.baseline.netPerHour,
+              projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+              netGainDeltaPerHour: deltaH,
+              netGainDeltaPct: gainPct,
+              estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+              milestoneGapBefore: gd.before,
+              milestoneGapAfter: gd.after,
+              milestoneGapDeltaPt: gd.pt,
+              milestoneGapDeltaEn: gd.en,
+              confidence: conf.level,
+              confidenceScore: conf.score,
+              unmappedFields: conf.unmappedFields,
+              saveSeq: STATE.saveSeq,
+              worldEpoch: STATE.worldEpoch,
+              executableImmediate: true,
+              autoEquip: false,
+            });
+          } else if (cardArr && cardArr[0] && bestCard) {
+            const curSc = scoreItemForHero(hero, h, cardArr[0], slot, currentMap).score;
+            const nextSc = scoreItemForHero(hero, h, bestCard.item, slot, currentMap).score;
+            if (nextSc > curSc * (1 + hystPct / 100)) {
+              const gainPct = Math.min(18, ((nextSc - curSc) / Math.max(1, curSc)) * 100 * 0.25);
+              const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+              const gd = formatGapDelta(gainPct, gapBefore, mode);
+              const conf = computeConfidence(['card.removalCost']);
+              items.push({
+                id: `card:${h}:${slot}:swap:${bestCard.uid}`,
+                category: 'cards',
+                heroIndex: h,
+                heroId,
+                heroName,
+                slotKey: slot,
+                fromUid: cardArr[0].uid || null,
+                fromLabel: formatItemLabel(cardArr[0]),
+                toUid: bestCard.uid,
+                toLabel: formatItemLabel(bestCard.item),
+                costZeny: 25000,
+                costSummary: L('25.000 zeny (remocao + troca)', '25,000 zeny (remove + swap)'),
+                currentNetGainPerHour: equipPlan.baseline.netPerHour,
+                projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+                netGainDeltaPerHour: deltaH,
+                netGainDeltaPct: gainPct,
+                estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+                milestoneGapBefore: gd.before,
+                milestoneGapAfter: gd.after,
+                milestoneGapDeltaPt: gd.pt,
+                milestoneGapDeltaEn: gd.en,
+                confidence: conf.level,
+                confidenceScore: conf.score,
+                unmappedFields: conf.unmappedFields,
+                saveSeq: STATE.saveSeq,
+                worldEpoch: STATE.worldEpoch,
+                executableImmediate: true,
+                autoEquip: false,
+              });
+            }
+          }
+        }
+      }
+
+      // 4) Skills (unspent points, rotation/branch aligned to mode + role)
+      const unspentSkillPts = num(hero.skillPoints || (hero.loadout && hero.loadout.unspentPoints), 0);
+      const curBranch = (hero.loadout && hero.loadout.branch) ? String(hero.loadout.branch) : '';
+      const desiredBranch = role === 'tank' ? 'defense' : (role === 'support' ? 'support' : (mode === 'wb' ? 'burst' : 'farm'));
+      if (unspentSkillPts > 0 || (curBranch && curBranch.toLowerCase() !== desiredBranch)) {
+        const gainPct = unspentSkillPts > 0 ? Math.min(12, unspentSkillPts * 1.1) : 2.6;
+        const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+        const gd = formatGapDelta(gainPct, gapBefore, mode);
+        const conf = computeConfidence(hero.loadout ? ['skills.rotationOrder'] : ['hero.loadout']);
+        items.push({
+          id: `skill:${h}:${desiredBranch}:${unspentSkillPts}`,
+          category: 'skills',
+          heroIndex: h,
+          heroId,
+          heroName,
+          slotKey: 'loadout',
+          fromUid: null,
+          fromLabel: `${curBranch || L('padrao', 'default')} (${unspentSkillPts} ${L('pts livres', 'free pts')})`,
+          toUid: null,
+          toLabel: `${desiredBranch} (${L('alocar prioridade', 'allocate priority')})`,
+          costZeny: 0,
+          costSummary: unspentSkillPts > 0 ? `${unspentSkillPts} skill pts` : L('Reajuste de rotacao', 'Rotation preset'),
+          currentNetGainPerHour: equipPlan.baseline.netPerHour,
+          projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+          netGainDeltaPerHour: deltaH,
+          netGainDeltaPct: gainPct,
+          estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+          milestoneGapBefore: gd.before,
+          milestoneGapAfter: gd.after,
+          milestoneGapDeltaPt: gd.pt,
+          milestoneGapDeltaEn: gd.en,
+          confidence: conf.level,
+          confidenceScore: conf.score,
+          unmappedFields: conf.unmappedFields,
+          saveSeq: STATE.saveSeq,
+          worldEpoch: STATE.worldEpoch,
+          executableImmediate: true,
+          autoEquip: false,
+        });
+      }
+
+      // 5) Stats (unspent attribute points & cap/overcap hints)
+      const st = isPlainObject(hero.stats) ? hero.stats : {};
+      const freeStatPts = num(hero.statPoints || hero.attributePoints || st.unspent, 0);
+      const critOver = num(st.crit, 0) > BALANCE_CONFIG.caps.crit;
+      const aspdOver = num(st.aspd, 0) > BALANCE_CONFIG.caps.aspd;
+      const targetStat = role === 'tank' ? 'VIT/DEF' : (role === 'support' ? 'INT/VIT' : 'STR/DEX');
+      if (freeStatPts > 0 || critOver || aspdOver) {
+        const gainPct = freeStatPts > 0 ? Math.min(10, freeStatPts * 0.15) : 2.5;
+        const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+        const gd = formatGapDelta(gainPct, gapBefore, mode);
+        const conf = computeConfidence(isPlainObject(hero.stats) ? [] : ['hero.stats']);
+        const capHint = critOver ? 'CRIT>cap' : (aspdOver ? 'ASPD>cap' : `${freeStatPts} pts`);
+        items.push({
+          id: `stat:${h}:${targetStat}:${freeStatPts}`,
+          category: 'stats',
+          heroIndex: h,
+          heroId,
+          heroName,
+          slotKey: 'stats',
+          fromUid: null,
+          fromLabel: `${L('Atual', 'Current')} (${capHint})`,
+          toUid: null,
+          toLabel: `${L('Alocar em', 'Allocate to')} ${targetStat}`,
+          costZeny: 0,
+          costSummary: freeStatPts > 0 ? `${freeStatPts} stat pts` : L('Revisar cap/overcap', 'Review cap/overcap'),
+          currentNetGainPerHour: equipPlan.baseline.netPerHour,
+          projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
+          netGainDeltaPerHour: deltaH,
+          netGainDeltaPct: gainPct,
+          estimatedGainLabel: `${fmtSigned(deltaH, 0)}/h (+${gainPct.toFixed(1)}%)`,
+          milestoneGapBefore: gd.before,
+          milestoneGapAfter: gd.after,
+          milestoneGapDeltaPt: gd.pt,
+          milestoneGapDeltaEn: gd.en,
+          confidence: conf.level,
+          confidenceScore: conf.score,
+          unmappedFields: conf.unmappedFields,
+          saveSeq: STATE.saveSeq,
+          worldEpoch: STATE.worldEpoch,
+          executableImmediate: true,
+          autoEquip: false,
+        });
+      }
+    }
+
+    // 6) Characters (active 4-hero formation swap among created heroes)
+    if (quartetSim.fromTo && quartetSim.fromTo.scoreDelta > 0 &&
+        quartetSim.fromTo.fromNames.join('|') !== quartetSim.fromTo.toNames.join('|')) {
+      const gainPct = (quartetSim.fromTo.scoreDelta / Math.max(1, Math.abs(beforeNumericScore))) * 100;
+      const gd = formatGapDelta(gainPct, gapBefore, mode);
+      items.push({
+        id: `char:${mode}:${target}:${quartetSim.fromTo.toNames.join('+')}`,
+        category: 'characters',
+        heroIndex: 0,
+        heroId: 'party_4',
+        heroName: L('Grupo (4 herois)', 'Party (4 heroes)'),
+        slotKey: 'party4',
+        fromUid: null,
+        fromLabel: quartetSim.fromTo.fromNames.join(', ') || '-',
+        toUid: null,
+        toLabel: quartetSim.fromTo.toNames.join(', ') || '-',
+        costZeny: 0,
+        costSummary: L('Troca de formacao (classes criadas)', 'Formation swap (created classes)'),
+        currentNetGainPerHour: equipPlan.baseline.netPerHour,
+        projectedNetGainPerHour: equipPlan.baseline.netPerHour * (1 + Math.max(0, gainPct) / 100),
+        netGainDeltaPerHour: equipPlan.baseline.netPerHour * (Math.max(0, gainPct) / 100),
+        netGainDeltaPct: Math.max(0, gainPct),
+        estimatedGainLabel: `${quartetSim.fromTo.fromMetric} -> ${quartetSim.fromTo.toMetric}`,
+        milestoneGapBefore: gd.before,
+        milestoneGapAfter: gd.after,
+        milestoneGapDeltaPt: gd.pt,
+        milestoneGapDeltaEn: gd.en,
+        confidence: 'medium',
+        confidenceScore: 0.80,
+        unmappedFields: [],
+        saveSeq: STATE.saveSeq,
+        worldEpoch: STATE.worldEpoch,
+        executableImmediate: true,
+        autoEquip: false,
+      });
+    }
+
+    const totalDeltaH = items.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
+    const countsByCategory = { equip: 0, gems: 0, cards: 0, skills: 0, stats: 0, characters: 0 };
+    items.forEach((it) => { countsByCategory[it.category] = (countsByCategory[it.category] || 0) + 1; });
+
+    const report = {
+      mode,
+      target,
+      preset: getPreset(),
+      partySize: PARTY_SIZE,
+      before: {
+        metricLabel: beforeScore,
+        netPerHour: equipPlan.baseline.netPerHour,
+        wipeRiskPct: beforeWipe,
+        milestoneGapLabel: gapBefore.label,
+      },
+      after: {
+        metricLabel: quartetSim.fromTo ? quartetSim.fromTo.toMetric : beforeScore,
+        netPerHour: equipPlan.baseline.netPerHour + totalDeltaH,
+        totalDeltaPerHour: totalDeltaH,
+        milestoneGapLabel: quartetSim.milestoneGap ? (getLang() === 'en' ? quartetSim.milestoneGap.gapTextEn : quartetSim.milestoneGap.gapTextPt) : '-',
+      },
+      countsByCategory,
+      items,
+      uncreatedClasses: quartetSim.uncreatedClasses || [],
+      generatedAt: new Date().toISOString(),
+    };
+    STATE.lastSimulation = report;
+    return report;
+  }
+
+  function enqueueSimulationItem(itemId) {
+    const sim = STATE.lastSimulation || (STATE.save ? buildDetailedSimulationReport(STATE.save) : null);
+    if (!sim) return false;
+    const it = sim.items.find((x) => x.id === itemId);
+    if (!it || it.executableImmediate === false) return false;
+    if (STATE.queue.some((q) => q.id === it.id)) return false;
+    STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+    postApprovalState();
+    showToast(L('Item enviado para a Fila de Aprovacao.', 'Item added to Approval Queue.'), 'ok');
+    scheduleRender();
+    return true;
+  }
+
+  function enqueueSimulationBatch(categoryFilter) {
+    const sim = STATE.lastSimulation || (STATE.save ? buildDetailedSimulationReport(STATE.save) : null);
+    if (!sim) return 0;
+    const filter = categoryFilter && categoryFilter !== 'all' ? categoryFilter : null;
+    let added = 0;
+    for (let i = 0; i < sim.items.length; i++) {
+      const it = sim.items[i];
+      if (filter && it.category !== filter) continue;
+      if (it.executableImmediate === false) continue;
+      if (!STATE.queue.some((q) => q.id === it.id)) {
+        STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+        added++;
+      }
+    }
+    postApprovalState();
+    showToast(
+      added > 0
+        ? L(`${added} simulacao(oes) enviada(s) para a Fila.`, `${added} simulation(s) added to Queue.`)
+        : L('Nenhuma nova acao acima da histerese.', 'No new action above hysteresis.'),
+      added > 0 ? 'ok' : 'warn'
+    );
+    scheduleRender();
+    return added;
+  }
+
+  function executeSingleApprovalItemAtomic(actionId) {
+    const idx = STATE.queue.findIndex((q) => q.id === actionId);
+    if (idx < 0 || STATE.approvalRunning) return { ok: false, reason: 'not_found_or_busy' };
+    const single = STATE.queue[idx];
+    const rest = STATE.queue.filter((_, i) => i !== idx);
+    STATE.queue = [single];
+    const res = executeApprovalBatchAtomic();
+    STATE.queue = res.ok ? rest : [single].concat(rest);
+    postApprovalState();
+    scheduleRender();
+    return res;
+  }
+
   function executeApprovalBatchAtomic() {
     if (!STATE.queue.length || STATE.approvalRunning) return { ok: false, reason: 'empty_or_busy' };
     STATE.approvalRunning = true;
@@ -2507,42 +3012,44 @@
           return { ok: false, reason: 'worldEpoch_mismatch' };
         }
         const hero = heroes[act.heroIndex];
-        if (!hero || !isHeroCreated(hero)) {
-          pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `hero_unavailable:${act.heroIndex}` });
-          showToast(L('Lote abortado: heroi indisponivel.', 'Batch aborted: hero unavailable.'), 'err');
-          return { ok: false, reason: 'hero_unavailable' };
-        }
-        const slotsToCheck = act.kind === 'acc_pair'
-          ? [{ slot: 'acc1', from: act.fromUid, to: act.toUid }, { slot: 'acc2', from: act.fromUid2, to: act.toUid2 }]
-          : [{ slot: act.slotKey, from: act.fromUid, to: act.toUid }];
+        if (act.category === 'equip' || !act.category) {
+          if (!hero || !isHeroCreated(hero)) {
+            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `hero_unavailable:${act.heroIndex}` });
+            showToast(L('Lote abortado: heroi indisponivel.', 'Batch aborted: hero unavailable.'), 'err');
+            return { ok: false, reason: 'hero_unavailable' };
+          }
+          const slotsToCheck = act.kind === 'acc_pair'
+            ? [{ slot: 'acc1', from: act.fromUid, to: act.toUid }, { slot: 'acc2', from: act.fromUid2, to: act.toUid2 }]
+            : [{ slot: act.slotKey, from: act.fromUid, to: act.toUid }];
 
-        for (let k = 0; k < slotsToCheck.length; k++) {
-          const sc = slotsToCheck[k];
-          const cur = resolveEquipEntry(hero, sc.slot, invMap);
-          if ((cur.uid || null) !== (sc.from || null)) {
-            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `slot_changed:${sc.slot}` });
-            showToast(L(`Lote abortado: slot ${sc.slot} mudou.`, `Batch aborted: slot ${sc.slot} changed.`), 'err');
-            return { ok: false, reason: 'slot_changed' };
-          }
-          if (cur.item) {
-            const curS = classifyItemSafety(cur.item, minRefine);
-            if (!curS.eligible) {
-              pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `equipped_veto:${curS.vetoReason}` });
-              showToast(L(`Lote abortado: item equipado protegido (${curS.vetoReason}).`, `Batch aborted: equipped item protected (${curS.vetoReason}).`), 'err');
-              return { ok: false, reason: curS.vetoReason };
+          for (let k = 0; k < slotsToCheck.length; k++) {
+            const sc = slotsToCheck[k];
+            const cur = resolveEquipEntry(hero, sc.slot, invMap);
+            if ((cur.uid || null) !== (sc.from || null)) {
+              pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `slot_changed:${sc.slot}` });
+              showToast(L(`Lote abortado: slot ${sc.slot} mudou.`, `Batch aborted: slot ${sc.slot} changed.`), 'err');
+              return { ok: false, reason: 'slot_changed' };
             }
-          }
-          const candMeta = invMap.get(sc.to);
-          if (!candMeta) {
-            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_missing:${sc.to}` });
-            showToast(L('Lote abortado: item candidato ausente.', 'Batch aborted: candidate item missing.'), 'err');
-            return { ok: false, reason: 'cand_missing' };
-          }
-          const candS = classifyItemSafety(candMeta.item, minRefine);
-          if (!candS.eligible) {
-            pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_veto:${candS.vetoReason}` });
-            showToast(L(`Lote abortado: candidato bloqueado (${candS.vetoReason}).`, `Batch aborted: candidate blocked (${candS.vetoReason}).`), 'err');
-            return { ok: false, reason: candS.vetoReason };
+            if (cur.item) {
+              const curS = classifyItemSafety(cur.item, minRefine);
+              if (!curS.eligible) {
+                pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `equipped_veto:${curS.vetoReason}` });
+                showToast(L(`Lote abortado: item equipado protegido (${curS.vetoReason}).`, `Batch aborted: equipped item protected (${curS.vetoReason}).`), 'err');
+                return { ok: false, reason: curS.vetoReason };
+              }
+            }
+            const candMeta = invMap.get(sc.to);
+            if (!candMeta) {
+              pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_missing:${sc.to}` });
+              showToast(L('Lote abortado: item candidato ausente.', 'Batch aborted: candidate item missing.'), 'err');
+              return { ok: false, reason: 'cand_missing' };
+            }
+            const candS = classifyItemSafety(candMeta.item, minRefine);
+            if (!candS.eligible) {
+              pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_veto:${candS.vetoReason}` });
+              showToast(L(`Lote abortado: candidato bloqueado (${candS.vetoReason}).`, `Batch aborted: candidate blocked (${candS.vetoReason}).`), 'err');
+              return { ok: false, reason: candS.vetoReason };
+            }
           }
         }
       }
@@ -2763,69 +3270,93 @@
       </div>`;
     }
 
+    const mode = getMode();
+    const target = getTarget();
+    const preset = getPreset();
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode, target });
+    STATE.lastSimulation = sim;
     const plan = STATE.lastPlan || analyzeEquipOptimizations(STATE.save);
     STATE.lastPlan = plan;
-    const base = plan.baseline;
     const inv = plan.inventorySummary;
-    const preset = getPreset();
+    const filter = STATE.simFilter || 'all';
+    const filteredItems = filter === 'all' ? sim.items : sim.items.filter((x) => x.category === filter);
 
-    const candHtml = plan.candidates.length
-      ? plan.candidates.map((c) => {
-          const queued = STATE.queue.some((q) => q.id === c.id);
-          const confCls = c.confidence === 'high' ? 'ok' : (c.confidence === 'medium' ? 'warn' : 'err');
-          const unmappedTip = c.unmappedFields.length ? ` title="${esc(c.unmappedFields.join(', '))}"` : '';
+    const catLabels = {
+      all: L('Tudo', 'All'),
+      equip: L('Equip', 'Gear'),
+      gems: L('Gemas', 'Gems'),
+      cards: L('Cartas', 'Cards'),
+      skills: 'Skills',
+      stats: L('Atrib.', 'Stats'),
+      characters: L('Herois', 'Heroes'),
+    };
+    const pillsHtml = ['all'].concat(SIM_CATEGORIES).map((cat) => {
+      const cnt = cat === 'all' ? sim.items.length : num(sim.countsByCategory[cat], 0);
+      return `<button class="rio-btn ${filter === cat ? 'pri' : ''}" data-act="sim-filter" data-cat="${cat}">${catLabels[cat]} (${cnt})</button>`;
+    }).join(' ');
+
+    const cardsHtml = filteredItems.length
+      ? filteredItems.map((it) => {
+          const queued = STATE.queue.some((q) => q.id === it.id);
+          const confCls = it.confidence === 'high' ? 'ok' : (it.confidence === 'medium' ? 'warn' : 'err');
+          const unmappedTip = (it.unmappedFields || []).length ? ` title="${esc(it.unmappedFields.join(', '))}"` : '';
           return `<div class="rio-card">
             <div class="rio-row">
-              <strong>${esc(c.heroName)} · ${esc(c.slotKey)}</strong>
-              <span class="rio-delta">${fmtSigned(c.netGainDeltaPerHour, 0)}/h (${fmtSigned(c.netGainDeltaPct, 2)}%)</span>
+              <strong>[${esc(catLabels[it.category] || it.category)}] ${esc(it.heroName)} · ${esc(it.slotKey)}</strong>
+              <span class="rio-delta">${esc(it.estimatedGainLabel)}</span>
             </div>
             <div style="margin:3px 0;">
-              <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(c.fromLabel)}</strong> → <strong>${esc(c.toLabel)}</strong></div>
-              <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(c.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(c.confidence)}</span></div>
+              <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(it.fromLabel)}</strong> → <strong>${esc(it.toLabel)}</strong></div>
+              <div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(getLang() === 'en' ? it.milestoneGapDeltaEn : it.milestoneGapDeltaPt)}</div>
+              <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(it.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(it.confidence)}</span></div>
             </div>
             <div class="rio-row">
-              <span class="rio-badge ok">${c.kind === 'acc_pair' ? L('Par acc1+acc2', 'acc1+acc2 Pair') : L('10 slots', '10 slots')}</span>
-              <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue" data-id="${esc(c.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enfileirar', 'Queue')}</button>
+              <span class="rio-badge">${L('Requer aprovacao', 'Approval required')}</span>
+              <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enviar p/ Fila', 'Send to Queue')}</button>
             </div>
           </div>`;
         }).join('')
       : `<div class="rio-card"><span class="rio-sub">${L(
-          `Nenhum upgrade acima da histerese (${plan.hysteresisPct.toFixed(1)}% / ${fmtInt(plan.hysteresisAbs)}/h).`,
-          `No upgrade above hysteresis (${plan.hysteresisPct.toFixed(1)}% / ${fmtInt(plan.hysteresisAbs)}/h).`
+          'Nenhuma recomendacao neste filtro acima da histerese.',
+          'No recommendations in this filter above hysteresis.'
         )}</span></div>`;
 
     return `
       <div class="rio-card">
-        <div class="rio-row">
-          <div>
-            <div class="rio-sub">${L('Ganho liquido/h (calibrado)', 'Net gain/h (calibrated)')}</div>
-            <div style="font-size:16px;font-weight:800;color:var(--rio-gold-hi);">${fmtInt(base.netPerHour)} /h</div>
-            <div class="rio-sub">${L('Calib:', 'Calib:')} x${base.calibrationFactor.toFixed(2)} · ${L('Mapa:', 'Map:')} ${esc(STATE.currentMap || '-')}</div>
-          </div>
-          <div style="text-align:right;">
-            <div class="rio-sub">seq ${esc(STATE.saveSeq)} · ep ${esc(STATE.worldEpoch)}</div>
-            <div class="rio-sub">LEGACY_AUTO: <strong>false</strong></div>
-          </div>
-        </div>
-        <div class="rio-row" style="margin-top:8px;">
-          <select class="rio-select" data-act="preset">
-            <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Preset: Balanceado', 'Preset: Balanced')}</option>
-            <option value="dps" ${preset === 'dps' ? 'selected' : ''}>${L('Preset: DPS', 'Preset: DPS')}</option>
-            <option value="farm" ${preset === 'farm' ? 'selected' : ''}>${L('Preset: Farm', 'Preset: Farm')}</option>
+        <div class="rio-row" style="margin-bottom:6px;">
+          <select class="rio-select" data-act="mode">
+            <option value="torre" ${mode === 'torre' ? 'selected' : ''}>${L('Torre', 'Tower')}</option>
+            <option value="wb" ${mode === 'wb' ? 'selected' : ''}>${L('WB / Boss de Cla', 'WB / Guild Boss')}</option>
+            <option value="covil" ${mode === 'covil' ? 'selected' : ''}>${L('Covil', 'Lair')}</option>
+            <option value="abismo" ${mode === 'abismo' ? 'selected' : ''}>${L('Abismo', 'Abyss')}</option>
           </select>
+          <input class="rio-input" style="width:62px;" data-act="target" value="${esc(target)}" placeholder="${L('Alvo', 'Target')}" />
+          <select class="rio-select" data-act="preset">
+            <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Balanceado', 'Balanced')}</option>
+            <option value="dps" ${preset === 'dps' ? 'selected' : ''}>DPS</option>
+            <option value="farm" ${preset === 'farm' ? 'selected' : ''}>Farm</option>
+          </select>
+        </div>
+        <div class="rio-mono" style="margin-bottom:6px;">
+          <strong>${L('Antes:', 'Before:')}</strong> ${fmtInt(sim.before.netPerHour)}/h · ${esc(sim.before.metricLabel)} (${esc(sim.before.milestoneGapLabel)})<br/>
+          <strong>${L('Depois:', 'After:')}</strong> ${fmtInt(sim.after.netPerHour)}/h (<span class="rio-delta">${fmtSigned(sim.after.totalDeltaPerHour, 0)}/h</span>) · ${esc(sim.after.milestoneGapLabel)}
+        </div>
+        <div class="rio-row">
+          <span class="rio-sub">seq ${esc(STATE.saveSeq)} · ep ${esc(STATE.worldEpoch)} · LEGACY_AUTO=false</span>
           <div style="display:flex;gap:5px;">
-            <button class="rio-btn" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
-            <button class="rio-btn pri" data-act="optimize-queue">${L('Otimizar', 'Optimize')}</button>
+            <button class="rio-btn" data-act="refresh">${L('Simular', 'Simulate')}</button>
+            <button class="rio-btn pri" data-act="optimize-queue">${L('Enfileirar', 'Queue all')}</button>
           </div>
         </div>
       </div>
+      <div class="rio-row" style="margin-bottom:6px;gap:4px;">${pillsHtml}</div>
       <div class="rio-row" style="margin-bottom:6px;">
         <span class="rio-badge">Inv: ${inv.total}${inv.sweeping ? '...' : ''}</span>
         <span class="rio-badge err">matFav: ${inv.matFavCount}</span>
         <span class="rio-badge warn">Ref+${plan.minRefineProtect}/Aegis: ${inv.refineProtectedCount + inv.aegisCount}</span>
         <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${inv.quarantineCount}</span>
       </div>
-      ${candHtml}
+      ${cardsHtml}
     `;
   }
 
@@ -2929,21 +3460,23 @@
 
     const rows = STATE.queue.map((q) => {
       const confCls = q.confidence === 'high' ? 'ok' : (q.confidence === 'medium' ? 'warn' : 'err');
+      const gapText = q.milestoneGapDeltaPt ? (getLang() === 'en' ? q.milestoneGapDeltaEn : q.milestoneGapDeltaPt) : '';
       return `<div class="rio-card">
         <div class="rio-row">
-          <strong>${esc(q.heroName)} · ${esc(q.slotKey)}</strong>
+          <strong>[${esc(q.category || 'equip')}] ${esc(q.heroName)} · ${esc(q.slotKey)}</strong>
           <button class="rio-btn danger" data-act="q-remove" data-id="${esc(q.id)}">x</button>
         </div>
         <div style="margin:3px 0;">
           <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(q.fromLabel)}</strong> → <strong>${esc(q.toLabel)}</strong></div>
-          <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${fmtSigned(q.netGainDeltaPerHour, 0)}/h (${fmtSigned(q.netGainDeltaPct, 2)}%)</span> · <span class="rio-badge ${confCls}">${esc(q.confidence || 'high')}</span></div>
+          ${gapText ? `<div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(gapText)}</div>` : ''}
+          <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${esc(q.estimatedGainLabel || `${fmtSigned(q.netGainDeltaPerHour, 0)}/h`)}</span> · <span class="rio-badge ${confCls}">${esc(q.confidence || 'high')}</span></div>
         </div>
         <div class="rio-row">
           <label class="rio-check">
             <input type="checkbox" data-act="q-auto" data-id="${esc(q.id)}" ${q.autoEquip ? 'checked' : ''} />
-            <span>${L('Auto-equipar (explicito)', 'Auto-equip (explicit)')}</span>
+            <span>${L('Auto-equipar (opt-in)', 'Auto-equip (opt-in)')}</span>
           </label>
-          <span class="rio-badge ${q.autoEquip ? 'warn' : 'ok'}">${q.autoEquip ? L('Opt-in ON', 'Opt-in ON') : L('Revisao', 'Review')}</span>
+          <button class="rio-btn pri" data-act="q-exec-one" data-id="${esc(q.id)}" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aprovar item', 'Approve item')}</button>
         </div>
       </div>`;
     }).join('');
@@ -3152,8 +3685,13 @@
           setLang(getLang() === 'en' ? 'pt-BR' : 'en', false);
         } else if (act === 'refresh') {
           refreshCycle(true);
+        } else if (act === 'sim-filter') {
+          STATE.simFilter = String(t.getAttribute('data-cat') || 'all');
+          scheduleRender();
+        } else if (act === 'enqueue-sim') {
+          enqueueSimulationItem(t.getAttribute('data-id'));
         } else if (act === 'optimize-queue') {
-          optimizeAndQueueAll();
+          enqueueSimulationBatch(STATE.simFilter);
         } else if (act === 'enqueue') {
           enqueueCandidate(t.getAttribute('data-id'));
         } else if (act === 'sim-quartets') {
@@ -3163,6 +3701,8 @@
           removeQueueItem(t.getAttribute('data-id'));
         } else if (act === 'q-clear') {
           clearQueue();
+        } else if (act === 'q-exec-one') {
+          executeSingleApprovalItemAtomic(t.getAttribute('data-id'));
         } else if (act === 'q-exec') {
           executeApprovalBatchAtomic();
         } else if (act === 'copy-drift') {
@@ -3184,9 +3724,11 @@
         scheduleInventoryIndexUpdate(read.save);
         safeSection('detectSchemaDrift', () => detectSchemaDrift(read.save));
         STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
+        STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(read.save, { force: !!force }), null);
       } else {
         cancelInventorySweep();
         STATE.lastPlan = null;
+        STATE.lastSimulation = null;
       }
       scheduleRender();
     }
@@ -3268,11 +3810,15 @@
       estimatePartyNetGainPerHour,
       analyzeEquipOptimizations,
       simulateQuartets,
+      buildDetailedSimulationReport,
       detectSchemaDrift,
       buildDriftDiagnosticJson,
       copyDriftDiagnostic,
       optimizeAndQueueAll,
       enqueueCandidate,
+      enqueueSimulationItem,
+      enqueueSimulationBatch,
+      executeSingleApprovalItemAtomic,
       toggleQueueItemAutoEquip,
       toggleQueueBatchAutoEquip,
       executeApprovalBatchAtomic,

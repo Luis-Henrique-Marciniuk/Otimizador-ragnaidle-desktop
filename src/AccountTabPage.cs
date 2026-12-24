@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Text;
@@ -37,14 +36,10 @@ namespace RagnaIdleDesktop
         private readonly FlowLayoutPanel _licenseActions;
         private readonly Button _copyIdBtn;
         private readonly Button _revalidateBtn;
-        private readonly Button _importLicenseBtn;
-        private readonly Button _openProfileDirBtn;
         private readonly JavaScriptSerializer _json;
 
-        private FileSystemWatcher _licenseWatcher;
         private Mutex _secondaryMutex;
         private bool _ownsSecondaryMutex;
-        private bool _suppressLicenseWatcher;
         private bool _licenseCheckBusy;
         private string _appDir;
         private string _probeScriptId;
@@ -136,37 +131,11 @@ namespace RagnaIdleDesktop
             _revalidateBtn.ForeColor = ColCream;
             _revalidateBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
             _revalidateBtn.Cursor = Cursors.Hand;
-            _revalidateBtn.Margin = new Padding(0, 0, 6, 0);
-            _revalidateBtn.Click += async delegate { await EvaluateLicenseAndSyncAsync(true); };
-
-            _importLicenseBtn = new Button();
-            _importLicenseBtn.AutoSize = true;
-            _importLicenseBtn.Height = 26;
-            _importLicenseBtn.FlatStyle = FlatStyle.Flat;
-            _importLicenseBtn.FlatAppearance.BorderColor = Color.FromArgb(88, 104, 148);
-            _importLicenseBtn.BackColor = ColBtnDark;
-            _importLicenseBtn.ForeColor = ColCream;
-            _importLicenseBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-            _importLicenseBtn.Cursor = Cursors.Hand;
-            _importLicenseBtn.Margin = new Padding(0, 0, 6, 0);
-            _importLicenseBtn.Click += OnImportLicenseClick;
-
-            _openProfileDirBtn = new Button();
-            _openProfileDirBtn.AutoSize = true;
-            _openProfileDirBtn.Height = 26;
-            _openProfileDirBtn.FlatStyle = FlatStyle.Flat;
-            _openProfileDirBtn.FlatAppearance.BorderColor = Color.FromArgb(88, 104, 148);
-            _openProfileDirBtn.BackColor = ColBtnDark;
-            _openProfileDirBtn.ForeColor = ColCream;
-            _openProfileDirBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-            _openProfileDirBtn.Cursor = Cursors.Hand;
-            _openProfileDirBtn.Margin = new Padding(0, 0, 2, 0);
-            _openProfileDirBtn.Click += OnOpenProfileDirClick;
+            _revalidateBtn.Margin = new Padding(0, 0, 2, 0);
+            _revalidateBtn.Click += async delegate { await EvaluateLicenseAndSyncAsync(); };
 
             _licenseActions.Controls.Add(_copyIdBtn);
             _licenseActions.Controls.Add(_revalidateBtn);
-            _licenseActions.Controls.Add(_importLicenseBtn);
-            _licenseActions.Controls.Add(_openProfileDirBtn);
 
             _licenseLabel = new Label();
             _licenseLabel.Dock = DockStyle.Fill;
@@ -257,7 +226,6 @@ namespace RagnaIdleDesktop
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
                 await RegisterIdentityProbeAsync();
-                StartLicenseWatcher();
                 _webView.CoreWebView2.Navigate(GameUrl);
 
                 _initialized = true;
@@ -283,42 +251,7 @@ namespace RagnaIdleDesktop
             UpdateLicenseBannerUi();
         }
 
-        private void StartLicenseWatcher()
-        {
-            if (_licenseWatcher != null)
-            {
-                return;
-            }
-            try
-            {
-                FileSystemWatcher watcher = new FileSystemWatcher(_dataDir, LicenseValidator.LicenseFileName);
-                watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
-                watcher.SynchronizingObject = this;
-                watcher.Changed += OnLicenseFileEvent;
-                watcher.Created += OnLicenseFileEvent;
-                watcher.Deleted += OnLicenseFileEvent;
-                watcher.Renamed += OnLicenseFileRenamed;
-                watcher.EnableRaisingEvents = true;
-                _licenseWatcher = watcher;
-            }
-            catch
-            {
-            }
-        }
-
-        private async void OnLicenseFileEvent(object sender, FileSystemEventArgs e)
-        {
-            if (_suppressLicenseWatcher) return;
-            await EvaluateLicenseAndSyncAsync(false);
-        }
-
-        private async void OnLicenseFileRenamed(object sender, RenamedEventArgs e)
-        {
-            if (_suppressLicenseWatcher) return;
-            await EvaluateLicenseAndSyncAsync(false);
-        }
-
-        private async Task EvaluateLicenseAndSyncAsync(bool checkRemote)
+        private async Task EvaluateLicenseAndSyncAsync()
         {
             if (IsDisposed || _licenseCheckBusy)
             {
@@ -326,17 +259,16 @@ namespace RagnaIdleDesktop
             }
 
             _licenseCheckBusy = true;
-            _suppressLicenseWatcher = true;
             try
             {
-                if (checkRemote && !string.IsNullOrEmpty(_currentSaveUuidHash))
+                if (!string.IsNullOrEmpty(_currentSaveUuidHash))
                 {
                     _revalidateBtn.Enabled = false;
                     _licenseLabel.Text = I18n.T(_lang, "lic.checking");
                 }
 
                 LicenseValidationResult res;
-                if (checkRemote && !string.IsNullOrEmpty(_currentSaveUuidHash))
+                if (!string.IsNullOrEmpty(_currentSaveUuidHash))
                 {
                     res = await RemoteLicenseClient.FetchAndSyncAsync(_appDir, _profileName, _currentSaveUuidHash);
                 }
@@ -375,7 +307,6 @@ namespace RagnaIdleDesktop
             }
             finally
             {
-                _suppressLicenseWatcher = false;
                 _licenseCheckBusy = false;
                 if (!IsDisposed && _revalidateBtn != null)
                 {
@@ -393,8 +324,6 @@ namespace RagnaIdleDesktop
 
             _copyIdBtn.Text = I18n.T(_lang, "lic.copyId");
             _revalidateBtn.Text = I18n.T(_lang, "lic.revalidate");
-            _importLicenseBtn.Text = I18n.T(_lang, "lic.import");
-            _openProfileDirBtn.Text = I18n.T(_lang, "lic.openProfileDir");
             _copyIdBtn.Enabled = !string.IsNullOrEmpty(_currentSaveUuidHash);
 
             LicenseValidationResult res = _licenseResult;
@@ -440,64 +369,6 @@ namespace RagnaIdleDesktop
             }
         }
 
-        private async void OnImportLicenseClick(object sender, EventArgs e)
-        {
-            if (string.IsNullOrEmpty(_currentSaveUuidHash))
-            {
-                RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.noSaveYet"), ToolTipIcon.Info);
-                return;
-            }
-
-            using (OpenFileDialog ofd = new OpenFileDialog())
-            {
-                ofd.Title = I18n.T(_lang, "lic.importTitle");
-                ofd.Filter = "License JSON (*.json)|*.json";
-                ofd.CheckFileExists = true;
-                ofd.Multiselect = false;
-
-                if (ofd.ShowDialog(this) != DialogResult.OK)
-                {
-                    return;
-                }
-
-                try
-                {
-                    string raw = File.ReadAllText(ofd.FileName, Encoding.UTF8);
-                    List<RevokedEntry> revoked = LicenseValidator.LoadCachedRevokedList(_profileName);
-                    string deviceHash = LicenseValidator.ComputeDeviceHash();
-                    LicenseValidationResult check = LicenseValidator.ValidateLicenseJson(
-                        raw,
-                        _currentSaveUuidHash,
-                        deviceHash,
-                        LicenseValidator.PublicKeyXml,
-                        revoked);
-
-                    if (!check.IsValid)
-                    {
-                        RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importInvalid"), ToolTipIcon.Warning);
-                        return;
-                    }
-
-                    _suppressLicenseWatcher = true;
-                    try
-                    {
-                        LicenseValidator.SaveProfileLicenseAtomic(_profileName, raw);
-                    }
-                    finally
-                    {
-                        _suppressLicenseWatcher = false;
-                    }
-
-                    RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importOk"), ToolTipIcon.Info);
-                    await EvaluateLicenseAndSyncAsync(false);
-                }
-                catch
-                {
-                    RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.importInvalid"), ToolTipIcon.Warning);
-                }
-            }
-        }
-
         private void OnCopyActivationIdClick(object sender, EventArgs e)
         {
             if (string.IsNullOrEmpty(_currentSaveUuidHash))
@@ -509,21 +380,6 @@ namespace RagnaIdleDesktop
             {
                 Clipboard.SetText(_currentSaveUuidHash);
                 RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.copied"), ToolTipIcon.Info);
-            }
-            catch
-            {
-            }
-        }
-
-        private void OnOpenProfileDirClick(object sender, EventArgs e)
-        {
-            try
-            {
-                if (!Directory.Exists(_dataDir))
-                {
-                    Directory.CreateDirectory(_dataDir);
-                }
-                Process.Start("explorer.exe", _dataDir);
             }
             catch
             {
@@ -936,7 +792,7 @@ namespace RagnaIdleDesktop
                     if (!string.Equals(_currentSaveUuidHash, hash, StringComparison.OrdinalIgnoreCase))
                     {
                         _currentSaveUuidHash = hash;
-                        await EvaluateLicenseAndSyncAsync(true);
+                        await EvaluateLicenseAndSyncAsync();
                     }
                 }
                 else if (string.Equals(type, "approval_pending", StringComparison.OrdinalIgnoreCase))
@@ -1210,16 +1066,6 @@ namespace RagnaIdleDesktop
         {
             if (disposing)
             {
-                if (_licenseWatcher != null)
-                {
-                    try
-                    {
-                        _licenseWatcher.EnableRaisingEvents = false;
-                        _licenseWatcher.Dispose();
-                    }
-                    catch { }
-                    _licenseWatcher = null;
-                }
                 if (_webView != null)
                 {
                     try

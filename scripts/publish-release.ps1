@@ -154,8 +154,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "node --check optimizer.user.js falhou apos bump."
 }
 
-Write-Host "==> Executando .\build.ps1"
-& powershell -NoProfile -ExecutionPolicy Bypass -File $buildPath
+Write-Host "==> Executando .\build.ps1 -ForceExe"
+& powershell -NoProfile -ExecutionPolicy Bypass -File $buildPath -ForceExe
 if ($LASTEXITCODE -ne 0) {
     throw "build.ps1 falhou (exit $LASTEXITCODE)."
 }

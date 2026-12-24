@@ -11,7 +11,7 @@ namespace RagnaIdleDesktop
 {
     public static class RemoteLicenseClient
     {
-        public const string DefaultBaseUrl = "https://luis-henrique-marciniuk.github.io/ragnaidle-licenses-public";
+        public const string DefaultBaseUrl = "https://raw.githubusercontent.com/Luis-Henrique-Marciniuk/ragnaidle-licenses-public/main";
         public const string LicenseSourceFileName = "license-source.txt";
         private const int RequestTimeoutSeconds = 5;
 

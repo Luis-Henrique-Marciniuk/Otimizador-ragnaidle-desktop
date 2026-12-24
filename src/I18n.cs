@@ -116,7 +116,7 @@ namespace RagnaIdleDesktop
             d["tray.minimized.body"] = "O app continua rodando na bandeja. Use 'Sair' no menu da bandeja para encerrar.";
 
             d["acct.title"] = "Gerenciar Contas — RagnaIdle Desktop";
-            d["acct.info"] = "Cada conta tem login e WebView2 isolados (%USERPROFILE%\\.ragnaidle-desktop\\profiles\\<conta>\\webview2):";
+            d["acct.info"] = "Cada conta tem sessao e WebView2 isolados (%USERPROFILE%\\.ragnaidle-desktop\\profiles\\<conta>\\webview2):";
             d["acct.open"] = "Aberta";
             d["acct.closed"] = "Fechada";
             d["acct.current"] = "(atual)";
@@ -158,24 +158,19 @@ namespace RagnaIdleDesktop
             d["upd.btn.defer"] = "Adiar (5 min)";
             d["upd.btn.updateExe"] = "Atualizar .exe";
             d["upd.exeRestarting"] = "RagnaIdleOptimizer.exe atualizado! Reiniciando...";
-            d["lic.waitingSave"] = "Otimizador bloqueado: entre no jogo para detectar seu save v3 (::guest e ignorado).";
-            d["lic.missing"] = "Otimizador bloqueado: licenca offline (license.json) nao encontrada para este perfil.";
-            d["lic.invalidJson"] = "Otimizador bloqueado: license.json invalido ou corrompido.";
-            d["lic.invalidSig"] = "Otimizador bloqueado: assinatura criptografica invalida em license.json.";
-            d["lic.expired"] = "Otimizador bloqueado: licenca offline expirada ({0}).";
-            d["lic.uuidMismatch"] = "Otimizador bloqueado: license.json pertence a outro saveUuidHash.";
-            d["lic.deviceMismatch"] = "Otimizador bloqueado: license.json vinculado a outro dispositivo.";
+            d["lic.waitingSave"] = "Otimizador bloqueado: aguardando save v3 ativo da conta (::guest e ignorado).";
+            d["lic.missing"] = "Otimizador bloqueado: licenca ativa nao encontrada para este ID. Copie o ID e clique em Revalidar apos a ativacao.";
+            d["lic.invalidJson"] = "Otimizador bloqueado: licenca em cache invalida ou corrompida.";
+            d["lic.invalidSig"] = "Otimizador bloqueado: assinatura criptografica invalida.";
+            d["lic.expired"] = "Otimizador bloqueado: licenca expirada ({0}).";
+            d["lic.uuidMismatch"] = "Otimizador bloqueado: licenca pertence a outro saveUuidHash.";
+            d["lic.deviceMismatch"] = "Otimizador bloqueado: licenca vinculada a outro dispositivo.";
             d["lic.revoked"] = "Otimizador bloqueado: esta licenca foi revogada.";
             d["lic.copyId"] = "Copiar ID para ativacao";
             d["lic.copied"] = "ID copiado (saveUuidHash)!";
             d["lic.noSaveYet"] = "Save v3 ainda nao detectado.";
             d["lic.revalidate"] = "Revalidar";
             d["lic.checking"] = "Validando licenca...";
-            d["lic.import"] = "Importar license.json";
-            d["lic.importTitle"] = "Selecionar license.json";
-            d["lic.importOk"] = "Licenca importada e validada com sucesso!";
-            d["lic.importInvalid"] = "Arquivo invalido, expirado, revogado ou de outro ID.";
-            d["lic.openProfileDir"] = "Pasta do perfil";
             return d;
         }
 
@@ -231,7 +226,7 @@ namespace RagnaIdleDesktop
             d["tray.minimized.body"] = "Still running in the system tray. Use 'Exit' in the tray menu to quit.";
 
             d["acct.title"] = "Manage Accounts — RagnaIdle Desktop";
-            d["acct.info"] = "Each account has isolated login/WebView2 (%USERPROFILE%\\.ragnaidle-desktop\\profiles\\<account>\\webview2):";
+            d["acct.info"] = "Each account has isolated session/WebView2 (%USERPROFILE%\\.ragnaidle-desktop\\profiles\\<account>\\webview2):";
             d["acct.open"] = "Open";
             d["acct.closed"] = "Closed";
             d["acct.current"] = "(current)";
@@ -273,24 +268,19 @@ namespace RagnaIdleDesktop
             d["upd.btn.defer"] = "Defer (5 min)";
             d["upd.btn.updateExe"] = "Update .exe";
             d["upd.exeRestarting"] = "RagnaIdleOptimizer.exe updated! Restarting...";
-            d["lic.waitingSave"] = "Optimizer locked: sign in to the game to detect your v3 save (::guest is ignored).";
-            d["lic.missing"] = "Optimizer locked: offline license (license.json) not found for this profile.";
-            d["lic.invalidJson"] = "Optimizer locked: invalid or corrupted license.json.";
-            d["lic.invalidSig"] = "Optimizer locked: invalid cryptographic signature in license.json.";
-            d["lic.expired"] = "Optimizer locked: offline license expired ({0}).";
-            d["lic.uuidMismatch"] = "Optimizer locked: license.json belongs to a different saveUuidHash.";
-            d["lic.deviceMismatch"] = "Optimizer locked: license.json is bound to another device.";
+            d["lic.waitingSave"] = "Optimizer locked: waiting for an active v3 account save (::guest is ignored).";
+            d["lic.missing"] = "Optimizer locked: no active license found for this ID. Copy your ID and click Revalidate after activation.";
+            d["lic.invalidJson"] = "Optimizer locked: cached license is invalid or corrupted.";
+            d["lic.invalidSig"] = "Optimizer locked: invalid cryptographic signature.";
+            d["lic.expired"] = "Optimizer locked: license expired ({0}).";
+            d["lic.uuidMismatch"] = "Optimizer locked: license belongs to a different saveUuidHash.";
+            d["lic.deviceMismatch"] = "Optimizer locked: license is bound to another device.";
             d["lic.revoked"] = "Optimizer locked: this license has been revoked.";
             d["lic.copyId"] = "Copy activation ID";
             d["lic.copied"] = "Activation ID copied (saveUuidHash)!";
             d["lic.noSaveYet"] = "v3 save not detected yet.";
             d["lic.revalidate"] = "Revalidate";
             d["lic.checking"] = "Validating license...";
-            d["lic.import"] = "Import license.json";
-            d["lic.importTitle"] = "Select license.json";
-            d["lic.importOk"] = "License imported and validated successfully!";
-            d["lic.importInvalid"] = "File is invalid, expired, revoked, or belongs to another ID.";
-            d["lic.openProfileDir"] = "Profile folder";
             return d;
         }
     }
