@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet('auto', 'patch', 'minor', 'major')]
     [string]$Bump = 'auto',
     [string]$Version = '',
@@ -138,7 +138,7 @@ if ($IncludeWorkflow) {
 }
 
 if ($DryRun) {
-    Write-Host "[DryRun] OK — publicaria $tag na branch '$branch' sem alterar arquivos."
+    Write-Host "[DryRun] OK - publicaria $tag na branch '$branch' sem alterar arquivos."
     exit 0
 }
 

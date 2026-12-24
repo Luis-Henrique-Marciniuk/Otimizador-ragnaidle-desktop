@@ -19,8 +19,8 @@ Combina shell nativo **C# (.NET Framework 4.8 + Microsoft WebView2)** gerando **
 - Ao detectar o `saveUuidHash` (SHA-256 de `<uuid>` em `idle-ragnarok-save-v3::<uuid>`, ignorando `::guest`) ou ao clicar em **"Revalidar"**, o cliente consulta via GET somente-leitura (timeout 5s, sem cookies, sem headers de auth/rastreamento):
   - `https://raw.githubusercontent.com/Luis-Henrique-Marciniuk/ragnaidle-licenses-public/main/revoked.json` (assinado em `RS256` / `RAGNAIDLE-REV-V1`, com cache local anti-rollback em `revoked-cache.json`)
   - `https://raw.githubusercontent.com/Luis-Henrique-Marciniuk/ragnaidle-licenses-public/main/<saveUuidHash>.json` (assinado em `RS256` / `RAGNAIDLE-LIC-V1`)
-- Cache local usado apenas como resiliência/fallback quando offline ou em falha/404, sempre validado contra `revoked.json`.
-- Quando bloqueado/expirado/revogado: o **jogo permanece 100% aberto e jogável**, apenas o painel do otimizador é bloqueado, exibindo somente **"Copiar ID para ativação"** (`saveUuidHash`) e **"Revalidar"** (PT-BR / EN).
+- Cache local usado apenas como resiliência/fallback **somente em falha de rede/offline/5xx**, sempre validado contra assinatura `RS256` (`EmbeddedPublicKeyXml`), `expiresAt`, `saveUuidHash` e ausência em `revoked.json`. Qualquer resposta HTTP 404 ou arquivo local inválido/corrompido/de outra chave/revogado é automaticamente purgado e falha fechado (zero override local de URL, zero fluxo manual de licença, zero flags de bypass).
+- O `optimizer.user.js` exige um nonce criptográfico de sessão emitido exclusivamente pelo shell C# após validação no Fluxo B; em estado bloqueado, executa teardown completo (DOM, estilos, timers, listeners e `__rioDebug`), mantendo o **jogo 100% aberto e jogável** e exibindo somente **"Copiar ID para ativação"** (`saveUuidHash`) e **"Revalidar"** (PT-BR / EN).
 
 ## Simulações Detalhadas (Antes → Depois) e Fila de Aprovação
 

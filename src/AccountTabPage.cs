@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -47,10 +48,10 @@ namespace RagnaIdleDesktop
         private string _lastLoadedScriptSha;
         private string _lastLoadedScriptVersion;
         private string _currentSaveUuidHash;
+        private string _sessionAuthNonce;
         private LicenseValidationResult _licenseResult;
         private string _lang;
         private bool _initialized;
-        private bool _optimizerInjected;
         private bool _assistantModeOn;
         private bool _approvalRunning;
         private int _pendingCount;
@@ -80,7 +81,9 @@ namespace RagnaIdleDesktop
             _lastLoadedScriptSha = string.Empty;
             _lastLoadedScriptVersion = string.Empty;
             _currentSaveUuidHash = string.Empty;
+            _sessionAuthNonce = string.Empty;
             _pendingSummary = string.Empty;
+            LicenseValidator.PurgeInvalidResidualFiles(_profileName);
             _licenseResult = LicenseValidator.ValidateProfileLicense(_profileName, string.Empty);
 
             Dock = DockStyle.Fill;
@@ -210,6 +213,7 @@ namespace RagnaIdleDesktop
             try
             {
                 ProfileManager.EnsureProfileSaved(_profileName);
+                LicenseValidator.PurgeInvalidResidualFiles(_profileName);
                 if (!Directory.Exists(_dataDir))
                 {
                     Directory.CreateDirectory(_dataDir);
@@ -287,12 +291,9 @@ namespace RagnaIdleDesktop
 
                 if (!res.IsValid)
                 {
+                    _sessionAuthNonce = string.Empty;
                     RemoveRegisteredOptimizerScript();
-                    if (_optimizerInjected)
-                    {
-                        _optimizerInjected = false;
-                        await TeardownOptimizerInPageAsync();
-                    }
+                    await TeardownOptimizerInPageAsync();
                     _pendingCount = 0;
                     _pendingSummary = string.Empty;
                     RaiseStateChanged();
@@ -399,13 +400,15 @@ namespace RagnaIdleDesktop
             UpdateLicenseBannerUi();
             if (!lic.IsValid)
             {
+                _sessionAuthNonce = string.Empty;
                 RemoveRegisteredOptimizerScript();
-                if (_optimizerInjected)
-                {
-                    _optimizerInjected = false;
-                    await TeardownOptimizerInPageAsync();
-                }
+                await TeardownOptimizerInPageAsync();
                 return;
+            }
+
+            if (string.IsNullOrEmpty(_sessionAuthNonce))
+            {
+                _sessionAuthNonce = GenerateSessionAuthNonce();
             }
 
             string rawScript = await RegisterOptimizerScriptAsync(appDir);
@@ -420,9 +423,8 @@ namespace RagnaIdleDesktop
                 return;
             }
 
-            string liveReloadCode = BuildHotReloadScript(rawScript, _profileName, _lang, _lastLoadedScriptVersion, ProfileConfigStore.LoadConfigJson(_profileName));
+            string liveReloadCode = BuildHotReloadScript(rawScript, _profileName, _lang, _lastLoadedScriptVersion, ProfileConfigStore.LoadConfigJson(_profileName), _sessionAuthNonce);
             await _webView.CoreWebView2.ExecuteScriptAsync(liveReloadCode);
-            _optimizerInjected = true;
 
             string envelope = "{\"source\":\"rio_host\",\"type\":\"hot_reload_applied\",\"version\":"
                 + _json.Serialize(_lastLoadedScriptVersion ?? string.Empty)
@@ -438,18 +440,16 @@ namespace RagnaIdleDesktop
                 return;
             }
 
-            LicenseValidationResult lic = LicenseValidator.ValidateProfileLicense(_profileName, _currentSaveUuidHash);
-            _licenseResult = lic;
+            // Fail-closed: never pre-inject optimizer on reload; save_identity probe re-runs Fluxo B.
+            _sessionAuthNonce = string.Empty;
+            RemoveRegisteredOptimizerScript();
+            await TeardownOptimizerInPageAsync();
+            _pendingCount = 0;
+            _pendingSummary = string.Empty;
+            _currentSaveUuidHash = string.Empty;
+            _licenseResult = LicenseValidator.ValidateProfileLicense(_profileName, string.Empty);
             UpdateLicenseBannerUi();
-            if (lic.IsValid)
-            {
-                await RegisterOptimizerScriptAsync(appDir);
-            }
-            else
-            {
-                RemoveRegisteredOptimizerScript();
-                _optimizerInjected = false;
-            }
+            RaiseStateChanged();
             _webView.CoreWebView2.Reload();
         }
 
@@ -530,6 +530,21 @@ namespace RagnaIdleDesktop
             }
         }
 
+        private static string GenerateSessionAuthNonce()
+        {
+            byte[] buf = new byte[32];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buf);
+            }
+            StringBuilder sb = new StringBuilder(buf.Length * 2);
+            for (int i = 0; i < buf.Length; i++)
+            {
+                sb.Append(buf[i].ToString("x2"));
+            }
+            return sb.ToString();
+        }
+
         private async Task TeardownOptimizerInPageAsync()
         {
             if (_webView == null || _webView.CoreWebView2 == null)
@@ -539,7 +554,7 @@ namespace RagnaIdleDesktop
             try
             {
                 await _webView.CoreWebView2.ExecuteScriptAsync(
-                    "(function(){try{if(typeof window.__rioHotReloadTeardown==='function'){window.__rioHotReloadTeardown('license_blocked');}window.__rioInjected=false;}catch(_){}})();");
+                    "(function(){try{if(typeof window.__rioHotReloadTeardown==='function'){window.__rioHotReloadTeardown('license_blocked');}var r=document.getElementById('rio-root');if(r)r.remove();var s=document.getElementById('rio-style');if(s)s.remove();try{delete window.__rioHostAuthorized;}catch(_){window.__rioHostAuthorized='';}try{delete window.__rioDebug;}catch(_){window.__rioDebug=undefined;}window.__rioInjected=false;}catch(_){}})();");
             }
             catch
             {
@@ -669,17 +684,18 @@ namespace RagnaIdleDesktop
             }
 
             string configJson = ProfileConfigStore.LoadConfigJson(_profileName);
-            string wrappedScript = BuildInjectedScript(rawScript, _profileName, _lang, configJson);
+            string wrappedScript = BuildInjectedScript(rawScript, _profileName, _lang, configJson, _sessionAuthNonce);
             _registeredScriptId = await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(wrappedScript);
             return rawScript;
         }
 
-        private static string BuildInjectedScript(string rawScript, string profileName, string lang, string configJson)
+        private static string BuildInjectedScript(string rawScript, string profileName, string lang, string configJson, string authNonce)
         {
             string safeProfile = EscapeJsSingleQuoted(profileName ?? "default");
             string safeLang = I18n.Normalize(lang);
             string safeCfgJson = string.IsNullOrEmpty(configJson) ? "{}" : configJson;
-            StringBuilder sb = new StringBuilder(rawScript.Length + safeCfgJson.Length + 1024);
+            string safeNonce = EscapeJsSingleQuoted(authNonce ?? string.Empty);
+            StringBuilder sb = new StringBuilder(rawScript.Length + safeCfgJson.Length + 1120);
             sb.AppendLine("(function () {");
             sb.AppendLine("  try {");
             sb.AppendLine("    if (window.top !== window.self) return;");
@@ -687,6 +703,7 @@ namespace RagnaIdleDesktop
             sb.AppendLine("    window.__rioProfile = '" + safeProfile + "';");
             sb.AppendLine("    window.__rioLang = '" + safeLang + "';");
             sb.AppendLine("    window.__rioProfileConfig = " + safeCfgJson + ";");
+            sb.AppendLine("    window.__rioHostAuthorized = '" + safeNonce + "';");
             sb.AppendLine("    if (window.__rioInjected) return;");
             sb.AppendLine("    window.__rioInjected = true;");
             sb.AppendLine("    var reportError = function (err) {");
@@ -712,13 +729,14 @@ namespace RagnaIdleDesktop
             return sb.ToString();
         }
 
-        private static string BuildHotReloadScript(string rawScript, string profileName, string lang, string version, string configJson)
+        private static string BuildHotReloadScript(string rawScript, string profileName, string lang, string version, string configJson, string authNonce)
         {
             string safeProfile = EscapeJsSingleQuoted(profileName ?? "default");
             string safeLang = I18n.Normalize(lang);
             string safeVersion = EscapeJsSingleQuoted(version ?? string.Empty);
             string safeCfgJson = string.IsNullOrEmpty(configJson) ? "{}" : configJson;
-            StringBuilder sb = new StringBuilder(rawScript.Length + safeCfgJson.Length + 1120);
+            string safeNonce = EscapeJsSingleQuoted(authNonce ?? string.Empty);
+            StringBuilder sb = new StringBuilder(rawScript.Length + safeCfgJson.Length + 1220);
             sb.AppendLine("(function () {");
             sb.AppendLine("  try {");
             sb.AppendLine("    if (window.top !== window.self) return 'skip_iframe';");
@@ -730,6 +748,7 @@ namespace RagnaIdleDesktop
             sb.AppendLine("    window.__rioProfile = '" + safeProfile + "';");
             sb.AppendLine("    window.__rioLang = '" + safeLang + "';");
             sb.AppendLine("    window.__rioProfileConfig = " + safeCfgJson + ";");
+            sb.AppendLine("    window.__rioHostAuthorized = '" + safeNonce + "';");
             sb.AppendLine("    window.__rioHotReloadCount = (window.__rioHotReloadCount || 0) + 1;");
             sb.AppendLine("    window.__rioInjected = true;");
             sb.AppendLine(rawScript);
@@ -794,8 +813,16 @@ namespace RagnaIdleDesktop
                         _currentSaveUuidHash = hash;
                         await EvaluateLicenseAndSyncAsync();
                     }
+                    return;
                 }
-                else if (string.Equals(type, "approval_pending", StringComparison.OrdinalIgnoreCase))
+
+                // Fail-closed IPC gate: ignore all optimizer messages while unlicensed/revoked.
+                if (!IsLicenseValid)
+                {
+                    return;
+                }
+
+                if (string.Equals(type, "approval_pending", StringComparison.OrdinalIgnoreCase))
                 {
                     HandleApprovalPending(msg);
                 }

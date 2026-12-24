@@ -55,6 +55,19 @@ namespace RagnaIdleDesktop
         private static readonly Regex Sha256HexRegex =
             new Regex("^[0-9a-fA-F]{64}$", RegexOptions.Compiled);
 
+        private static readonly HashSet<string> AllowedLicenseKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "schemaVersion",
+            "licenseId",
+            "issuedAt",
+            "expiresAt",
+            "saveUuidHash",
+            "deviceHash",
+            "tier",
+            "alg",
+            "signature"
+        };
+
         private static readonly HashSet<string> AllowedRevokedRootKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "schemaVersion",
@@ -322,9 +335,9 @@ namespace RagnaIdleDesktop
 
         public static List<RevokedEntry> LoadCachedRevokedList(string profile)
         {
+            string path = GetRevokedCacheFilePath(profile);
             try
             {
-                string path = GetRevokedCacheFilePath(profile);
                 if (!File.Exists(path))
                 {
                     return new List<RevokedEntry>();
@@ -335,11 +348,124 @@ namespace RagnaIdleDesktop
                 {
                     return res.Entries;
                 }
+                TryDeleteFile(path);
+            }
+            catch
+            {
+                TryDeleteFile(path);
+            }
+            return new List<RevokedEntry>();
+        }
+
+        public static void DeleteLocalLicense(string profile)
+        {
+            TryDeleteFile(GetLicenseFilePath(profile));
+        }
+
+        public static void PurgeInvalidResidualFiles(string profile)
+        {
+            string revPath = GetRevokedCacheFilePath(profile);
+            List<RevokedEntry> validRevoked = new List<RevokedEntry>();
+            if (File.Exists(revPath))
+            {
+                try
+                {
+                    string rawRev = File.ReadAllText(revPath, Encoding.UTF8);
+                    RevokedListResult revRes = ValidateRevokedJson(rawRev, EmbeddedPublicKeyXml);
+                    if (revRes.IsValid && revRes.Entries != null)
+                    {
+                        validRevoked = revRes.Entries;
+                    }
+                    else
+                    {
+                        TryDeleteFile(revPath);
+                    }
+                }
+                catch
+                {
+                    TryDeleteFile(revPath);
+                }
+            }
+
+            string licPath = GetLicenseFilePath(profile);
+            if (File.Exists(licPath))
+            {
+                try
+                {
+                    string rawLic = File.ReadAllText(licPath, Encoding.UTF8);
+                    Dictionary<string, object> root = DeserializeStrict(rawLic);
+                    if (root == null || !AreLicenseKeysAllowed(root))
+                    {
+                        TryDeleteFile(licPath);
+                        return;
+                    }
+                    string alg = ReadString(root, "alg");
+                    string licId = ReadString(root, "licenseId");
+                    string issuedAt = ReadString(root, "issuedAt");
+                    string expiresAt = ReadString(root, "expiresAt");
+                    string saveHash = ReadString(root, "saveUuidHash").ToLowerInvariant();
+                    string devHash = ReadString(root, "deviceHash").ToLowerInvariant();
+                    string tier = ReadString(root, "tier");
+                    string sig = ReadString(root, "signature");
+                    if (!string.Equals(alg, RequiredAlg, StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrEmpty(licId) ||
+                        string.IsNullOrEmpty(expiresAt) ||
+                        string.IsNullOrEmpty(sig) ||
+                        !Sha256HexRegex.IsMatch(saveHash))
+                    {
+                        TryDeleteFile(licPath);
+                        return;
+                    }
+                    string payload = BuildCanonicalPayload(licId, issuedAt, expiresAt, saveHash, devHash, tier);
+                    if (!VerifyRsaSha256(payload, sig, EmbeddedPublicKeyXml) || IsLicenseRevoked(licId, saveHash, validRevoked))
+                    {
+                        TryDeleteFile(licPath);
+                    }
+                }
+                catch
+                {
+                    TryDeleteFile(licPath);
+                }
+            }
+        }
+
+        public static LicenseValidationResult CreateBlockedResult(string statusCode, string saveUuidHash, string deviceHash)
+        {
+            return CreateResult(false, statusCode, saveUuidHash, deviceHash, string.Empty, string.Empty, string.Empty);
+        }
+
+        private static bool AreLicenseKeysAllowed(Dictionary<string, object> root)
+        {
+            foreach (string k in root.Keys)
+            {
+                if (!AllowedLicenseKeys.Contains(k))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static Dictionary<string, object> DeserializeStrict(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson)) return null;
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = 64 * 1024;
+            return serializer.Deserialize<Dictionary<string, object>>(rawJson);
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
             }
             catch
             {
             }
-            return new List<RevokedEntry>();
         }
 
         public static bool SaveCachedRevokedList(string profile, string rawJson)
@@ -437,7 +563,12 @@ namespace RagnaIdleDesktop
                 return CreateResult(false, "invalid_json", cleanSaveHash, deviceHash, string.Empty, string.Empty, string.Empty);
             }
 
-            return ValidateLicenseJson(rawJson, cleanSaveHash, deviceHash, EmbeddedPublicKeyXml, revokedEntries);
+            LicenseValidationResult res = ValidateLicenseJson(rawJson, cleanSaveHash, deviceHash, EmbeddedPublicKeyXml, revokedEntries);
+            if (!res.IsValid && (res.StatusCode == "invalid_json" || res.StatusCode == "invalid_signature" || res.StatusCode == "revoked"))
+            {
+                TryDeleteFile(licensePath);
+            }
+            return res;
         }
 
         public static LicenseValidationResult ValidateLicenseJson(
@@ -477,6 +608,11 @@ namespace RagnaIdleDesktop
             }
 
             if (root == null)
+            {
+                return CreateResult(false, "invalid_json", cleanSaveHash, cleanDeviceHash, string.Empty, string.Empty, string.Empty);
+            }
+
+            if (!AreLicenseKeysAllowed(root))
             {
                 return CreateResult(false, "invalid_json", cleanSaveHash, cleanDeviceHash, string.Empty, string.Empty, string.Empty);
             }

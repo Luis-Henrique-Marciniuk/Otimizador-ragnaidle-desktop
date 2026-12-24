@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.2
+// @version      0.1.3
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -15,8 +15,25 @@
     try { window.__rioHotReloadTeardown('reinit'); } catch (_) { /* ignore */ }
   }
 
+  // Fail-closed C# shell authorization guard: optimizer NEVER initializes without a valid
+  // per-session 64-hex nonce injected exclusively by the C# host after Fluxo B RS256 verification.
+  const __rioAuthNonce = typeof window.__rioHostAuthorized === 'string' ? window.__rioHostAuthorized : '';
+  try { delete window.__rioHostAuthorized; } catch (_) { window.__rioHostAuthorized = ''; }
+  const __rioHasWebViewBridge = !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+  if (!/^[0-9a-f]{64}$/i.test(__rioAuthNonce) || !__rioHasWebViewBridge) {
+    try {
+      const oldRoot = document.getElementById('rio-root');
+      if (oldRoot) oldRoot.remove();
+      const oldStyle = document.getElementById('rio-style');
+      if (oldStyle) oldStyle.remove();
+      delete window.__rioDebug;
+    } catch (_) { /* ignore */ }
+    window.__rioInjected = false;
+    return;
+  }
+
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.2';
+  const VERSION = '0.1.3';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -3773,10 +3790,19 @@
       try { CLEANUP_FNS[i](); } catch (_) { /* ignore */ }
     }
     CLEANUP_FNS.length = 0;
+    STATE.queue = [];
+    STATE.save = null;
+    STATE.lastPlan = null;
+    STATE.lastSimulation = null;
+    STATE.lastQuartets = null;
+    try { quartetCache.clear(); } catch (_) { /* ignore */ }
+    try { INVENTORY_INDEX.map.clear(); } catch (_) { /* ignore */ }
     const el = document.getElementById(ROOT_ID);
     if (el) el.remove();
     const st = document.getElementById(STYLE_ID);
     if (st) st.remove();
+    try { delete window.__rioHostAuthorized; } catch (_) { window.__rioHostAuthorized = ''; }
+    try { delete window.__rioDebug; } catch (_) { window.__rioDebug = undefined; }
     window.__rioInjected = false;
   }
 
