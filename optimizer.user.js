@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.12
+// @version      1.0.0
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.12';
+  const VERSION = '1.0.0';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -55,6 +55,7 @@
     actionHistory: 'rio.actionHistory',
     combatTelemetryPrefix: 'rio.combatTelemetry::',
     dailyRotationPrefix: 'rio.dailyRotation::',
+    saveBackupPrefix: 'rio.lastSaveBackup::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
 
@@ -1267,6 +1268,8 @@
       updatedAt: new Date().toISOString(),
       lang: 'pt-BR',
       autoUpdate: true,
+      allowAutoApply: false,
+      manualChecklistMode: false,
       preset: BALANCE_CONFIG.defaultPreset,
       mode: BALANCE_CONFIG.defaultMode,
       target: '1',
@@ -1375,6 +1378,343 @@
     }
     scheduleRender();
     return norm;
+  }
+
+  function getAllowAutoApply() {
+    return PROFILE_CONFIG.allowAutoApply === true;
+  }
+
+  function getManualChecklistMode() {
+    return PROFILE_CONFIG.manualChecklistMode === true;
+  }
+
+  function isAutoApplyActive() {
+    return getAllowAutoApply() && !getManualChecklistMode();
+  }
+
+  function setAllowAutoApply(enabled) {
+    const flag = !!enabled;
+    const patch = { allowAutoApply: flag };
+    if (flag) patch.manualChecklistMode = false;
+    patchProfileConfig(patch);
+    showToast(
+      flag
+        ? L('Auto-equipar / aplicar ativado (executa apenas ao clicar em aprovar/aplicar).', 'Auto-equip / apply enabled (runs only when you click approve/apply).')
+        : L('Auto-equipar / aplicar desativado.', 'Auto-equip / apply disabled.'),
+      flag ? 'ok' : 'warn'
+    );
+    scheduleRender();
+    return flag;
+  }
+
+  function setManualChecklistMode(enabled) {
+    const flag = !!enabled;
+    const patch = { manualChecklistMode: flag };
+    if (flag) patch.allowAutoApply = false;
+    patchProfileConfig(patch);
+    showToast(
+      flag
+        ? L('Modo manual (checklist) ativado — nada sera aplicado automaticamente.', 'Manual checklist mode enabled — nothing will be applied automatically.')
+        : L('Modo manual (checklist) desativado.', 'Manual checklist mode disabled.'),
+      flag ? 'warn' : 'ok'
+    );
+    scheduleRender();
+    return flag;
+  }
+
+  function getSaveBackupStorageKey() {
+    return `${STORAGE_KEYS.saveBackupPrefix}${getProfileId()}`;
+  }
+
+  function getActionAutoApplySupport(action, saveOpt, invMapOpt) {
+    const save = saveOpt || STATE.save;
+    const invMap = invMapOpt || INVENTORY_INDEX.map;
+    if (hasLiveGameBridge()) {
+      return { supported: true, channel: 'bridge', reasonPt: 'Bridge ao vivo', reasonEn: 'Live bridge' };
+    }
+    if (!save || !STATE.saveKey || !STATE.saveKey.startsWith(SAVE_PREFIX) || STATE.saveKey.endsWith('::guest')) {
+      return { supported: false, channel: 'manual_only', reasonPt: 'Sem save v3 valido', reasonEn: 'No valid v3 save' };
+    }
+    const cat = String((action && action.category) || 'equip');
+    const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+    const hero = heroes[action && action.heroIndex];
+    if (cat === 'characters') {
+      return { supported: true, channel: 'save_v3', reasonPt: 'Formacao no save v3', reasonEn: 'Party in save v3' };
+    }
+    if (cat === 'equip') {
+      if (!hero || !isHeroCreated(hero)) {
+        return { supported: false, channel: 'manual_only', reasonPt: 'Heroi indisponivel', reasonEn: 'Hero unavailable' };
+      }
+      return { supported: true, channel: 'save_v3', reasonPt: 'Equip no save v3', reasonEn: 'Equip in save v3' };
+    }
+    if (cat === 'gems') {
+      const cur = hero ? resolveEquipEntry(hero, action.slotKey, invMap).item : null;
+      const hasSocket = !!(cur && (Array.isArray(cur.gems) || num(cur.gemSlots !== undefined ? cur.gemSlots : cur.sockets, 0) > 0));
+      return hasSocket
+        ? { supported: true, channel: 'save_v3', reasonPt: 'Gema no save v3', reasonEn: 'Gem in save v3' }
+        : { supported: false, channel: 'manual_only', reasonPt: 'Slot de gema ausente no save', reasonEn: 'Gem socket missing in save' };
+    }
+    if (cat === 'cards') {
+      const cur = hero ? resolveEquipEntry(hero, action.slotKey, invMap).item : null;
+      const hasSocket = !!(cur && (Array.isArray(cur.cards) || num(cur.cardSlots !== undefined ? cur.cardSlots : cur.slots, 0) > 0));
+      return hasSocket
+        ? { supported: true, channel: 'save_v3', reasonPt: 'Carta no save v3', reasonEn: 'Card in save v3' }
+        : { supported: false, channel: 'manual_only', reasonPt: 'Slot de carta ausente no save', reasonEn: 'Card socket missing in save' };
+    }
+    if (cat === 'stats') {
+      const freePts = hero ? num(hero.statPoints !== undefined ? hero.statPoints : (hero.attributePoints !== undefined ? hero.attributePoints : (hero.freeStats !== undefined ? hero.freeStats : (hero.stats && hero.stats.unspent))), 0) : 0;
+      return freePts > 0
+        ? { supported: true, channel: 'save_v3', reasonPt: `${freePts} pts livres no save v3`, reasonEn: `${freePts} free pts in save v3` }
+        : { supported: false, channel: 'manual_only', reasonPt: 'Exige respec manual no jogo', reasonEn: 'Requires manual respec in game' };
+    }
+    if (cat === 'skills') {
+      const freeSk = hero ? num(hero.skillPoints !== undefined ? hero.skillPoints : (hero.unspentSkillPoints !== undefined ? hero.unspentSkillPoints : (hero.loadout && hero.loadout.unspentPoints)), 0) : 0;
+      const hasLo = !!(hero && isPlainObject(hero.loadout));
+      const hasSkMap = !!(hero && isPlainObject(hero.skills) && Object.keys(hero.skills).length > 0);
+      return (hasLo || (freeSk > 0 && hasSkMap))
+        ? { supported: true, channel: 'save_v3', reasonPt: 'Skills/loadout no save v3', reasonEn: 'Skills/loadout in save v3' }
+        : { supported: false, channel: 'manual_only', reasonPt: 'Arvore de skills exige ajuste manual', reasonEn: 'Skill tree requires manual change' };
+    }
+    return { supported: false, channel: 'manual_only', reasonPt: 'Sem mutacao segura', reasonEn: 'No safe mutation' };
+  }
+
+  function findItemInSaveClone(saveClone, uid) {
+    if (!uid || !saveClone) return null;
+    const sUid = String(uid);
+    const inv = saveClone.inventory;
+    const scanArr = (arr) => {
+      if (!Array.isArray(arr)) return null;
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        if (it && typeof it === 'object' && String(it.uid || it.id || '') === sUid) return it;
+      }
+      return null;
+    };
+    const scanObj = (obj) => {
+      if (!isPlainObject(obj)) return null;
+      if (isPlainObject(obj[sUid])) return obj[sUid];
+      const ks = Object.keys(obj);
+      for (let i = 0; i < ks.length; i++) {
+        const it = obj[ks[i]];
+        if (it && typeof it === 'object' && String(it.uid || it.id || '') === sUid) return it;
+      }
+      return null;
+    };
+    if (Array.isArray(inv)) {
+      const f = scanArr(inv); if (f) return f;
+    } else if (isPlainObject(inv)) {
+      const f = scanObj(inv) || scanArr(inv.items) || scanArr(inv.equip) || scanArr(inv.equipment) || scanArr(inv.gear) || scanArr(inv.bag) || scanArr(inv.gems) || scanArr(inv.cards);
+      if (f) return f;
+    }
+    return scanArr(saveClone.gems) || scanArr(saveClone.cards) || scanArr(saveClone.bag) || scanArr(saveClone.items);
+  }
+
+  function applyActionToSaveV3Clone(saveClone, action, invMap, minRefine) {
+    if (!saveClone || typeof saveClone !== 'object') {
+      return { executed: false, reason: 'invalid_save_clone' };
+    }
+    const cat = String((action && action.category) || 'equip');
+    const heroes = Array.isArray(saveClone.heroes) ? saveClone.heroes : [];
+
+    if (cat === 'characters') {
+      const targetNames = Array.isArray(action.toPartyNames) ? action.toPartyNames.slice(0, PARTY_SIZE) : [];
+      if (!targetNames.length) return { executed: false, reason: 'empty_target_party' };
+      const pickedIndices = [];
+      const pickedIds = [];
+      for (let i = 0; i < targetNames.length; i++) {
+        const idx = heroes.findIndex((h, hi) => h && isHeroCreated(h) && String(h.name || h.job || `Hero #${hi + 1}`) === String(targetNames[i]) && pickedIndices.indexOf(hi) < 0);
+        if (idx >= 0) {
+          pickedIndices.push(idx);
+          pickedIds.push(getHeroId(heroes[idx], idx));
+        }
+      }
+      if (!pickedIndices.length) return { executed: false, reason: 'party_heroes_not_found' };
+      if (Array.isArray(saveClone.party) && saveClone.party.length > 0 && typeof saveClone.party[0] === 'number') {
+        saveClone.party = pickedIndices;
+      } else {
+        saveClone.party = pickedIds;
+      }
+      for (let hi = 0; hi < heroes.length; hi++) {
+        if (!heroes[hi] || typeof heroes[hi] !== 'object') continue;
+        const active = pickedIndices.indexOf(hi) >= 0;
+        if (Object.prototype.hasOwnProperty.call(heroes[hi], 'inParty')) heroes[hi].inParty = active;
+        if (Object.prototype.hasOwnProperty.call(heroes[hi], 'active')) heroes[hi].active = active;
+      }
+      return { executed: true, reason: 'save_v3_party_ok', channel: 'save_v3' };
+    }
+
+    const hero = heroes[action.heroIndex];
+    if (!hero || !isHeroCreated(hero)) return { executed: false, reason: 'hero_unavailable' };
+
+    if (cat === 'equip') {
+      if (!isPlainObject(hero.equip)) hero.equip = {};
+      const slotsToApply = action.kind === 'acc_pair'
+        ? [{ slot: 'acc1', from: action.fromUid, to: action.toUid }, { slot: 'acc2', from: action.fromUid2, to: action.toUid2 }]
+        : [{ slot: action.slotKey, from: action.fromUid, to: action.toUid }];
+      for (let k = 0; k < slotsToApply.length; k++) {
+        const sc = slotsToApply[k];
+        if (!sc.to) return { executed: false, reason: 'missing_target_uid' };
+        const existingCur = resolveEquipEntry(hero, sc.slot, invMap);
+        if (existingCur.item && !classifyItemSafety(existingCur.item, minRefine).eligible) {
+          return { executed: false, reason: 'equipped_veto' };
+        }
+        // Locate target item in clone inventory or benched heroes
+        let candItem = findItemInSaveClone(saveClone, sc.to);
+        let removedFromBench = null;
+        for (let bh = 0; bh < heroes.length; bh++) {
+          const bHero = heroes[bh];
+          if (!bHero || !isPlainObject(bHero.equip)) continue;
+          const bKeys = Object.keys(bHero.equip);
+          for (let bi = 0; bi < bKeys.length; bi++) {
+            const bk = bKeys[bi];
+            const val = bHero.equip[bk];
+            const vUid = (val && typeof val === 'object') ? String(val.uid || val.id || '') : (val !== null && val !== undefined ? String(val) : '');
+            if (vUid === String(sc.to)) {
+              if (!candItem) candItem = (val && typeof val === 'object') ? val : null;
+              removedFromBench = { bHero, bk };
+            }
+          }
+        }
+        if (!candItem && invMap.get(sc.to)) candItem = JSON.parse(JSON.stringify(invMap.get(sc.to).item));
+        if (!candItem) return { executed: false, reason: 'cand_missing' };
+        if (!classifyItemSafety(candItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
+        if (removedFromBench) {
+          removedFromBench.bHero.equip[removedFromBench.bk] = null;
+        }
+        const nativeKey = existingCur.nativeKey || sc.slot;
+        const prevRaw = hero.equip[nativeKey];
+        const useUidString = (typeof prevRaw === 'string' || typeof prevRaw === 'number')
+          || (prevRaw == null && Object.keys(hero.equip).some((ek) => typeof hero.equip[ek] === 'string'));
+        if (prevRaw && typeof prevRaw === 'object' && prevRaw.uid) {
+          const prevInv = findItemInSaveClone(saveClone, prevRaw.uid);
+          if (prevInv && Object.prototype.hasOwnProperty.call(prevInv, 'equipped')) prevInv.equipped = false;
+        }
+        hero.equip[nativeKey] = useUidString ? String(sc.to) : candItem;
+        if (candItem && typeof candItem === 'object' && Object.prototype.hasOwnProperty.call(candItem, 'equipped')) {
+          candItem.equipped = true;
+        }
+      }
+      return { executed: true, reason: 'save_v3_equip_ok', channel: 'save_v3' };
+    }
+
+    if (cat === 'gems') {
+      const cur = resolveEquipEntry(hero, action.slotKey, invMap);
+      const eqRaw = isPlainObject(hero.equip) ? hero.equip[cur.nativeKey || action.slotKey] : null;
+      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : null;
+      if (!targetEq) return { executed: false, reason: 'manual_gem_socket_missing' };
+      const hasSocket = Array.isArray(targetEq.gems) || num(targetEq.gemSlots !== undefined ? targetEq.gemSlots : targetEq.sockets, 0) > 0;
+      if (!hasSocket) return { executed: false, reason: 'manual_gem_socket_missing' };
+      if (!classifyItemSafety(targetEq, minRefine).eligible) return { executed: false, reason: 'equipped_veto' };
+      const gemItem = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && JSON.parse(JSON.stringify(invMap.get(action.toUid).item)));
+      if (!gemItem) return { executed: false, reason: 'gem_missing' };
+      if (!classifyItemSafety(gemItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
+      if (!Array.isArray(targetEq.gems)) targetEq.gems = [];
+      const useStr = targetEq.gems.length > 0 && typeof targetEq.gems[0] === 'string';
+      targetEq.gems[0] = useStr ? String(action.toUid) : gemItem;
+      if (Object.prototype.hasOwnProperty.call(gemItem, 'equipped')) gemItem.equipped = true;
+      return { executed: true, reason: 'save_v3_gem_ok', channel: 'save_v3' };
+    }
+
+    if (cat === 'cards') {
+      const cur = resolveEquipEntry(hero, action.slotKey, invMap);
+      const eqRaw = isPlainObject(hero.equip) ? hero.equip[cur.nativeKey || action.slotKey] : null;
+      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : null;
+      if (!targetEq) return { executed: false, reason: 'manual_card_socket_missing' };
+      const hasSocket = Array.isArray(targetEq.cards) || num(targetEq.cardSlots !== undefined ? targetEq.cardSlots : targetEq.slots, 0) > 0;
+      if (!hasSocket) return { executed: false, reason: 'manual_card_socket_missing' };
+      if (!classifyItemSafety(targetEq, minRefine).eligible) return { executed: false, reason: 'equipped_veto' };
+      const cardItem = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && JSON.parse(JSON.stringify(invMap.get(action.toUid).item)));
+      if (!cardItem) return { executed: false, reason: 'card_missing' };
+      if (!classifyItemSafety(cardItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
+      if (!Array.isArray(targetEq.cards)) targetEq.cards = [];
+      const emptyIdx = targetEq.cards.findIndex((c) => !c);
+      const slotIdx = emptyIdx >= 0 ? emptyIdx : 0;
+      const useStr = targetEq.cards.some((c) => typeof c === 'string');
+      targetEq.cards[slotIdx] = useStr ? getItemDefId(cardItem) || String(action.toUid) : cardItem;
+      if (Object.prototype.hasOwnProperty.call(cardItem, 'equipped')) cardItem.equipped = true;
+      return { executed: true, reason: 'save_v3_card_ok', channel: 'save_v3' };
+    }
+
+    if (cat === 'stats') {
+      const statField = Object.prototype.hasOwnProperty.call(hero, 'statPoints') ? 'statPoints'
+        : (Object.prototype.hasOwnProperty.call(hero, 'attributePoints') ? 'attributePoints'
+          : (Object.prototype.hasOwnProperty.call(hero, 'freeStats') ? 'freeStats' : ''));
+      const freePts = statField ? num(hero[statField], 0) : (isPlainObject(hero.stats) ? num(hero.stats.unspent, 0) : 0);
+      if (freePts <= 0) return { executed: false, reason: 'manual_respec_required' };
+      const role = normalizeRole(resolveEffectiveHeroRole(hero, action.heroIndex));
+      const targetStat = role === 'tank' ? 'vit' : (role === 'support' ? 'int' : 'str');
+      if (!isPlainObject(hero.stats)) hero.stats = {};
+      const curVal = num(hero.stats[targetStat], 0);
+      const addPts = Math.min(freePts, Math.max(1, 130 - curVal));
+      hero.stats[targetStat] = curVal + addPts;
+      if (Array.isArray(hero.s) && hero.s.length >= 6) {
+        const idxMap = { str: 0, agi: 1, vit: 2, int: 3, dex: 4, luk: 5 };
+        hero.s[idxMap[targetStat]] = Math.min(130, num(hero.s[idxMap[targetStat]], 0) + addPts);
+      }
+      if (statField) hero[statField] = freePts - addPts;
+      else hero.stats.unspent = freePts - addPts;
+      return { executed: true, reason: 'save_v3_stats_ok', channel: 'save_v3' };
+    }
+
+    if (cat === 'skills') {
+      const desiredMatch = String(action.toLabel || '').match(/^([a-z]+)/i);
+      const desiredBranch = desiredMatch ? desiredMatch[1].toLowerCase() : '';
+      let applied = false;
+      if (isPlainObject(hero.loadout) && desiredBranch && ['defense', 'support', 'burst', 'farm', 'sustained'].indexOf(desiredBranch) >= 0) {
+        hero.loadout.branch = desiredBranch;
+        applied = true;
+      }
+      const skField = Object.prototype.hasOwnProperty.call(hero, 'skillPoints') ? 'skillPoints'
+        : (Object.prototype.hasOwnProperty.call(hero, 'unspentSkillPoints') ? 'unspentSkillPoints' : '');
+      let freeSk = skField ? num(hero[skField], 0) : 0;
+      if (freeSk > 0 && isPlainObject(hero.skills)) {
+        const skKeys = Object.keys(hero.skills);
+        for (let i = 0; i < skKeys.length && freeSk > 0; i++) {
+          const sk = skKeys[i];
+          const curLv = num(hero.skills[sk], 0);
+          if (typeof hero.skills[sk] === 'number' && curLv < 10) {
+            const add = Math.min(freeSk, 10 - curLv);
+            hero.skills[sk] = curLv + add;
+            freeSk -= add;
+            applied = true;
+          }
+        }
+        if (skField) hero[skField] = freeSk;
+      }
+      return applied
+        ? { executed: true, reason: 'save_v3_skills_ok', channel: 'save_v3' }
+        : { executed: false, reason: 'manual_skill_tree_required' };
+    }
+
+    return { executed: false, reason: 'unsupported_category' };
+  }
+
+  // Strictly isolated save v3 commit — ONLY called on explicit user action inside executeApprovalBatchAtomic.
+  function commitApprovedSaveV3(saveKey, mutatedSave) {
+    if (!saveKey || !String(saveKey).startsWith(SAVE_PREFIX) || String(saveKey).endsWith('::guest')) {
+      return { ok: false, reason: 'invalid_save_key' };
+    }
+    try {
+      const prevRaw = window.localStorage.getItem(saveKey);
+      if (prevRaw) {
+        try { window.localStorage.setItem(getSaveBackupStorageKey(), prevRaw); } catch (_) { /* best-effort backup */ }
+      }
+      if (mutatedSave.saveSeq !== undefined && Number.isFinite(Number(mutatedSave.saveSeq))) {
+        mutatedSave.saveSeq = Number(mutatedSave.saveSeq) + 1;
+      } else {
+        mutatedSave.saveSeq = Date.now();
+      }
+      const nextRaw = JSON.stringify(mutatedSave);
+      window.localStorage.setItem(saveKey, nextRaw);
+      try {
+        if (typeof StorageEvent === 'function' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new StorageEvent('storage', { key: saveKey, oldValue: prevRaw, newValue: nextRaw }));
+        }
+      } catch (_) { /* ignore */ }
+      return { ok: true, newSaveSeq: mutatedSave.saveSeq };
+    } catch (_) {
+      return { ok: false, reason: 'storage_write_failed' };
+    }
   }
 
   function getPreset() {
@@ -1507,6 +1847,7 @@
     queue: [],
     executionMode: 'readonly_sim',
     lastExecutionLog: null,
+    needsGameReloadHint: false,
     pendingFullTeamConfirm: false,
     pendingCalibration: null,
     toast: null,
@@ -4675,7 +5016,9 @@
         const cardSlots = num(cur.item.cardSlots !== undefined ? cur.item.cardSlots : cur.item.slots, cardArr ? cardArr.length : 0);
         const canInferCardSlot = !addedCardForHero && cardSlots === 0 && !cardArr && freeCards.length > 0;
         if (cardSlots > 0 || (cardArr && cardArr.length > 0) || canInferCardSlot) {
-          const emptyIdx = cardArr ? cardArr.findIndex((c) => !c) : (cardSlots > 0 || canInferCardSlot ? 0 : -1);
+          const emptyIdx = cardArr
+            ? (cardArr.findIndex((c) => !c) >= 0 ? cardArr.findIndex((c) => !c) : (cardArr.length < cardSlots ? cardArr.length : -1))
+            : (cardSlots > 0 || canInferCardSlot ? 0 : -1);
           const bestCard = freeCards.filter((cd) => !usedMainCardUids.has(cd.uid)).sort((a, b) =>
             scoreItemForHero(hero, h, b.item, slot, currentMap, save, mode).score - scoreItemForHero(hero, h, a.item, slot, currentMap, save, mode).score
           )[0] || null;
@@ -5833,14 +6176,14 @@
     STATE.lastSimulation = sim;
     let queued = 0;
 
+    const autoApplyNow = isAutoApplyActive();
     if (useSurvival && sim.survivalPlan && Array.isArray(sim.survivalPlan.swaps) && sim.survivalPlan.swaps.length > 0) {
       const swaps = sim.survivalPlan.swaps;
       for (let i = 0; i < swaps.length; i++) {
         const it = swaps[i];
         if (!it || it.executableImmediate === false) continue;
         if (!STATE.queue.some((q) => q.id === it.id)) {
-          // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
-          STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+          STATE.queue.push(Object.assign({}, it, { autoEquip: autoApplyNow, queuedAt: new Date().toISOString() }));
           queued++;
         }
       }
@@ -5850,8 +6193,7 @@
         const it = sim.items.find((x) => x.id === ids[i]);
         if (!it || it.executableImmediate === false) continue;
         if (!STATE.queue.some((q) => q.id === it.id)) {
-          // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
-          STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+          STATE.queue.push(Object.assign({}, it, { autoEquip: autoApplyNow, queuedAt: new Date().toISOString() }));
           queued++;
         }
       }
@@ -5866,6 +6208,12 @@
       );
       scheduleRender();
       return { queued: 0, totalInQueue: 0 };
+    }
+    if (autoApplyNow) {
+      STATE.activeTab = 'queue';
+      lsSet(STORAGE_KEYS.activeTab, 'queue');
+      const execRes = executeApprovalBatchAtomic();
+      return Object.assign({ queued, totalInQueue: STATE.queue.length, autoExecuted: true }, execRes);
     }
     STATE.pendingFullTeamConfirm = true;
     STATE.activeTab = 'queue';
@@ -6087,11 +6435,21 @@
       let pendingInGameCount = 0;
       let failedCount = 0;
       let blockedByConfidenceOrDriftCount = 0;
+      let saveMutatedCount = 0;
       const steps = [];
+      const manualChecklistForced = getManualChecklistMode();
+      const saveClone = JSON.parse(JSON.stringify(save));
+
+      const isManualReason = (r) => (
+        r === 'no_live_bridge' || r === 'unsupported_slot' || r === 'unsupported_category'
+        || r === 'manual_gem_socket_missing' || r === 'manual_card_socket_missing'
+        || r === 'manual_respec_required' || r === 'manual_skill_tree_required'
+      );
 
       for (let i = 0; i < batch.length; i++) {
         const act = batch[i];
-        if (act.autoEquip && act.confidence === 'low') {
+        const allowThisAction = !manualChecklistForced && (act.autoEquip === true || getAllowAutoApply());
+        if (allowThisAction && act.confidence === 'low') {
           failedCount++;
           blockedByConfidenceOrDriftCount++;
           steps.push({
@@ -6109,7 +6467,7 @@
           pushHistory({ kind: 'auto_equip', status: 'blocked_low_confidence', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
           continue;
         }
-        if (!act.autoEquip) {
+        if (!allowThisAction) {
           pendingInGameCount++;
           steps.push({
             id: act.id,
@@ -6119,14 +6477,24 @@
             fromLabel: act.fromLabel,
             toLabel: act.toLabel,
             status: 'pending_in_game',
-            reasonCode: 'auto_equip_off',
-            detailPt: 'Pendente no jogo (Auto-equipar desligado / LEGACY_AUTO=false)',
-            detailEn: 'Pending in game (Auto-equip off / LEGACY_AUTO=false)',
+            reasonCode: manualChecklistForced ? 'manual_checklist_mode' : 'auto_equip_off',
+            detailPt: manualChecklistForced
+              ? 'Manual no jogo (Modo manual checklist ativo)'
+              : 'Manual no jogo (ative "Permitir auto-equipar / aplicar")',
+            detailEn: manualChecklistForced
+              ? 'Manual in game (Manual checklist mode active)'
+              : 'Manual in game (enable "Allow auto-equip / apply")',
           });
           pushHistory({ kind: 'guided_review', status: 'pending_in_game', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
           continue;
         }
-        const res = tryExecuteViaGameBridge(act);
+
+        let res = tryExecuteViaGameBridge(act);
+        if (!res.executed && res.reason === 'no_live_bridge') {
+          res = applyActionToSaveV3Clone(saveClone, act, invMap, minRefine);
+          if (res.executed) saveMutatedCount++;
+        }
+
         if (res.executed) {
           okCount++;
           steps.push({
@@ -6138,11 +6506,11 @@
             toLabel: act.toLabel,
             status: 'ok',
             reasonCode: res.reason,
-            detailPt: 'OK - aplicado no jogo',
-            detailEn: 'OK - applied in game',
+            detailPt: res.channel === 'save_v3' ? 'OK - aplicado no save v3 do jogo' : 'OK - aplicado no jogo (bridge)',
+            detailEn: res.channel === 'save_v3' ? 'OK - applied to game save v3' : 'OK - applied in game (bridge)',
           });
           pushHistory({ kind: 'auto_equip', status: 'ok', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
-        } else if (res.reason === 'no_live_bridge' || res.reason === 'unsupported_slot') {
+        } else if (isManualReason(res.reason)) {
           pendingInGameCount++;
           steps.push({
             id: act.id,
@@ -6153,8 +6521,8 @@
             toLabel: act.toLabel,
             status: 'pending_in_game',
             reasonCode: res.reason,
-            detailPt: 'Pendente no jogo (WebView2/jogo sem bridge automatica p/ este slot)',
-            detailEn: 'Pending in game (game/WebView2 has no automatic swap bridge for this slot)',
+            detailPt: `Manual no jogo (${res.reason})`,
+            detailEn: `Manual in game (${res.reason})`,
           });
           pushHistory({ kind: 'auto_equip', status: 'pending_in_game', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
         } else {
@@ -6168,11 +6536,20 @@
             toLabel: act.toLabel,
             status: 'failed',
             reasonCode: res.reason,
-            detailPt: `Falhou no bridge do jogo (${res.reason})`,
-            detailEn: `Failed in game bridge (${res.reason})`,
+            detailPt: `Falhou (${res.reason})`,
+            detailEn: `Failed (${res.reason})`,
           });
           pushHistory({ kind: 'auto_equip', status: 'failed', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
         }
+      }
+
+      if (saveMutatedCount > 0) {
+        const commitRes = commitApprovedSaveV3(STATE.saveKey, saveClone);
+        if (!commitRes.ok) {
+          return { ok: false, reason: commitRes.reason, executionLog: STATE.lastExecutionLog };
+        }
+        STATE.needsGameReloadHint = true;
+        invalidateSimCaches();
       }
 
       const afterRead = readSaveReadOnly(true);
@@ -6540,6 +6917,38 @@
     </div>`;
   }
 
+  function renderExecutionToggleBar() {
+    const allowAuto = getAllowAutoApply();
+    const manualMode = getManualChecklistMode();
+    const statusCls = manualMode ? 'warn' : (allowAuto ? 'ok' : '');
+    const statusTxt = manualMode
+      ? L('Modo manual (checklist)', 'Manual checklist mode')
+      : (allowAuto ? L('Auto-aplicar ativo (ao clicar)', 'Auto-apply ON (on click)') : L('Confirmacao por clique', 'Per-click confirm'));
+    const reloadBar = STATE.needsGameReloadHint
+      ? `<div class="rio-row" style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(58,74,120,0.45);">
+          <span class="rio-sub" style="color:#8af0ab;">${L('Save v3 atualizado! Recarregue se o jogo nao refletir.', 'Save v3 updated! Reload if game does not refresh.')}</span>
+          <div style="display:flex;gap:4px;">
+            <button class="rio-btn pri" style="padding:2px 6px;font-size:10px;" data-act="reload-game">${L('Recarregar jogo', 'Reload game')}</button>
+            <button class="rio-btn" style="padding:2px 5px;font-size:10px;" data-act="dismiss-reload">x</button>
+          </div>
+        </div>`
+      : '';
+    return `<div class="rio-card" style="padding:6px 8px;margin-bottom:7px;background:rgba(13,18,36,0.8);">
+      <div class="rio-row" style="gap:6px;flex-wrap:wrap;">
+        <label class="rio-check" style="font-size:10.5px;">
+          <input type="checkbox" data-act="toggle-allow-auto" ${allowAuto ? 'checked' : ''} />
+          <span>${L('Permitir auto-equipar / aplicar', 'Allow auto-equip / apply')}</span>
+        </label>
+        <label class="rio-check" style="font-size:10.5px;">
+          <input type="checkbox" data-act="toggle-manual-mode" ${manualMode ? 'checked' : ''} />
+          <span>${L('Modo manual (checklist)', 'Manual mode (checklist)')}</span>
+        </label>
+        <span class="rio-badge ${statusCls}">${esc(statusTxt)}</span>
+      </div>
+      ${reloadBar}
+    </div>`;
+  }
+
   function renderOptimizeTab() {
     if (!STATE.save) {
       return `<div class="rio-card">
@@ -6873,6 +7282,7 @@
       : '';
 
     return `
+      ${renderExecutionToggleBar()}
       <div class="rio-hero-card">
         <div class="rio-row" style="margin-bottom:4px;">
           <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Onde voce vai jogar?', 'Where are you playing?')}</strong>
@@ -6917,7 +7327,9 @@
         ${heroDetailHtml}
         ${changesPreviewHtml}
         <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
-          ${L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
+          ${isAutoApplyActive()
+            ? L(`Aprovar e Trocar Time Completo (${pkgCount} mudancas)`, `Approve & Swap Full Team (${pkgCount} changes)`)
+            : L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
         </button>
         <button class="rio-btn" style="width:100%;margin-top:5px;" data-act="open-official-builder">
           ${L('Validar no Simulador Oficial (1 clique)', 'Validate in Official Builder (1 click)')}
@@ -7027,7 +7439,9 @@
 
   function renderQueueTab() {
     const pendingSteps = getPendingManualSteps();
-    const liveBridge = hasLiveGameBridge();
+    const toggleBar = renderExecutionToggleBar();
+    const manualForced = getManualChecklistMode();
+    const invMap = INVENTORY_INDEX.map;
 
     if (!STATE.queue.length) {
       if (pendingSteps.length > 0) {
@@ -7039,20 +7453,21 @@
             </div>
             <div class="rio-sub" style="margin:3px 0;">${esc(st.fromLabel)} → <strong>${esc(st.toLabel)}</strong></div>
             <div class="rio-row">
-              <span class="rio-sub">${L('Aplique no jogo e marque como feito', 'Apply in game and mark done')}</span>
+              <span class="rio-sub">${esc(getLang() === 'en' ? (st.detailEn || 'Apply in game and mark done') : (st.detailPt || 'Aplique no jogo e marque como feito'))}</span>
               <button class="rio-btn pri" data-act="mark-step-done" data-id="${esc(st.id)}">${L('Marcar feito', 'Mark done')}</button>
             </div>
           </div>
         `).join('');
         return `
+          ${toggleBar}
           <div class="rio-card" style="border-color:var(--rio-warn);background:rgba(46,33,18,0.42);">
             <div class="rio-row" style="margin-bottom:4px;">
               <strong style="color:#ffd486;">${L(`Checklist pendente no jogo (${pendingSteps.length})`, `Pending in-game checklist (${pendingSteps.length})`)}</strong>
               <button class="rio-btn pri" data-act="mark-all-done">${L('Concluir todos', 'Complete all')}</button>
             </div>
             <div class="rio-sub">${L(
-              'Estes itens ja foram aprovados, mas exigem troca manual no jogo (Auto-equipar desligado ou sem mutacao direta segura).',
-              'These items were approved and require manual swap in game (Auto-equip off or no safe direct mutation).'
+              'Apenas itens em modo manual ou sem mutacao direta segura no RagnaIdle ficam neste checklist.',
+              'Only manual-mode items or actions without safe direct mutation stay in this checklist.'
             )}</div>
             <div style="margin-top:6px;">
               <button class="rio-btn" data-act="tab" data-tab="optimize">${L('Ir para Otimizar', 'Go to Optimize')}</button>
@@ -7062,19 +7477,25 @@
           ${renderLastExecutionLogCard()}
         `;
       }
-      return `${renderLastExecutionLogCard()}<div class="rio-card">
+      return `${toggleBar}${renderLastExecutionLogCard()}<div class="rio-card">
         <div style="font-weight:700;margin-bottom:4px;">${L('Nenhum item pendente na Fila', 'No pending items in Queue')}</div>
         <div class="rio-sub" style="margin-bottom:6px;">${L(
-          '1) Clique em "Revisar e Trocar Time Completo" na aba Otimizar -> 2) Revise e aplique aqui na aba Fila. "Auto-equipar" e apenas opt-in explicito apos aprovacao (nunca no load).',
-          '1) Click "Review & Swap Full Team" in Optimize -> 2) Review and apply here in Queue. "Auto-equip" is strictly explicit opt-in after approval (never on load).'
+          '1) Use a aba Otimizar -> 2) Clique em "Aprovar/Revisar e Trocar Time Completo". Nada roda sozinho ao abrir o jogo (LEGACY_AUTO = false).',
+          '1) Use the Optimize tab -> 2) Click "Approve/Review & Swap Full Team". Nothing runs automatically on load (LEGACY_AUTO = false).'
         )}</div>
         <button class="rio-btn pri" data-act="tab" data-tab="optimize">${L('Ir para Otimizar', 'Go to Optimize')}</button>
       </div>`;
     }
 
     const allAuto = STATE.queue.every((q) => q.autoEquip === true);
-    const autoCount = liveBridge ? STATE.queue.filter((q) => q.autoEquip === true).length : 0;
-    const manualCount = STATE.queue.length - autoCount;
+    let autoCount = 0;
+    let manualCount = 0;
+    const rowsMeta = STATE.queue.map((q) => {
+      const sup = getActionAutoApplySupport(q, STATE.save, invMap);
+      const willAuto = !manualForced && sup.supported && (q.autoEquip === true || getAllowAutoApply());
+      if (willAuto) autoCount++; else manualCount++;
+      return { q, sup, willAuto };
+    });
     const totalCost = STATE.queue.reduce((acc, q) => acc + num(q.costZeny, 0), 0);
     const totalDelta = STATE.queue.reduce((acc, q) => acc + num(q.netGainDeltaPerHour, 0), 0);
     const confirmBanner = STATE.pendingFullTeamConfirm
@@ -7087,13 +7508,12 @@
         </div>`
       : '';
 
-    const rows = STATE.queue.map((q) => {
+    const rows = rowsMeta.map(({ q, sup, willAuto }) => {
       const confCls = q.confidence === 'high' ? 'ok' : (q.confidence === 'medium' ? 'warn' : 'err');
       const gapText = q.milestoneGapDeltaPt ? (getLang() === 'en' ? q.milestoneGapDeltaEn : q.milestoneGapDeltaPt) : '';
-      const willAuto = q.autoEquip === true && liveBridge;
       const execBadge = willAuto
-        ? `<span class="rio-badge ok">${L('Auto no jogo', 'Auto in game')}</span>`
-        : `<span class="rio-badge warn">${L('Manual no jogo', 'Manual in game')}</span>`;
+        ? `<span class="rio-badge ok">${L(`Auto (${sup.channel})`, `Auto (${sup.channel})`)}</span>`
+        : `<span class="rio-badge warn">${esc(L(sup.supported ? 'Manual (toggle)' : `Manual (${sup.reasonPt})`, sup.supported ? 'Manual (toggle)' : `Manual (${sup.reasonEn})`))}</span>`;
       return `<div class="rio-card">
         <div class="rio-row">
           <strong>${esc(humanCategoryLabel(q.category || 'equip'))} · ${esc(q.heroName)} · ${esc(humanSlotLabel(q.slotKey))}</strong>
@@ -7115,6 +7535,7 @@
     }).join('');
 
     return `
+      ${toggleBar}
       ${confirmBanner}
       <div class="rio-card">
         <div class="rio-row">
@@ -7126,7 +7547,6 @@
           <span class="rio-badge warn">${L('Manual (checklist):', 'Manual (checklist):')} ${manualCount}</span>
           · ${L('Custo total:', 'Total cost:')} <strong>${fmtInt(totalCost)} zeny</strong>
         </div>
-        ${!liveBridge ? `<div class="rio-sub" style="margin-bottom:5px;color:#ffd486;">${L('Sem mutacao direta segura no jogo — os itens aprovados viram checklist passo a passo.', 'No safe direct game mutation — approved items become a step-by-step checklist.')}</div>` : ''}
         <div class="rio-row" style="margin-bottom:6px;">
           <label class="rio-check">
             <input type="checkbox" data-act="q-auto-batch" ${allAuto ? 'checked' : ''} />
@@ -7327,7 +7747,7 @@
   function bindEvents(root) {
     root.querySelectorAll('[data-act]').forEach((el) => {
       const act = el.getAttribute('data-act');
-      if (act === 'preset' || act === 'mode' || act === 'target' || act === 'min-refine' || act === 'role-lock' || act === 'q-auto' || act === 'q-auto-batch') {
+      if (act === 'preset' || act === 'mode' || act === 'target' || act === 'min-refine' || act === 'role-lock' || act === 'q-auto' || act === 'q-auto-batch' || act === 'toggle-allow-auto' || act === 'toggle-manual-mode') {
         el.addEventListener('change', (ev) => {
           const t = ev.currentTarget;
           if (act === 'preset') setPreset(t.value);
@@ -7337,6 +7757,8 @@
           else if (act === 'role-lock') setHeroRoleLock(t.getAttribute('data-hero-id'), t.value);
           else if (act === 'q-auto') toggleQueueItemAutoEquip(t.getAttribute('data-id'), t.checked);
           else if (act === 'q-auto-batch') toggleQueueBatchAutoEquip(t.checked);
+          else if (act === 'toggle-allow-auto') setAllowAutoApply(t.checked);
+          else if (act === 'toggle-manual-mode') setManualChecklistMode(t.checked);
         });
         return;
       }
@@ -7416,6 +7838,12 @@
           markManualStepDone(t.getAttribute('data-id'));
         } else if (act === 'mark-all-done') {
           markAllManualStepsDone();
+        } else if (act === 'reload-game') {
+          STATE.needsGameReloadHint = false;
+          try { window.location.reload(); } catch (_) { /* ignore */ }
+        } else if (act === 'dismiss-reload') {
+          STATE.needsGameReloadHint = false;
+          scheduleRender();
         } else if (act === 'copy-drift') {
           copyDriftDiagnostic();
         } else if (act === 'accept-fp') {
@@ -7748,6 +8176,12 @@
       executeApprovalBatchAtomic,
       getLastExecutionLog: () => STATE.lastExecutionLog,
       getExecutionLogs: () => EXECUTION_LOG_RING.getAll(),
+      getAllowAutoApply,
+      setAllowAutoApply,
+      getManualChecklistMode,
+      setManualChecklistMode,
+      isAutoApplyActive,
+      getActionAutoApplySupport,
       getQueue: () => STATE.queue.slice(),
       getPendingManualSteps,
       getQueueTotalPendingCount,

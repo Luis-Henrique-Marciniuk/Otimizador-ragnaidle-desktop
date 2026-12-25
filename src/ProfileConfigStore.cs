@@ -17,6 +17,8 @@ namespace RagnaIdleDesktop
         {
             "lang",
             "autoUpdate",
+            "allowAutoApply",
+            "manualChecklistMode",
             "preset",
             "mode",
             "target",
@@ -38,6 +40,9 @@ namespace RagnaIdleDesktop
         {
             "torre",
             "wb",
+            "wb_freya",
+            "wb_morroc",
+            "guild_boss",
             "covil",
             "abismo"
         };
@@ -184,6 +189,42 @@ namespace RagnaIdleDesktop
                 cfg["autoUpdate"] = b;
                 return true;
             }
+            if (string.Equals(key, "allowAutoApply", StringComparison.Ordinal))
+            {
+                bool b = false;
+                if (value is bool)
+                {
+                    b = (bool)value;
+                }
+                else if (value != null)
+                {
+                    bool.TryParse(Convert.ToString(value), out b);
+                }
+                cfg["allowAutoApply"] = b;
+                if (b)
+                {
+                    cfg["manualChecklistMode"] = false;
+                }
+                return true;
+            }
+            if (string.Equals(key, "manualChecklistMode", StringComparison.Ordinal))
+            {
+                bool b = false;
+                if (value is bool)
+                {
+                    b = (bool)value;
+                }
+                else if (value != null)
+                {
+                    bool.TryParse(Convert.ToString(value), out b);
+                }
+                cfg["manualChecklistMode"] = b;
+                if (b)
+                {
+                    cfg["allowAutoApply"] = false;
+                }
+                return true;
+            }
             if (string.Equals(key, "preset", StringComparison.Ordinal))
             {
                 string p = (value != null ? Convert.ToString(value) : string.Empty).Trim().ToLowerInvariant();
@@ -319,6 +360,8 @@ namespace RagnaIdleDesktop
             cfg["updatedAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
             cfg["lang"] = I18n.LangPtBr;
             cfg["autoUpdate"] = true;
+            cfg["allowAutoApply"] = false;
+            cfg["manualChecklistMode"] = false;
             cfg["preset"] = "balanced";
             cfg["mode"] = "covil";
             cfg["target"] = "1";
