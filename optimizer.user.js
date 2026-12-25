@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.7
+// @version      1.0.8
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.7';
+  const VERSION = '1.0.8';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -1892,6 +1892,119 @@
     return scanArr(saveClone.gems) || scanArr(saveClone.cards) || scanArr(saveClone.bag) || scanArr(saveClone.items);
   }
 
+  const CARD_SLOT_CATALOG = {
+    // armor
+    steel_chonchon_card: 'armor',
+    peco_peco_card: 'armor',
+    marc_card: 'armor',
+    bathory_card: 'armor',
+    evil_druid_card: 'armor',
+    ghostring_card: 'armor',
+    angeling_card: 'armor',
+    tao_gunka_card: 'armor',
+    // rightHand (weapon)
+    hydra_card: 'rightHand',
+    abysmal_knight_card: 'rightHand',
+    skeleton_worker_card: 'rightHand',
+    minorous_card: 'rightHand',
+    drake_card: 'rightHand',
+    phreeoni_card: 'rightHand',
+    turtle_general_card: 'rightHand',
+    white_knight_card: 'rightHand',
+    hunter_fly_card: 'rightHand',
+    // leftHand (shield)
+    alice_card: 'leftHand',
+    thara_frog_card: 'leftHand',
+    khalitzburg_card: 'leftHand',
+    hodremlin_card: 'leftHand',
+    golden_thief_bug_card: 'leftHand',
+    maya_card: 'leftHand',
+    medusa_card: 'leftHand',
+    horn_card: 'leftHand',
+    // garment
+    raydric_card: 'garment',
+    deviling_card: 'garment',
+    noxious_card: 'garment',
+    giant_whisper_card: 'garment',
+    menblatt_card: 'garment',
+    wakwak_card: 'garment',
+    // shoes
+    verit_card: 'shoes',
+    matyr_card: 'shoes',
+    firelock_soldier_card: 'shoes',
+    fallen_bishop_card: 'shoes',
+    green_ferus_card: 'shoes',
+    // head
+    marduk_card: 'headTop',
+    nightmare_card: 'headTop',
+    kiel_card: 'headTop',
+    orc_hero_card: 'headTop',
+    mistress_card: 'headTop',
+    vesper_card: 'headTop',
+    // accessory
+    mantis_card: 'acc',
+    zerom_card: 'acc',
+    smokie_card: 'acc',
+    phen_card: 'acc',
+    gold_scarab_card: 'acc',
+    imp_card: 'acc',
+    siroma_card: 'acc',
+  };
+
+  function normalizeCardSlotGroup(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s === 'armor' || s === 'armour' || s === 'body') return 'armor';
+    if (s === 'righthand' || s === 'weapon' || s === 'mainhand') return 'rightHand';
+    if (s === 'lefthand' || s === 'shield' || s === 'offhand') return 'leftHand';
+    if (s === 'garment' || s === 'robe' || s === 'cloak' || s === 'manteau') return 'garment';
+    if (s === 'shoes' || s === 'footgear' || s === 'boots') return 'shoes';
+    if (s === 'head' || s === 'headtop' || s === 'headmid' || s === 'headlow' || s === 'headgear' || s === 'helm') return 'headTop';
+    if (s === 'acc' || s === 'acc1' || s === 'acc2' || s === 'accessory' || s === 'accessories') return 'acc';
+    return '';
+  }
+
+  function getCardTargetSlotGroup(cardItem) {
+    if (!cardItem || typeof cardItem !== 'object') return '';
+    const metaKeys = ['slot', 'equipSlot', 'targetSlot', 'compoundOn', 'location'];
+    for (let i = 0; i < metaKeys.length; i++) {
+      const grp = normalizeCardSlotGroup(cardItem[metaKeys[i]]);
+      if (grp) return grp;
+    }
+    const rawName = String(cardItem.aegis || cardItem.defId || cardItem.itemId || cardItem.name || '').trim().toLowerCase();
+    if (rawName && Object.prototype.hasOwnProperty.call(CARD_SLOT_CATALOG, rawName)) {
+      return CARD_SLOT_CATALOG[rawName];
+    }
+    const norm = rawName.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    if (norm && Object.prototype.hasOwnProperty.call(CARD_SLOT_CATALOG, norm)) {
+      return CARD_SLOT_CATALOG[norm];
+    }
+    return '';
+  }
+
+  function isCardCompatibleWithSlot(cardItem, slotKey) {
+    const targetGrp = getCardTargetSlotGroup(cardItem);
+    if (!targetGrp) return true; // unknown card without explicit slot metadata stays allowed
+    const slotGrp = normalizeCardSlotGroup(slotKey);
+    if (!slotGrp) return true;
+    return targetGrp === slotGrp;
+  }
+
+  function isNoOpSimulationItem(it) {
+    if (!it || typeof it !== 'object') return true;
+    if (it.kind === 'acc_pair') {
+      const same1 = it.toUid && it.fromUid && String(it.toUid) === String(it.fromUid);
+      const same2 = it.toUid2 && it.fromUid2 && String(it.toUid2) === String(it.fromUid2);
+      if (same1 && same2) return true;
+    } else if (it.toUid && it.fromUid && String(it.toUid) === String(it.fromUid)) {
+      return true;
+    }
+    const fLbl = String(it.fromLabel || '').trim().toLowerCase();
+    const tLbl = String(it.toLabel || '').trim().toLowerCase();
+    if (fLbl && tLbl && fLbl === tLbl) return true;
+    return false;
+  }
+
   function applyActionToSaveV3Clone(saveClone, action, invMap, minRefine) {
     if (!saveClone || typeof saveClone !== 'object') {
       return { executed: false, reason: 'invalid_save_clone' };
@@ -2028,6 +2141,7 @@
       const cardItem = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && JSON.parse(JSON.stringify(invMap.get(action.toUid).item)));
       if (!cardItem) return { executed: false, reason: 'card_missing' };
       if (!classifyItemSafety(cardItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
+      if (!isCardCompatibleWithSlot(cardItem, action.slotKey)) return { executed: false, reason: 'card_slot_incompatible' };
       if (!Array.isArray(targetEq.cards)) targetEq.cards = [];
       const emptyIdx = targetEq.cards.findIndex((c) => !c);
       const slotIdx = emptyIdx >= 0 ? emptyIdx : 0;
@@ -2331,6 +2445,7 @@
     const denyRe = /^(sb-|rio\.)|auth|token|cookie|session|jwt|secret/i;
     const gameMatchRe = /idle-ragnarok|ragnaidle|save|party|deck/i;
     const localKeys = [];
+    const fallbackLocalKeys = [];
     const sessionKeys = [];
     let activeSummary = null;
 
@@ -2339,9 +2454,18 @@
       for (let i = 0; i < len; i++) {
         const k = window.localStorage.key(i);
         if (!k || denyRe.test(k)) continue;
-        if (gameMatchRe.test(k)) localKeys.push(maskStorageKeyName(k));
+        const masked = maskStorageKeyName(k);
+        if (gameMatchRe.test(k)) localKeys.push(masked);
+        else fallbackLocalKeys.push(masked);
       }
     } catch (_) { /* ignore */ }
+    if (activeSaveKey && !denyRe.test(activeSaveKey)) {
+      const maskedActive = maskStorageKeyName(activeSaveKey);
+      if (localKeys.indexOf(maskedActive) < 0) localKeys.unshift(maskedActive);
+    }
+    if (!localKeys.length && fallbackLocalKeys.length) {
+      fallbackLocalKeys.slice(0, 12).forEach((k) => localKeys.push(k));
+    }
     try {
       if (typeof window.sessionStorage === 'object' && window.sessionStorage) {
         const slen = window.sessionStorage.length;
@@ -2822,11 +2946,100 @@
         actualParty.length === expectedParty.length && actualParty.every((v, idx) => String(v) === String(expectedParty[idx]))
       );
       const seqOk = p.expectedSaveSeq === null || actualSaveSeq === null || actualSaveSeq >= Number(p.expectedSaveSeq);
-      const reverted = !partyMatches || !seqOk;
+
+      // Verify all 6 domains: party + equip + cards + gems + skills + stats
+      const failedDomains = [];
+      const failedDetails = [];
+      if (!partyMatches) failedDomains.push('characters');
+      const checks = p.expectedChecks && typeof p.expectedChecks === 'object' ? p.expectedChecks : null;
+      const heroesArr = Array.isArray(parsed.heroes) ? parsed.heroes : [];
+      if (checks) {
+        if (Array.isArray(checks.equip)) {
+          for (let i = 0; i < checks.equip.length; i++) {
+            const c = checks.equip[i];
+            const h = heroesArr[c.heroIndex];
+            const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
+            const actualUid = (eqVal && typeof eqVal === 'object') ? String(eqVal.uid || eqVal.id || '') : (eqVal !== null && eqVal !== undefined ? String(eqVal) : '');
+            if (String(c.expectedUid || '') && actualUid !== String(c.expectedUid)) {
+              if (failedDomains.indexOf('equip') < 0) failedDomains.push('equip');
+              failedDetails.push(`equip:${c.heroName || c.heroIndex}.${c.slotKey}`);
+            }
+          }
+        }
+        if (Array.isArray(checks.cards)) {
+          for (let i = 0; i < checks.cards.length; i++) {
+            const c = checks.cards[i];
+            const h = heroesArr[c.heroIndex];
+            const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
+            const eqObj = (eqVal && typeof eqVal === 'object') ? eqVal : (eqVal !== null && eqVal !== undefined ? findItemInSaveClone(parsed, eqVal) : null);
+            const cardsArr = eqObj && Array.isArray(eqObj.cards) ? eqObj.cards : [];
+            const found = cardsArr.some((cd) => {
+              if (!cd) return false;
+              if (typeof cd === 'string') return cd === String(c.expectedItemId || '') || cd === String(c.expectedUid || '');
+              return String(cd.uid || cd.id || '') === String(c.expectedUid || '') || getItemDefId(cd) === String(c.expectedItemId || '');
+            });
+            if (!found) {
+              if (failedDomains.indexOf('cards') < 0) failedDomains.push('cards');
+              failedDetails.push(`cards:${c.heroName || c.heroIndex}.${c.slotKey}`);
+            }
+          }
+        }
+        if (Array.isArray(checks.gems)) {
+          for (let i = 0; i < checks.gems.length; i++) {
+            const c = checks.gems[i];
+            const h = heroesArr[c.heroIndex];
+            const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
+            const eqObj = (eqVal && typeof eqVal === 'object') ? eqVal : (eqVal !== null && eqVal !== undefined ? findItemInSaveClone(parsed, eqVal) : null);
+            const gemsArr = eqObj && Array.isArray(eqObj.gems) ? eqObj.gems : [];
+            const found = gemsArr.some((gm) => {
+              if (!gm) return false;
+              if (typeof gm === 'string') return gm === String(c.expectedUid || '');
+              return String(gm.uid || gm.id || '') === String(c.expectedUid || '') || getItemDefId(gm) === String(c.expectedItemId || '');
+            });
+            if (!found) {
+              if (failedDomains.indexOf('gems') < 0) failedDomains.push('gems');
+              failedDetails.push(`gems:${c.heroName || c.heroIndex}.${c.slotKey}`);
+            }
+          }
+        }
+        if (Array.isArray(checks.skills)) {
+          for (let i = 0; i < checks.skills.length; i++) {
+            const c = checks.skills[i];
+            const h = heroesArr[c.heroIndex];
+            const actualBranch = h && isPlainObject(h.loadout) && h.loadout.branch ? String(h.loadout.branch).toLowerCase() : '';
+            const actualSp = h && c.skField ? num(h[c.skField], 0) : null;
+            const branchMismatch = Boolean(c.expectedBranch && actualBranch !== String(c.expectedBranch).toLowerCase());
+            const spMismatch = Boolean(c.skField && c.expectedSkillPoints !== null && actualSp !== Number(c.expectedSkillPoints));
+            if (branchMismatch || spMismatch) {
+              if (failedDomains.indexOf('skills') < 0) failedDomains.push('skills');
+              failedDetails.push(`skills:${c.heroName || c.heroIndex}`);
+            }
+          }
+        }
+        if (Array.isArray(checks.stats)) {
+          for (let i = 0; i < checks.stats.length; i++) {
+            const c = checks.stats[i];
+            const h = heroesArr[c.heroIndex];
+            const actualPts = h && c.statField ? num(h[c.statField], 0) : (h && isPlainObject(h.stats) ? num(h.stats.unspent, 0) : null);
+            if (c.expectedStatPoints !== null && actualPts !== Number(c.expectedStatPoints)) {
+              if (failedDomains.indexOf('stats') < 0) failedDomains.push('stats');
+              failedDetails.push(`stats:${c.heroName || c.heroIndex}`);
+            }
+          }
+        }
+      }
+
+      const reverted = !partyMatches || !seqOk || failedDomains.length > 0;
+      const reason = !partyMatches
+        ? 'party_reverted'
+        : (!seqOk ? 'saveSeq_reverted' : (failedDomains.length > 0 ? `domains_reverted:${failedDomains.join(',')}` : 'readback_ok'));
       return {
         ok: !reverted,
         reverted,
-        reason: !partyMatches ? 'party_reverted' : (!seqOk ? 'saveSeq_reverted' : 'readback_ok'),
+        reason,
+        failedDomains,
+        revertedDomains: failedDomains,
+        failedDetails,
         saveKeyMasked: maskStorageKeyName(p.saveKey),
         expectedSaveSeq: p.expectedSaveSeq,
         actualSaveSeq,
@@ -2841,35 +3054,54 @@
     }
   }
 
+  function recomputeCurrentStateFromReadback() {
+    if (STATE.disposed) return;
+    const read = readSaveReadOnly(true);
+    if (read && read.save) {
+      auditGameStorageKeys(STATE.saveKey);
+      invalidateSimCaches();
+      STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(read.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(read.save, { force: true }), null);
+    }
+  }
+
   function markExecutionLogHostReverted(readbackInfo, reasonCode) {
     const log = STATE.lastExecutionLog;
     if (!log) return null;
     if (log.liveSyncStatus === 'REVERTIDO_PELO_HOST' && log.hostReverted === true) return log;
-    const prevOk = num(log.okCount, 0);
     const rb = readbackInfo || {};
+    const failedDomains = Array.isArray(rb.failedDomains) ? rb.failedDomains : [];
+    const revertAll = failedDomains.length === 0 || failedDomains.indexOf('characters') >= 0 || rb.reason === 'saveSeq_reverted';
     const detailPt = `Host reverteu ${rb.saveKeyMasked || 'save v3'} (${rb.reason || reasonCode}): esperado party=[${(rb.expectedParty || []).join(',')}] seq>=${rb.expectedSaveSeq}, lido party=[${(rb.actualParty || []).join(',')}] seq=${rb.actualSaveSeq}.`;
     const detailEn = `Host reverted ${rb.saveKeyMasked || 'save v3'} (${rb.reason || reasonCode}): expected party=[${(rb.expectedParty || []).join(',')}] seq>=${rb.expectedSaveSeq}, read party=[${(rb.actualParty || []).join(',')}] seq=${rb.actualSaveSeq}.`;
-    log.liveSyncStatus = 'REVERTIDO_PELO_HOST';
-    log.liveSyncOk = false;
-    log.hostReverted = true;
-    log.needsReload = true;
-    log.revertedCount = num(log.revertedCount, 0) + prevOk;
-    log.okCount = 0;
-    log.failedCount = num(log.failedCount, 0) + prevOk;
-    log.liveSyncDetailPt = detailPt;
-    log.liveSyncDetailEn = detailEn;
-    log.readbackEvidence = Object.assign({ reasonCode: reasonCode || 'host_overwrote_storage' }, rb);
+    let newlyReverted = 0;
     if (Array.isArray(log.steps)) {
       log.steps.forEach((st) => {
-        if (st && (st.status === 'ok' || st.statusCode === 'APLICADO')) {
+        if (!st || (st.status !== 'ok' && st.statusCode !== 'APLICADO')) return;
+        const cat = String(st.category || 'equip');
+        if (revertAll || failedDomains.indexOf(cat) >= 0) {
           st.status = 'failed';
           st.statusCode = 'REVERTIDO_PELO_HOST';
           st.reasonCode = reasonCode || 'host_overwrote_storage';
           st.detailPt = detailPt;
           st.detailEn = detailEn;
+          newlyReverted++;
         }
       });
     }
+    const prevOk = num(log.okCount, 0);
+    const revDelta = newlyReverted > 0 ? newlyReverted : prevOk;
+    log.liveSyncStatus = 'REVERTIDO_PELO_HOST';
+    log.liveSyncOk = false;
+    log.hostReverted = true;
+    log.needsReload = true;
+    log.revertedCount = num(log.revertedCount, 0) + revDelta;
+    log.okCount = Math.max(0, prevOk - revDelta);
+    log.failedCount = num(log.failedCount, 0) + revDelta;
+    log.liveSyncDetailPt = detailPt;
+    log.liveSyncDetailEn = detailEn;
+    log.readbackEvidence = Object.assign({ reasonCode: reasonCode || 'host_overwrote_storage' }, rb);
     STATE.needsGameReloadHint = true;
     if (STATE.lastLiveSyncDiagnostics) {
       STATE.lastLiveSyncDiagnostics.status = 'REVERTIDO_PELO_HOST';
@@ -2879,6 +3111,7 @@
       STATE.lastLiveSyncDiagnostics.readbackEvidence = log.readbackEvidence;
     }
     recordExecutionLog(log);
+    recomputeCurrentStateFromReadback();
     pushHistory({ kind: 'host_revert', status: 'failed', detail: `${rb.saveKeyMasked || 'save_v3'}: ${rb.reason || reasonCode}` });
     showToast(L('Atencao: o jogo reverteu o save escrito! Veja Log de Execucao.', 'Warning: game reverted the written save! See Execution Log.'), 'err');
     scheduleRender();
@@ -2980,12 +3213,13 @@
       recordExecutionLog(log);
     }
     STATE.needsGameReloadHint = false;
+    recomputeCurrentStateFromReadback();
     scheduleRender();
     return { status: 'RELOAD_PERSISTED_OK', readback: rb };
   }
 
   // Strictly isolated save v3 commit — ONLY called on explicit user action inside executeApprovalBatchAtomic.
-  function commitApprovedSaveV3(saveKey, mutatedSave) {
+  function commitApprovedSaveV3(saveKey, mutatedSave, expectedChecks) {
     if (!saveKey || !String(saveKey).startsWith(SAVE_PREFIX) || String(saveKey).endsWith('::guest')) {
       return { ok: false, reason: 'invalid_save_key' };
     }
@@ -3028,6 +3262,7 @@
         expectedParty,
         prevSaveSeq,
         prevParty,
+        expectedChecks: expectedChecks || null,
         committedAt: nowMs,
       };
       const readback = verifyCommittedSaveReadback(payload);
@@ -3451,6 +3686,8 @@
     toast: null,
     toastTimer: null,
     activeTab: normalizeActiveTab(lsGet(STORAGE_KEYS.activeTab, 'optimize')),
+    tabScrollMap: Object.create(null),
+    lastRenderedTab: '',
     panelOpen: lsGet(STORAGE_KEYS.panelOpen, true) !== false,
     disposed: false,
     approvalRunning: false,
@@ -6913,7 +7150,7 @@
           const emptyIdx = cardArr
             ? (cardArr.findIndex((c) => !c) >= 0 ? cardArr.findIndex((c) => !c) : (cardArr.length < cardSlots ? cardArr.length : -1))
             : (cardSlots > 0 || canInferCardSlot ? 0 : -1);
-          const bestCard = freeCards.filter((cd) => !usedMainCardUids.has(cd.uid)).sort((a, b) =>
+          const bestCard = freeCards.filter((cd) => !usedMainCardUids.has(cd.uid) && isCardCompatibleWithSlot(cd.item, slot)).sort((a, b) =>
             scoreItemForHero(hero, h, b.item, slot, currentMap, save, mode).score - scoreItemForHero(hero, h, a.item, slot, currentMap, save, mode).score
           )[0] || null;
           if (emptyIdx >= 0 && bestCard) {
@@ -7032,8 +7269,8 @@
       const desiredBranch = role === 'tank'
         ? 'defense'
         : (role === 'support' ? 'support' : (mode === 'wb' ? 'burst' : (mode === 'covil' ? 'farm' : 'sustained')));
-      const hasPartialLoadout = !!(hero.loadout || hero.skills);
-      if (unspentSkillPts > 0 || (curBranch && curBranch.toLowerCase() !== desiredBranch) || (hasPartialLoadout && !curBranch)) {
+      const hasEditableLoadout = isPlainObject(hero.loadout);
+      if (unspentSkillPts > 0 || (curBranch && curBranch.toLowerCase() !== desiredBranch) || (hasEditableLoadout && !curBranch)) {
         const gainPct = unspentSkillPts > 0 ? Math.min(12, Math.max(hystPct, unspentSkillPts * 1.1)) : Math.max(hystPct, 2.6);
         const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
         const gd = formatGapDelta(gainPct, gapBefore, mode);
@@ -7176,7 +7413,8 @@
       });
     }
 
-    const { dedupedItems, skippedConflicts } = deduplicateAndAnnotateSimItems(items);
+    const filteredItems = items.filter((it) => !isNoOpSimulationItem(it));
+    const { dedupedItems, skippedConflicts } = deduplicateAndAnnotateSimItems(filteredItems);
     const totalDeltaH = dedupedItems.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
     const countsByCategory = { equip: 0, gems: 0, cards: 0, skills: 0, stats: 0, characters: 0 };
     const groupedByCategory = { equip: [], gems: [], cards: [], skills: [], stats: [], characters: [] };
@@ -7974,7 +8212,7 @@
       const freeCards = Array.isArray(ctx.freeCards) ? ctx.freeCards : [];
       if (freeCards.length) {
         const bestCard = freeCards
-          .filter((cd) => !usedCardUids.has(cd.uid))
+          .filter((cd) => !usedCardUids.has(cd.uid) && isCardCompatibleWithSlot(cd.item, 'armor'))
           .map((cd) => ({ cd, dv: scoreItemDefensiveValue(cd.item, 'armor', probableCause.code) }))
           .sort((a, b) => b.dv - a.dv)[0];
         if (bestCard && bestCard.dv > 0) {
@@ -8972,6 +9210,7 @@
       let saveMutatedCount = 0;
       const appliedSummary = [];
       const steps = [];
+      const expectedChecks = { equip: [], cards: [], gems: [], skills: [], stats: [] };
       const manualChecklistForced = getManualChecklistMode();
       const saveClone = JSON.parse(JSON.stringify(save));
 
@@ -9049,7 +9288,39 @@
         let res = tryExecuteViaGameBridge(act);
         if (!res.executed && res.reason === 'no_live_bridge') {
           res = applyActionToSaveV3Clone(saveClone, act, invMap, minRefine);
-          if (res.executed) saveMutatedCount++;
+          if (res.executed) {
+            saveMutatedCount++;
+            const cHero = Array.isArray(saveClone.heroes) ? saveClone.heroes[act.heroIndex] : null;
+            if (cat === 'equip') {
+              const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
+              expectedChecks.equip.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '' });
+            } else if (cat === 'cards') {
+              const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
+              expectedChecks.cards.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '', expectedItemId: act.toItemId || '' });
+            } else if (cat === 'gems') {
+              const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
+              expectedChecks.gems.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '', expectedItemId: act.toItemId || '' });
+            } else if (cat === 'skills' && cHero) {
+              const skField = Object.prototype.hasOwnProperty.call(cHero, 'skillPoints') ? 'skillPoints' : (Object.prototype.hasOwnProperty.call(cHero, 'unspentSkillPoints') ? 'unspentSkillPoints' : '');
+              expectedChecks.skills.push({
+                heroIndex: act.heroIndex,
+                heroName: act.heroName,
+                expectedBranch: isPlainObject(cHero.loadout) && cHero.loadout.branch ? String(cHero.loadout.branch) : '',
+                skField,
+                expectedSkillPoints: skField ? num(cHero[skField], 0) : null,
+              });
+            } else if (cat === 'stats' && cHero) {
+              const statField = Object.prototype.hasOwnProperty.call(cHero, 'statPoints') ? 'statPoints'
+                : (Object.prototype.hasOwnProperty.call(cHero, 'attributePoints') ? 'attributePoints'
+                  : (Object.prototype.hasOwnProperty.call(cHero, 'freeStats') ? 'freeStats' : ''));
+              expectedChecks.stats.push({
+                heroIndex: act.heroIndex,
+                heroName: act.heroName,
+                statField,
+                expectedStatPoints: statField ? num(cHero[statField], 0) : (isPlainObject(cHero.stats) ? num(cHero.stats.unspent, 0) : null),
+              });
+            }
+          }
         }
 
         if (res.executed) {
@@ -9128,7 +9399,7 @@
       let commitReadback = null;
       if (saveMutatedCount > 0) {
         updateExecutionProgress(4, 4, 95, 'Etapa 4/4: Gravando backup, commit e live-sync...', 'Stage 4/4: Saving backup, commit and live-sync...', batch.length, batch.length, 'running');
-        const commitRes = commitApprovedSaveV3(STATE.saveKey, saveClone);
+        const commitRes = commitApprovedSaveV3(STATE.saveKey, saveClone, expectedChecks);
         if (!commitRes.ok) {
           makeAbortLog(commitRes.reason, `Falha ao salvar save v3 (rollback seguro): ${commitRes.reason}`, `Failed to save v3 (safe rollback): ${commitRes.reason}`, false);
           updateExecutionProgress(4, 4, 100, `Falhou (${commitRes.reason}) — save original preservado`, `Failed (${commitRes.reason}) — original save preserved`, batch.length, batch.length, 'failed');
@@ -10564,6 +10835,9 @@
   }
 
   function renderDiagnosticsTab() {
+    if (!STATE.lastStorageAudit && STATE.saveKey) {
+      safeSection('storageAudit', () => auditGameStorageKeys(STATE.saveKey));
+    }
     const report = STATE.lastDriftReport || detectSchemaDrift(STATE.save, { dryRun: true });
     const diff = report.diff || { added: [], removed: [], typeChanged: [] };
     const calSamples = (PROFILE_CONFIG.calibration && PROFILE_CONFIG.calibration.samples) || [];
@@ -10738,53 +11012,110 @@
           ? L(`Perfil: ${getProfileId()} · Auto-equipar ativo (imediato ao clicar)`, `Profile: ${getProfileId()} · Auto-equip ON (immediate on click)`)
           : L(`Perfil: ${getProfileId()} · Aplicacao direta por clique (nunca no load)`, `Profile: ${getProfileId()} · Click-to-apply (never on load)`);
 
+    const hdrHtml = `
+      <div class="rio-hdr">
+        <div class="rio-hdr-brand">
+          <svg class="rio-crest" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="rioGoldRim" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#fae08a"/>
+                <stop offset="100%" stop-color="#a87a22"/>
+              </linearGradient>
+              <linearGradient id="rioShieldBg" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#24346c"/>
+                <stop offset="100%" stop-color="#0e1224"/>
+              </linearGradient>
+            </defs>
+            <path d="M16 1.5 L28.5 6.5 C28.5 18 24.5 25.5 16 30.5 C7.5 25.5 3.5 18 3.5 6.5 Z" fill="url(#rioGoldRim)"/>
+            <path d="M16 3.5 L26.5 7.7 C26.5 17.5 23 24 16 28.2 C9 24 5.5 17.5 5.5 7.7 Z" fill="url(#rioShieldBg)" stroke="#98aed9" stroke-width="0.7"/>
+            <path d="M16 5.5 L18.2 9 L17.6 20.5 L16 21.5 L14.4 20.5 L13.8 9 Z" fill="#eaf1ff" stroke="#5b6d96" stroke-width="0.4"/>
+            <line x1="11" y1="20" x2="21" y2="20" stroke="#f4c654" stroke-width="1.8" stroke-linecap="round"/>
+            <line x1="16" y1="20.5" x2="16" y2="24.5" stroke="#d49e32" stroke-width="1.6"/>
+            <polygon points="16,7.5 17.6,12.2 22.3,13.8 17.6,15.4 16,20 14.4,15.4 9.7,13.8 14.4,12.2" fill="#ffe894" stroke="#9e6712" stroke-width="0.45"/>
+          </svg>
+          <div>
+            <div class="rio-title">${L('Otimizador RagnaIdle', 'RagnaIdle Optimizer')} <span style="font-size:10px;font-weight:500;color:var(--rio-muted);">v${VERSION}</span></div>
+            <div class="rio-sub">${esc(hdrSubText)}</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:5px;">
+          <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>
+          <button class="rio-btn" data-act="toggle-panel">—</button>
+        </div>
+      </div>`;
+    const progressHtml = (STATE.executionProgress && STATE.executionProgress.active) ? renderExecutionProgressBar(true) : '';
+    const tabsHtml = `
+      <button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button>
+      <button class="rio-tab ${STATE.activeTab === 'equip' ? 'active' : ''}" data-act="tab" data-tab="equip">${L('Equipar', 'Equip')}</button>
+      <button class="rio-tab ${STATE.activeTab === 'skills_stats' ? 'active' : ''}" data-act="tab" data-tab="skills_stats">${L('Skills & Stats', 'Skills & Stats')}</button>
+      <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${totalPending})</button>
+      <button class="rio-tab ${STATE.activeTab === 'rules' ? 'active' : ''}" data-act="tab" data-tab="rules">${L('Regras', 'Rules')}</button>
+      <button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" data-act="tab" data-tab="diag">${L('Diag.', 'Diag.')}</button>`;
+
+    const existingBody = typeof root.querySelector === 'function' ? root.querySelector('.rio-body') : null;
+    if (existingBody && typeof root.querySelector === 'function' && root.querySelector('.rio-panel')) {
+      const prevTab = STATE.lastRenderedTab || STATE.activeTab;
+      const curScrollTop = Math.max(0, num(existingBody.scrollTop, 0));
+      if (curScrollTop > 0 || STATE.tabScrollMap[prevTab] === undefined) {
+        STATE.tabScrollMap[prevTab] = curScrollTop;
+      }
+
+      const hdrSlot = root.querySelector('#rio-hdr-slot');
+      const driftSlot = root.querySelector('#rio-drift-slot');
+      const progSlot = root.querySelector('#rio-progress-slot');
+      const tabsSlot = root.querySelector('#rio-tabs-slot');
+      const toastSlot = root.querySelector('#rio-toast-slot');
+
+      if (hdrSlot) { hdrSlot.innerHTML = hdrHtml; bindEvents(hdrSlot); }
+      if (driftSlot) { driftSlot.innerHTML = driftBanner; bindEvents(driftSlot); }
+      if (progSlot) { progSlot.innerHTML = progressHtml; }
+      if (tabsSlot) { tabsSlot.innerHTML = tabsHtml; bindEvents(tabsSlot); }
+      existingBody.innerHTML = bodyHtml;
+      bindEvents(existingBody);
+      if (toastSlot) { toastSlot.innerHTML = toastHtml; }
+
+      const targetTab = STATE.activeTab;
+      STATE.lastRenderedTab = targetTab;
+      const savedTop = Math.max(0, num(STATE.tabScrollMap[targetTab], 0));
+      existingBody.scrollTop = savedTop;
+      const restore = () => {
+        if (STATE.disposed || STATE.activeTab !== targetTab || !existingBody) return;
+        existingBody.scrollTop = savedTop;
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+      else setTimeout(restore, 0);
+      return;
+    }
+
     root.innerHTML = `
       <div class="rio-panel">
-        <div class="rio-hdr">
-          <div class="rio-hdr-brand">
-            <svg class="rio-crest" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <defs>
-                <linearGradient id="rioGoldRim" x1="0" y1="0" x2="1" y2="1">
-                  <stop offset="0%" stop-color="#fae08a"/>
-                  <stop offset="100%" stop-color="#a87a22"/>
-                </linearGradient>
-                <linearGradient id="rioShieldBg" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#24346c"/>
-                  <stop offset="100%" stop-color="#0e1224"/>
-                </linearGradient>
-              </defs>
-              <path d="M16 1.5 L28.5 6.5 C28.5 18 24.5 25.5 16 30.5 C7.5 25.5 3.5 18 3.5 6.5 Z" fill="url(#rioGoldRim)"/>
-              <path d="M16 3.5 L26.5 7.7 C26.5 17.5 23 24 16 28.2 C9 24 5.5 17.5 5.5 7.7 Z" fill="url(#rioShieldBg)" stroke="#98aed9" stroke-width="0.7"/>
-              <path d="M16 5.5 L18.2 9 L17.6 20.5 L16 21.5 L14.4 20.5 L13.8 9 Z" fill="#eaf1ff" stroke="#5b6d96" stroke-width="0.4"/>
-              <line x1="11" y1="20" x2="21" y2="20" stroke="#f4c654" stroke-width="1.8" stroke-linecap="round"/>
-              <line x1="16" y1="20.5" x2="16" y2="24.5" stroke="#d49e32" stroke-width="1.6"/>
-              <polygon points="16,7.5 17.6,12.2 22.3,13.8 17.6,15.4 16,20 14.4,15.4 9.7,13.8 14.4,12.2" fill="#ffe894" stroke="#9e6712" stroke-width="0.45"/>
-            </svg>
-            <div>
-              <div class="rio-title">${L('Otimizador RagnaIdle', 'RagnaIdle Optimizer')} <span style="font-size:10px;font-weight:500;color:var(--rio-muted);">v${VERSION}</span></div>
-              <div class="rio-sub">${esc(hdrSubText)}</div>
-            </div>
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>
-            <button class="rio-btn" data-act="toggle-panel">—</button>
-          </div>
-        </div>
-        ${driftBanner}
-        ${(STATE.executionProgress && STATE.executionProgress.active) ? renderExecutionProgressBar(true) : ''}
-        <div class="rio-tabs">
-          <button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button>
-          <button class="rio-tab ${STATE.activeTab === 'equip' ? 'active' : ''}" data-act="tab" data-tab="equip">${L('Equipar', 'Equip')}</button>
-          <button class="rio-tab ${STATE.activeTab === 'skills_stats' ? 'active' : ''}" data-act="tab" data-tab="skills_stats">${L('Skills & Stats', 'Skills & Stats')}</button>
-          <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${totalPending})</button>
-          <button class="rio-tab ${STATE.activeTab === 'rules' ? 'active' : ''}" data-act="tab" data-tab="rules">${L('Regras', 'Rules')}</button>
-          <button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" data-act="tab" data-tab="diag">${L('Diag.', 'Diag.')}</button>
-        </div>
-        <div class="rio-body">${bodyHtml}</div>
+        <div id="rio-hdr-slot">${hdrHtml}</div>
+        <div id="rio-drift-slot">${driftBanner}</div>
+        <div id="rio-progress-slot">${progressHtml}</div>
+        <div class="rio-tabs" id="rio-tabs-slot">${tabsHtml}</div>
+        <div class="rio-body" id="rio-body-slot">${bodyHtml}</div>
       </div>
-      ${toastHtml}
+      <div id="rio-toast-slot">${toastHtml}</div>
     `;
     bindEvents(root);
+    const mountedBody = typeof root.querySelector === 'function' ? root.querySelector('.rio-body') : null;
+    if (mountedBody && typeof mountedBody.addEventListener === 'function') {
+      mountedBody.addEventListener('scroll', () => {
+        STATE.tabScrollMap[STATE.activeTab] = Math.max(0, num(mountedBody.scrollTop, 0));
+      }, { passive: true });
+      const targetTab = STATE.activeTab;
+      STATE.lastRenderedTab = targetTab;
+      const savedTop = Math.max(0, num(STATE.tabScrollMap[targetTab], 0));
+      mountedBody.scrollTop = savedTop;
+      const restore = () => {
+        if (STATE.disposed || STATE.activeTab !== targetTab || !mountedBody) return;
+        mountedBody.scrollTop = savedTop;
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+      else setTimeout(restore, 0);
+    } else {
+      STATE.lastRenderedTab = STATE.activeTab;
+    }
   }
 
   let renderQueued = false;
@@ -10932,6 +11263,7 @@
         recordCalibrationObservation(read.save);
         scheduleInventoryIndexUpdate(read.save);
         safeSection('detectSchemaDrift', () => detectSchemaDrift(read.save));
+        safeSection('storageAudit', () => auditGameStorageKeys(STATE.saveKey));
         STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
         STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(read.save, { force: !!force }), null);
         STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(read.save, { force: !!force }), null);
@@ -11216,6 +11548,9 @@
       verifyCommittedSaveReadback,
       reloadGameWithCommittedSave,
       verifyPendingReloadReadback,
+      isCardCompatibleWithSlot,
+      isNoOpSimulationItem,
+      getTabScrollMap: () => Object.assign({}, STATE.tabScrollMap),
       getLastStorageAudit: () => STATE.lastStorageAudit,
       getLastLiveSyncDiagnostics: () => STATE.lastLiveSyncDiagnostics,
       getExecutionProgress: () => STATE.executionProgress,
