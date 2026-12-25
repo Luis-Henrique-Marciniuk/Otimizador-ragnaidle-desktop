@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.9
+// @version      0.1.10
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.9';
+  const VERSION = '0.1.10';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -352,17 +352,19 @@
         sustainedWeight: 1.25,
         ascensionBonusWeight: 1.45,
         supportUptimeBonus: 1.45,
-        // Multiplicative support buff stacking on DPS carries in WB (0, 1, 2, 3 supports)
+        // Multiplicative support buff stacking on DPS carries in WB (0, 1, 2, 3 dedicated supports)
         supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
-        // Extra aura multiplier per distinct support class beyond the 1st
+        // Fractional weight for hybrid non-support buffers (e.g. Tank with PA_GOSPEL)
+        hybridTankBuffWeight: 0.35,
+        // Extra aura multiplier per distinct dedicated support class beyond the 1st
         uniqueSupportBonus: 0.10,
-        // Hypercarry funnel bonus when 2+ supports funnel buffs onto a single DPS carry
+        // Hypercarry funnel bonus when 2+ dedicated supports funnel buffs onto a single DPS carry
         hypercarryFunnelBonus: 1.18,
         // Share factor when multiple DPS compete for limited buff/debuff windows (index = dpsCount)
         dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
-        // Personal damage weight of support & tank roles in WB
-        supportPersonalDpsFactor: 0.60,
-        tankPersonalDpsFactor: 0.65,
+        // Personal damage weight of dedicated support & tank roles in WB (tank < support)
+        supportPersonalDpsFactor: 0.55,
+        tankPersonalDpsFactor: 0.40,
       },
       covil: {
         labelPt: 'Covil',
@@ -406,8 +408,8 @@
         key: 'equip10Slots',
         source: 'save_v3',
         confidence: 'high',
-        pt: '10 slots canonicos (rightHand..acc2) + avaliacao em par acc1/acc2 com hard veto em matFav, minRefineProtect e quarentena de nao identificados.',
-        en: '10 canonical slots (rightHand..acc2) + pairwise acc1/acc2 evaluation with matFav veto, minRefineProtect, and unidentified quarantine.',
+        pt: '10 slots canonicos (rightHand..acc2) + avaliacao em par acc1/acc2 com hard veto em matFav (item e raiz save.matFav), minRefineProtect e quarentena. Slot/categoria inferidos via aegis/kind quando ausentes (confianca media sem stats embutidos).',
+        en: '10 canonical slots (rightHand..acc2) + pairwise acc1/acc2 evaluation with matFav veto (item and save.matFav), minRefineProtect, and quarantine. Slot/category inferred via aegis/kind when absent (medium confidence without inline stats).',
       },
       {
         key: 'gemsAndCards',
@@ -427,22 +429,22 @@
         key: 'sixArchetypes',
         source: 'wiki_official',
         confidence: 'high',
-        pt: 'Os 6 Arquetipos oficiais (Alcateia 630%, Harmonia 580%, Regencia 520%, Letalidade 930%, Sentinela 960%, Encadear 500%) com piso 40 / teto 130 nos atributos distribuidos; apenas o maior canal ativo aplica.',
-        en: 'Official 6 Archetypes (Pack 630%, Harmony 580%, Regency 520%, Lethality 930%, Sentinel 960%, Chain 500%) with floor 40 / cap 130 on distributed stats; only highest active channel applies.',
+        pt: 'Os 6 Arquetipos oficiais (Alcateia 630%, Harmonia 580%, Regencia 520%, Letalidade 930%, Sentinela 960%, Encadear 500%) com piso 40 / teto 130 nos atributos distribuidos. Apenas arquetipos ofensivos escalam DPS; Sentinela escala apenas EHP/sobrevivencia; Regencia escala amplificacao de buffs.',
+        en: 'Official 6 Archetypes (Pack 630%, Harmony 580%, Regency 520%, Lethality 930%, Sentinel 960%, Chain 500%) with floor 40 / cap 130 on distributed stats. Only offensive archetypes scale DPS; Sentinel scales EHP/survival only; Regency scales party buff amplification.',
       },
       {
         key: 'partyVsSelfBuffs',
         source: 'wiki_official',
         confidence: 'medium',
-        pt: 'Buffs de grupo (PA_GOSPEL, AB_CLEMENTIA, AB_EXPIATIO, AB_SECRAMENT, AB_EPICLESIS, MI_WINDWALK_MI, MI_TALENT, CG_MARIONETTE) empilham no DPS; self-buffs ficam individuais. Curva exata de uptime e aproximada.',
-        en: 'Party buffs stack onto DPS carries while self-buffs remain individual. Exact uptime curves are simulated approximations.',
+        pt: 'No WB, suportes dedicados tem peso 1.0 no empilhamento de buffs (com bonus de Regencia); Tank com buff hibrido (ex.: PA_GOSPEL) tem peso fracionado (0.35) e menor DPS base. Self-buffs ficam individuais.',
+        en: 'In WB, dedicated supports carry 1.0 buff-stack weight (plus Regency amplification); hybrid-buff Tanks (e.g., PA_GOSPEL) carry fractional weight (0.35) and lower base DPS. Self-buffs remain individual.',
       },
       {
         key: 'targetAndModeScaling',
         source: 'simulation_approx',
         confidence: 'medium',
-        pt: 'Escalonamento por quantidade de alvos (1..50), ameaca por andar da Torre, stacking Hypercarry no WB, custo/h do Covil e mitigacao por camada do Abismo.',
-        en: 'Target count scaling (1..50), Tower floor threat, WB Hypercarry stacking, Lair net/h upkeep, and Abyss depth mitigation curve.',
+        pt: 'Ranking dps_first sem vies artificial de Tank nos 4 modos (wb, torre, covil, abismo). Escalonamento por quantidade de alvos (1..50), ameaca da Torre, WB Hypercarry, custo/h do Covil e mitigacao do Abismo.',
+        en: 'dps_first ranking without artificial Tank bias across all 4 modes (wb, torre, covil, abismo). Target count scaling (1..50), Tower threat, WB Hypercarry, Lair net/h, and Abyss mitigation.',
       },
       {
         key: 'ehpAndWipeModel',
@@ -644,9 +646,9 @@
       sigParts.push(`wc:${num(save.wipeCount, 0)}:${num(save.deaths, 0)}`);
     }
     const heroes = Array.isArray(save.heroes) ? save.heroes : [];
-    const deadHeroes = heroes.filter((h) => h && isPlainObject(h.stats) && num(h.stats.maxHp, 0) > 0 && h.stats.hp === 0);
+    const deadHeroes = heroes.filter((h) => h && (h.alive === false || (isPlainObject(h.stats) && num(h.stats.maxHp, 0) > 0 && h.stats.hp === 0)));
     if (deadHeroes.length > 0) {
-      sigParts.push(`hp0:${deadHeroes.length}:${meta.saveSeq || ''}`);
+      sigParts.push(`dead:${deadHeroes.length}:${meta.saveSeq || ''}`);
     }
     if (!sigParts.length) return false;
     const sig = sigParts.join('|');
@@ -1284,8 +1286,35 @@
     return 0;
   }
 
-  function isItemMatFav(item) {
-    return !!(item && typeof item === 'object' && item.matFav === true);
+  function getSaveMatFavSet(saveOpt) {
+    const save = saveOpt || STATE.save || null;
+    const out = new Set();
+    if (!save || typeof save !== 'object') return out;
+    const mf = save.matFav;
+    if (Array.isArray(mf)) {
+      mf.forEach((v) => {
+        const s = String(v || '').trim().toLowerCase();
+        if (s) out.add(s);
+      });
+    } else if (isPlainObject(mf)) {
+      Object.keys(mf).forEach((k) => {
+        if (mf[k]) out.add(String(k).trim().toLowerCase());
+      });
+    }
+    return out;
+  }
+
+  function isItemMatFav(item, saveOpt) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.matFav === true) return true;
+    const mfSet = getSaveMatFavSet(saveOpt);
+    if (!mfSet.size) return false;
+    const keys = [item.uid, typeof item.aegis === 'string' ? item.aegis : '', item.defId, item.id];
+    for (let i = 0; i < keys.length; i++) {
+      const k = String(keys[i] || '').trim().toLowerCase();
+      if (k && mfSet.has(k)) return true;
+    }
+    return false;
   }
 
   function isItemAegis(item) {
@@ -1302,16 +1331,55 @@
     return BALANCE_CONFIG.slotAliases[k] || '';
   }
 
+  function inferItemSlotAndKind(item) {
+    if (!item || typeof item !== 'object') return { category: 'other', slot: '', inferredFromAegis: false };
+    const explicitSlot = item.slot || item.equipSlot || item.slotType || item.equipType || item.wearSlot || item.part || item.position;
+    if (explicitSlot) {
+      const normExp = normalizeSlotName(explicitSlot);
+      if (normExp) return { category: 'equip', slot: normExp, inferredFromAegis: false };
+      if (/(accessory|acessorio|ring|anel)/i.test(String(explicitSlot))) {
+        return { category: 'equip', slot: 'acc1', inferredFromAegis: false };
+      }
+    }
+    const rawKind = String(item.kind || item.type || item.subType || item.category || '').trim().toLowerCase();
+    if (/(card|carta)/.test(rawKind)) return { category: 'card', slot: '', inferredFromAegis: false };
+    if (/(gem|gema|rune|runa|jewel|orb)/.test(rawKind)) return { category: 'gem', slot: '', inferredFromAegis: false };
+    if (/(material|mat|consum|potion|pot|etc|usable|misc)/.test(rawKind)) return { category: 'material', slot: '', inferredFromAegis: false };
+    if (rawKind) {
+      const normKind = normalizeSlotName(rawKind);
+      if (normKind) return { category: 'equip', slot: normKind, inferredFromAegis: false };
+      if (/(offhand|shield|escudo|buckler)/.test(rawKind)) return { category: 'equip', slot: 'leftHand', inferredFromAegis: false };
+      if (/(weapon|arma)/.test(rawKind)) return { category: 'equip', slot: 'rightHand', inferredFromAegis: false };
+      if (/(accessory|acessorio|ring|anel)/.test(rawKind)) return { category: 'equip', slot: 'acc1', inferredFromAegis: false };
+    }
+
+    const aegisId = `${typeof item.aegis === 'string' ? item.aegis : ''} ${item.defId || ''} ${item.name || ''}`.toLowerCase();
+    if (aegisId.trim()) {
+      if (/(_card\b|\bcard_|carta)/.test(aegisId)) return { category: 'card', slot: '', inferredFromAegis: true };
+      if (/(\bgem_|_gem\b|\brune\b|\bjewel\b)/.test(aegisId)) return { category: 'gem', slot: '', inferredFromAegis: true };
+      if (/(shield|buckler|guard|targe|grimoire|tome|offhand|escudo)/.test(aegisId)) return { category: 'equip', slot: 'leftHand', inferredFromAegis: true };
+      if (/(sword|blade|bow|staff|rod|wand|mace|axe|spear|lance|katar|dagger|knife|knuckle|fist|whip|instrument|lute|guitar|ether_bag|bag_|gun|rifle|cannon|book|hammer|scythe|claw|katana)/.test(aegisId)) return { category: 'equip', slot: 'rightHand', inferredFromAegis: true };
+      if (/(armor|plate|mail|robe|coat|tunic|suit|vest|mantle|brigandine|corset)/.test(aegisId)) return { category: 'equip', slot: 'armor', inferredFromAegis: true };
+      if (/(manteau|cloak|cape|muffler|wing|shawl|garment|capa)/.test(aegisId)) return { category: 'equip', slot: 'garment', inferredFromAegis: true };
+      if (/(boots|shoes|greaves|sandals|slippers|sabatons|botas)/.test(aegisId)) return { category: 'equip', slot: 'shoes', inferredFromAegis: true };
+      if (/(glasses|sunglasses|mask|visor|monocle|ears|eyepatch|headmid|_mid)/.test(aegisId)) return { category: 'equip', slot: 'headMid', inferredFromAegis: true };
+      if (/(scarf|pipe|cigar|mouth|balloon|headlow|_low|rose_mouth)/.test(aegisId)) return { category: 'equip', slot: 'headLow', inferredFromAegis: true };
+      if (/(helm|hat|crown|cap|tiara|circlet|beret|diadem|ribbon|bandana|hood_top|headtop|coroa|elmo)/.test(aegisId)) return { category: 'equip', slot: 'headTop', inferredFromAegis: true };
+      if (/(ring|earring|brooch|glove|pendant|necklace|rosary|clip|belt|charm|signet|emblem|medallion|bracer|\bacc\b|anel|colar)/.test(aegisId)) return { category: 'equip', slot: 'acc1', inferredFromAegis: true };
+    }
+    return { category: rawKind === 'equip' ? 'equip' : 'other', slot: '', inferredFromAegis: false };
+  }
+
   function computeItemSig(item) {
     if (!item || typeof item !== 'object') return '';
     const ref = getItemRefine(item);
     const idf = item.identified === false ? '0' : '1';
-    const mf = item.matFav === true ? '1' : '0';
+    const mf = isItemMatFav(item) ? '1' : '0';
     const ae = isItemAegis(item) ? '1' : '0';
-    const slot = normalizeSlotName(item.slot || item.equipSlot || item.type || '');
+    const inf = inferItemSlotAndKind(item);
     const cardsLen = Array.isArray(item.cards) ? item.cards.filter(Boolean).length : 0;
     const gemsLen = Array.isArray(item.gems) ? item.gems.filter(Boolean).length : 0;
-    return `${ref}|${idf}|${mf}|${ae}|${slot}|${cardsLen}|${gemsLen}`;
+    return `${ref}|${idf}|${mf}|${ae}|${inf.category}:${inf.slot}|${cardsLen}|${gemsLen}`;
   }
 
   // Deterministic safety precedence:
@@ -1421,17 +1489,21 @@
     }
   }
 
-  function indexOneInventoryEntry(uid, item) {
+  function indexOneInventoryEntry(uid, item, saveOpt) {
     const sig = computeItemSig(item);
     const prev = INVENTORY_INDEX.map.get(uid);
-    if (prev && prev.sig === sig && prev.item === item) return;
+    const matFav = isItemMatFav(item, saveOpt);
+    if (prev && prev.sig === sig && prev.item === item && prev.matFav === matFav) return;
+    const inf = inferItemSlotAndKind(item);
     INVENTORY_INDEX.map.set(uid, {
       uid,
       refine: getItemRefine(item),
       identified: item.identified !== false,
       aegis: isItemAegis(item),
-      matFav: isItemMatFav(item),
-      slot: normalizeSlotName(item.slot || item.equipSlot || item.type || ''),
+      aegisId: typeof item.aegis === 'string' ? item.aegis : '',
+      kind: inf.category,
+      matFav,
+      slot: inf.slot,
       sig,
       item,
     });
@@ -1521,12 +1593,13 @@
     const seen = new Set();
     for (let i = 0; i < entries.length; i++) {
       seen.add(entries[i].uid);
-      indexOneInventoryEntry(entries[i].uid, entries[i].item);
+      indexOneInventoryEntry(entries[i].uid, entries[i].item, save);
     }
     INVENTORY_INDEX.map.forEach((_, uid) => {
       if (!seen.has(uid)) INVENTORY_INDEX.map.delete(uid);
     });
     INVENTORY_INDEX.totalItems = entries.length;
+    INVENTORY_INDEX.chunkCount = entries.length > 0 ? Math.max(1, Math.ceil(entries.length / INVENTORY_CHUNK_SIZE)) : 0;
     INVENTORY_INDEX.entries = [];
     INVENTORY_INDEX.cursor = 0;
     INVENTORY_INDEX.sweeping = false;
@@ -1651,7 +1724,8 @@
 
   function getItemDefId(item) {
     if (!item || typeof item !== 'object') return '';
-    const vals = [item.defId, item.templateId, item.baseId, item.itemKey, item.key, item.code, item.itemId, item.name, item.id];
+    const aegisStr = typeof item.aegis === 'string' ? item.aegis.trim() : '';
+    const vals = [item.defId, item.templateId, aegisStr, item.baseId, item.itemKey, item.key, item.code, item.itemId, item.name, item.id];
     for (let i = 0; i < vals.length; i++) {
       if (vals[i] !== undefined && vals[i] !== null && String(vals[i]).trim() !== '') {
         return String(vals[i]).trim();
@@ -1791,6 +1865,7 @@
     };
     readAny(hero.k);
     readAny(hero.skills);
+    readAny(hero.activeSkills);
     readAny(hero.skillLevels);
     readAny(hero.learnedSkills);
     if (isPlainObject(hero.loadout)) readAny(hero.loadout.levels);
@@ -2175,11 +2250,15 @@
     if (asc.survival > 0) score += (survival > 0 ? 1 : 0.4) * Math.min(20, asc.survival * 0.10);
 
     if (score === 0) {
-      score = (num(item.power || item.score || item.ilvl || item.itemLevel, 0) + num(item.rarity, 0) * 16 + refBonus) * presetCfg.combatWeight;
+      const hasAegisOrKind = (typeof item.aegis === 'string' && item.aegis.trim() !== '') || (typeof item.kind === 'string' && item.kind.trim() !== '');
+      score = (num(item.power || item.score || item.ilvl || item.itemLevel, 0) + num(item.rarity, 0) * 16 + refBonus + (hasAegisOrKind ? 10 : 0)) * presetCfg.combatWeight * awakenMul;
     }
 
     score *= slotW;
     const unmapped = parsed.unmapped.concat(loadout.unmapped, asc.unmapped);
+    if (Object.keys(st).length === 0 && ((typeof item.aegis === 'string' && item.aegis.trim() !== '') || (typeof item.kind === 'string' && item.kind.trim() !== ''))) {
+      unmapped.push('item.catalogStats');
+    }
     if (hero && hero.skills !== undefined && hero.skills !== null && !Array.isArray(hero.skills) && !isPlainObject(hero.skills)) {
       unmapped.push('hero.skills');
     }
@@ -2279,11 +2358,10 @@
 
   function itemMatchesSlot(item, canonicalSlot) {
     if (!item || typeof item !== 'object') return false;
-    const raw = item.slot || item.equipSlot || item.slotType || item.equipType || item.wearSlot || item.part || item.position || item.subType || item.type || item.category || '';
-    const norm = normalizeSlotName(raw);
-    if (!norm) {
-      return /(accessory|acessorio|ring|anel)/i.test(String(raw)) && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2');
-    }
+    const inf = inferItemSlotAndKind(item);
+    if (inf.category === 'card' || inf.category === 'gem' || inf.category === 'material') return false;
+    const norm = inf.slot;
+    if (!norm) return false;
     if (norm === canonicalSlot) return true;
     if ((norm === 'acc1' || norm === 'acc2') && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2')) return true;
     return false;
@@ -2292,7 +2370,8 @@
   function formatItemLabel(item) {
     if (!item || typeof item !== 'object') return L('(vazio)', '(empty)');
     const ref = getItemRefine(item);
-    const base = String(item.name || item.defName || item.defId || item.itemId || item.id || item.uid || 'item');
+    const aegisStr = typeof item.aegis === 'string' ? item.aegis.trim() : '';
+    const base = String(item.name || item.defName || item.defId || aegisStr || item.itemId || item.id || item.uid || 'item');
     return ref > 0 ? `+${ref} ${base}` : base;
   }
 
@@ -2782,6 +2861,8 @@
     return Object.assign({}, chosen, { hintPt, hintEn });
   }
 
+  const OFFENSIVE_ARCHETYPES = new Set(['alcateia', 'harmonia', 'letalidade', 'encadear']);
+
   function evaluateSingleHeroForMode(hero, idx, mode, targetNum, invMap, currentMap, saveOpt) {
     const role = resolveEffectiveHeroRole(hero, idx);
     const created = isHeroCreated(hero);
@@ -2878,9 +2959,19 @@
 
     const baseAtk = num(st.atk, 0) + num(st.matk, 0) + lvl * 6;
     const baseDef = totalDef + totalMdef + totalHp * 0.04 + lvl * 4;
-    const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0) * archScale;
+    // Archetypes by real domain function:
+    // - Offensive archetypes (Alcateia, Harmonia, Letalidade, Encadear) boost burst/DPS.
+    // - Sentinela scales ONLY EHP/survival (NEVER personal DPS).
+    // - Regencia scales ONLY party buff amplification onto DPS carries (NEVER personal DPS).
+    const isOffensiveArch = !!(archetype && archetype.active && OFFENSIVE_ARCHETYPES.has(archetype.id));
+    const isSentinelaArch = !!(archetype && archetype.active && archetype.id === 'sentinela');
+    const isRegenciaArch = !!(archetype && archetype.active && archetype.id === 'regencia');
+    const offArchScale = isOffensiveArch ? archScale : 1.0;
+    const regenciaBuffBonusPct = isRegenciaArch ? Math.min(40, Math.round(num(archetype.channelPct, 0) * 0.08)) : 0;
+
+    const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0) * offArchScale;
     const survival = (baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0) + redGeralPct * 8 + dmgRedPct * 8 + guardMastery * 10)
-      * (archetype && archetype.active && archetype.id === 'sentinela' ? archScale : 1.0);
+      * (isSentinelaArch ? archScale : 1.0);
     const farm = gearScore + zenyPct * 2.5 + expPct * 1.8 + dropPct * 2.2 + asc.farm;
 
     return {
@@ -2894,8 +2985,9 @@
       eligibleForImmediateSwap: true,
       hasPartyBuff: !!(archetype && archetype.hasPartyBuff),
       buffPotPct: archetype ? num(archetype.buffPotPct, 0) : 0,
+      regenciaBuffBonusPct,
       archetype,
-      power: mode === 'wb' ? burst : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
+      power: mode === 'wb' ? (role === 'support' ? burst + (archetype ? num(archetype.buffPotPct, 0) : 0) * 5 + regenciaBuffBonusPct * 10 : burst) : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
       survival,
       farm,
       burst,
@@ -3067,32 +3159,44 @@
     const hasTank = tankCount > 0;
     const hasSupport = supportCount > 0;
 
-    // Recognize BOTH dedicated support heroes AND hybrid party-buffers (e.g., Royal Guard with PA_GOSPEL + buff_pot)
-    const bufferHeroes = list.filter((h) => normalizeRole(h.role) === 'support' || h.hasPartyBuff === true);
-    const effectiveSupportCount = Math.min(3, bufferHeroes.length);
-    const uniqueSupportClasses = new Set(bufferHeroes.map((h) => h.classId || h.heroId)).size;
-    const totalBuffPotPct = bufferHeroes.reduce((acc, h) => acc + Math.max(0, num(h.buffPotPct, 0)), 0);
-    const buffPotMul = 1 + Math.min(0.35, totalBuffPotPct / 200);
+    // Dedicated supports carry full 1.0 buff-stack weight (+ Regencia amplification).
+    // Hybrid non-support party-buffers (e.g., Tank with PA_GOSPEL) carry fractional weight (<= 0.35).
+    const hybridW = Math.min(0.35, Math.max(0, num(wbCfg.hybridTankBuffWeight, 0.35)));
+    const dedicatedSupports = list.filter((h) => normalizeRole(h.role) === 'support');
+    const hybridBuffers = list.filter((h) => normalizeRole(h.role) !== 'support' && h.hasPartyBuff === true);
+    const rawSupportWeight = dedicatedSupports.length * 1.0 + hybridBuffers.length * hybridW;
+    const effectiveSupportWeight = Math.min(3, rawSupportWeight);
+    const uniqueSupportClasses = new Set(dedicatedSupports.map((h) => h.classId || h.heroId)).size;
+    const totalBuffPotPct =
+      dedicatedSupports.reduce((acc, h) => acc + Math.max(0, num(h.buffPotPct, 0)) + Math.max(0, num(h.regenciaBuffBonusPct, 0)), 0)
+      + hybridBuffers.reduce((acc, h) => acc + Math.max(0, num(h.buffPotPct, 0)) * hybridW, 0);
+    const buffPotMul = 1 + Math.min(0.45, totalBuffPotPct / 200);
 
-    // WB Hypercarry model: multiplicative buff stacking on DPS carries, NO tank penalty in WB
+    // WB Hypercarry model: linearly interpolate fractional support weight along [1.00, 1.55, 2.35, 3.55]
     const supStackArr = Array.isArray(wbCfg.supportStackOnDps) ? wbCfg.supportStackOnDps : [1.00, 1.55, 2.35, 3.55];
-    const wbSupportStack = supStackArr[Math.min(supStackArr.length - 1, effectiveSupportCount)] || 1.0;
-    const wbUniqueSupMul = 1 + Math.max(0, uniqueSupportClasses - 1) * num(wbCfg.uniqueSupportBonus, 0.10);
-    const wbFunnelMul = (dpsCount === 1 && effectiveSupportCount >= 2) ? num(wbCfg.hypercarryFunnelBonus, 1.18) : 1.0;
+    const wLo = Math.floor(effectiveSupportWeight);
+    const wHi = Math.min(supStackArr.length - 1, Math.ceil(effectiveSupportWeight));
+    const wFrac = effectiveSupportWeight - wLo;
+    const wbSupportStack = (supStackArr[wLo] || 1.0) + ((supStackArr[wHi] || supStackArr[wLo] || 1.0) - (supStackArr[wLo] || 1.0)) * wFrac;
+    const wbUniqueSupMul = 1 + Math.max(0, uniqueSupportClasses - 1) * num(wbCfg.uniqueSupportBonus, 0.10) + (hybridBuffers.length > 0 ? 0.03 : 0);
+    const wbFunnelMul = (dpsCount === 1 && dedicatedSupports.length >= 2 && tankCount === 0)
+      ? num(wbCfg.hypercarryFunnelBonus, 1.18)
+      : ((dpsCount === 1 && effectiveSupportWeight >= 2 && tankCount > 0) ? 1.06 : 1.0);
     const dpsShareArr = Array.isArray(wbCfg.dpsShareFactors) ? wbCfg.dpsShareFactors : [0.00, 1.00, 0.78, 0.64, 0.56];
     const wbDpsShareMul = dpsShareArr[Math.min(dpsShareArr.length - 1, dpsCount)] || 0.56;
     const wbCarryTotalMul = wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul * wbDpsShareMul;
     const wbSupportBuffPct = Math.round((wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul - 1) * 100);
     const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (safeMode === 'wb' ? (1 + Math.max(0, targetCount - 1) * 0.18) : 1.0);
-    const wbSupPersonal = num(wbCfg.supportPersonalDpsFactor, 0.60);
-    const wbTankPersonal = num(wbCfg.tankPersonalDpsFactor, 0.65);
+    const wbSupPersonal = num(wbCfg.supportPersonalDpsFactor, 0.55);
+    const wbTankPersonal = num(wbCfg.tankPersonalDpsFactor, 0.40);
 
-    // Non-WB synergy (Torre/Abismo keep Tank+Support survival priority; Covil scales smoothly with supports)
-    const tankMul = hasTank ? 1.08 : 0.94;
+    // Zero artificial Tank DPS bias in dps_first across ALL 4 modes (wb, torre, covil, abismo).
+    // Tank bonus applies ONLY in survival_adaptive mode.
+    const tankMul = objMode === 'survival_adaptive' ? (hasTank ? 1.08 : 0.94) : 1.0;
     const dpsMul = dpsCount >= 1 ? 1.05 : 0.85;
     const modeSupportMul = safeMode === 'covil'
-      ? (1 + effectiveSupportCount * 0.18)
-      : (1 + effectiveSupportCount * 0.16);
+      ? (1 + effectiveSupportWeight * 0.18)
+      : (1 + effectiveSupportWeight * 0.16);
     const synergyMul = safeMode === 'wb'
       ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul)
       : (tankMul * modeSupportMul * dpsMul);
@@ -3232,11 +3336,17 @@
 
   function matchHeroClassId(hero) {
     if (!hero || typeof hero !== 'object') return '';
-    // Check official Builder v3 key (Base|Branch|Tier) FIRST for exact class precision
+    // Check official Builder v3 key (Base|Branch|Tier) FIRST, then job + classBranch
     const rawKey = String(hero.classKey || hero.c || hero.builderKey || '').trim().toLowerCase();
     if (rawKey) {
       for (let i = 0; i < RAGNAIDLE_CLASSES.length; i++) {
         if (RAGNAIDLE_CLASSES[i].builderKey.toLowerCase() === rawKey) return RAGNAIDLE_CLASSES[i].id;
+      }
+    }
+    if (hero.job && hero.classBranch) {
+      const prefix = `${String(hero.job).trim().toLowerCase()}|${String(hero.classBranch).trim().toLowerCase()}|`;
+      for (let i = 0; i < RAGNAIDLE_CLASSES.length; i++) {
+        if (RAGNAIDLE_CLASSES[i].builderKey.toLowerCase().startsWith(prefix)) return RAGNAIDLE_CLASSES[i].id;
       }
     }
     const raw = `${hero.classId || ''} ${hero.className || ''} ${hero.job || ''} ${hero.name || ''}`.toLowerCase();
@@ -3497,7 +3607,7 @@
       return typeof v;
     };
 
-    const topKeys = Object.keys(save).sort().slice(0, 60);
+    const topKeys = Object.keys(save).sort().slice(0, 120);
     for (let i = 0; i < topKeys.length; i++) {
       const k = topKeys[i];
       fp[k] = tagOf(save[k]);
@@ -3537,6 +3647,11 @@
     });
     return { added, removed, typeChanged };
   }
+
+  const BENIGN_OPTIONAL_SAVE_KEYS = new Set([
+    'leaderId', 'spPotionsStraw', 'foodBuffs', 'achSeen', 'gearClaimsPending',
+    'achAguardando', 'potionsOrange', 'potionsSlim', 'magnifiers', 'battlePass',
+  ]);
 
   function detectSchemaDrift(save, opts) {
     const o = opts || {};
@@ -3579,7 +3694,8 @@
       const savedFp = PROFILE_CONFIG.schemaFingerprint;
       if (isPlainObject(savedFp) && Object.keys(savedFp).length > 0) {
         diff = diffFingerprints(savedFp, curFp);
-        if (diff.removed.length > 0 || diff.typeChanged.length > 0) {
+        const breakingRemoved = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k));
+        if (breakingRemoved.length > 0 || diff.typeChanged.length > 0) {
           modulesAffected.add('schemaFingerprint');
         }
       } else if (!o.dryRun && missingFields.length === 0 && invalidValues.length === 0) {
@@ -3587,7 +3703,8 @@
       }
     }
 
-    const ok = missingFields.length === 0 && invalidValues.length === 0 && diff.removed.length === 0 && diff.typeChanged.length === 0;
+    const breakingRemovedFinal = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k));
+    const ok = missingFields.length === 0 && invalidValues.length === 0 && breakingRemovedFinal.length === 0 && diff.typeChanged.length === 0;
     const report = {
       ok,
       checkedAt: new Date().toISOString(),
@@ -3979,14 +4096,9 @@
     }
     invMap.forEach((meta, uid) => {
       if (equippedUids.has(uid)) return;
-      const t = String(meta.item.type || meta.item.kind || meta.item.category || meta.item.subType || '').toLowerCase();
-      const nm = String(meta.item.name || '').toLowerCase();
-      if (/(gem|gema|rune|runa|jewel|orb|stone)/.test(t) || /(gem|gema|rune|runa|jewel|orb)/.test(nm)) {
-        pushFreeGem(uid, meta.item);
-      }
-      if (/(card|carta)/.test(t) || /\b(card|carta)\b/.test(nm)) {
-        pushFreeCard(uid, meta.item);
-      }
+      const inf = inferItemSlotAndKind(meta.item);
+      if (inf.category === 'gem') pushFreeGem(uid, meta.item);
+      if (inf.category === 'card') pushFreeCard(uid, meta.item);
     });
 
     // 3) Gems, Cards, Skills & Attributes on ALL heroes in the Best Candidate Formation
@@ -6824,6 +6936,9 @@
       findActiveSaveKey,
       readSaveReadOnly,
       classifyItemSafety,
+      inferItemSlotAndKind,
+      getSaveMatFavSet,
+      isItemMatFav,
       scheduleInventoryIndexUpdate,
       flushInventoryIndexSync,
       summarizeInventoryGuards,
