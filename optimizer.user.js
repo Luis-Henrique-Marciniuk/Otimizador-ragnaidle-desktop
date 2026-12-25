@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.7
+// @version      0.1.8
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.7';
+  const VERSION = '0.1.8';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -109,11 +109,22 @@
   // Official Wiki Party Buff skills (single-target self-buffs do NOT activate Regencia!).
   const PARTY_BUFF_SKILLS = new Set([
     'PA_GOSPEL', 'RG3_KINGSGRACE', 'RG3_FAITH', 'PA_SACRIFICE',
-    'AB_CLEMENTIA', 'AB_EXPIATIO', 'AB_SECRAMENT', 'AB_EPICLESIS',
+    'AB_CLEMENTIA', 'AB_EXPIATIO', 'AB_SECRAMENT', 'AB_EPICLESIS', 'AB_OFFERTORIUM',
     'AB_HEALPARTY', 'AB_LAUDA', 'AL_INCAGI', 'PR_SANCTUARY', 'HP_BASILICA',
-    'MI_WINDWALK_MI', 'MI_TALENT', 'MI_DONTFORGETME', 'CG_MARIONETTE', 'CG_LONGINGFREEDOM',
-    'SO_STRIKING', 'SO_ELEMENTAL', 'SR_SOULLINK',
+    'PR_BLESSING', 'PR_MAGNIFICAT', 'PR_IMPOSITIO', 'PR_GLORIA',
+    'MI_WINDWALK_MI', 'MI_TALENT', 'MI_DONTFORGETME', 'MI_HARMONIZE', 'MI_RUSH_WINDMILL',
+    'CG_MARIONETTE', 'CG_LONGINGFREEDOM', 'BA_POEMBRAGI', 'BA_APPLEIDUN',
+    'DC_SERVICEFORYOU', 'DC_FORTUNEKISS', 'WA_SWING',
+    'SO_STRIKING', 'SO_ELEMENTAL', 'SO_WARMER', 'SO_SPELLFIST',
+    'SL_KAITE', 'SL_KAAHI', 'SL_KAUPE', 'SL_SKE', 'SR_SOULLINK', 'SR_CURSED',
   ]);
+
+  function isPartyBuffSkillCode(code) {
+    const k = String(code || '').trim().toUpperCase();
+    if (!k) return false;
+    if (PARTY_BUFF_SKILLS.has(k)) return true;
+    return /^(AB_(CLEMENTIA|EXPIATIO|SECRAMENT|EPICLESIS|HEALPARTY|LAUDA|OFFERTORIUM)|PR_(BLESSING|MAGNIFICAT|IMPOSITIO|GLORIA|SANCTUARY)|PA_GOSPEL|MI_(WINDWALK|TALENT|DONTFORGETME|HARMONIZE)|SL_(KAITE|KAAHI|KAUPE|SKE)|SR_SOULLINK|SO_(STRIKING|ELEMENTAL|WARMER)|BA_(POEMBRAGI|APPLEIDUN)|DC_(SERVICEFORYOU|FORTUNEKISS))/.test(k);
+  }
 
   // ------------------------------------------------------- Centralized BALANCE_CONFIG
   const BALANCE_CONFIG = {
@@ -836,6 +847,8 @@
     lastSimulation: null,
     simFilter: 'all',
     expandedSimCats: { equip: false, gems: false, cards: false, skills: false, stats: false, characters: false },
+    selectedHeroDetailId: '',
+    showChangesPreview: true,
     queue: [],
     executionMode: 'readonly_sim',
     lastExecutionLog: null,
@@ -1392,36 +1405,201 @@
     return normalizeRole(detectHeroRole(hero));
   }
 
-  function parseAscensionBonus(hero) {
-    const rawAsc = hero && (hero.ascension !== undefined ? hero.ascension : hero.x);
-    const w = BALANCE_CONFIG.ascensionWeights;
-    const info = { total: 0, burst: 0, survival: 0, farm: 0, nodes: {}, unmapped: [] };
-    if (!rawAsc) return info;
+  function getItemDefId(item) {
+    if (!item || typeof item !== 'object') return '';
+    const vals = [item.defId, item.templateId, item.baseId, item.itemKey, item.key, item.code, item.itemId, item.name, item.id];
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i] !== undefined && vals[i] !== null && String(vals[i]).trim() !== '') {
+        return String(vals[i]).trim();
+      }
+    }
+    return '';
+  }
 
-    const pairs = [];
-    if (Array.isArray(rawAsc)) {
-      for (let i = 0; i < rawAsc.length; i++) {
-        const entry = rawAsc[i];
-        if (Array.isArray(entry) && entry.length >= 2) {
-          pairs.push([String(entry[0]), num(entry[1], 0)]);
+  function normalizeAffixesForBuilder(item) {
+    if (!item || typeof item !== 'object') return [];
+    const sources = [item.affixes, item.rolls, item.enchants, item.randomOptions, item.mods];
+    const out = [];
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i];
+      if (!src) continue;
+      if (Array.isArray(src)) {
+        const flatPairs = [];
+        for (let j = 0; j < src.length; j++) {
+          const r = src[j];
+          if (!r) continue;
+          if (Array.isArray(r) && r.length >= 2 && Array.isArray(r[1])) {
+            out.push(r);
+          } else if (Array.isArray(r) && r.length >= 2 && typeof r[0] === 'string') {
+            flatPairs.push([String(r[0]), num(r[1], 0)]);
+          } else if (typeof r === 'object') {
+            const rk = String(r.stat || r.key || r.attr || r.name || '').trim();
+            const rv = num(r.value !== undefined ? r.value : (r.val !== undefined ? r.val : r.amount), NaN);
+            if (rk && Number.isFinite(rv)) flatPairs.push([rk, rv]);
+          }
+        }
+        if (flatPairs.length) out.push([String(item.rarity || 'epic'), flatPairs]);
+      } else if (isPlainObject(src)) {
+        const pairs = [];
+        Object.keys(src).forEach((k) => {
+          const v = Number(src[k]);
+          if (Number.isFinite(v)) pairs.push([k, v]);
+        });
+        if (pairs.length) out.push([String(item.rarity || 'epic'), pairs]);
+      }
+      if (out.length) break;
+    }
+    return out;
+  }
+
+  function extractHeroHomunculus(hero, save) {
+    const candidates = [
+      hero && isPlainObject(hero.y) ? hero.y.h : null,
+      hero && hero.homunculus,
+      hero && hero.homun,
+      save && save.homunculus,
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c) continue;
+      if (Array.isArray(c) && c.length >= 1 && c[0]) {
+        return { h: [String(c[0]), Math.max(1, num(c[1], 1))] };
+      }
+      if (isPlainObject(c)) {
+        const name = c.id || c.type || c.name || c.defId || c.key;
+        if (name) return { h: [String(name), Math.max(1, num(c.level || c.lv, 1))] };
+      }
+    }
+    return null;
+  }
+
+  function extractHeroPet(hero) {
+    const candidates = [hero && hero.q, hero && hero.pet, hero && hero.equippedPet, hero && hero.petId];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c) continue;
+      if (typeof c === 'string') return c.trim();
+      if (isPlainObject(c)) {
+        const id = c.defId || c.templateId || c.id || c.key || c.name;
+        if (id) return String(id).trim();
+      }
+    }
+    return '';
+  }
+
+  function extractHeroLoadoutCSP(hero) {
+    const out = { c: [], s: [], p: [] };
+    const lo = (hero && isPlainObject(hero.o)) ? hero.o : (hero && isPlainObject(hero.loadout) ? hero.loadout : null);
+    if (!lo) return out;
+    const readIds = (keys, target) => {
+      for (let i = 0; i < keys.length; i++) {
+        const arr = lo[keys[i]];
+        if (!Array.isArray(arr)) continue;
+        for (let j = 0; j < arr.length; j++) {
+          const item = arr[j];
+          const code = typeof item === 'string'
+            ? item.trim()
+            : (item && typeof item === 'object' ? String(item.id || item.code || item.skillId || '').trim() : '');
+          if (code && target.indexOf(code) < 0) target.push(code);
         }
       }
-    } else if (isPlainObject(rawAsc)) {
-      const keys = Object.keys(rawAsc);
-      for (let i = 0; i < keys.length; i++) {
-        pairs.push([keys[i], num(rawAsc[keys[i]], 0)]);
+    };
+    readIds(['c', 'cores', 'combat', 'attack', 'active'], out.c);
+    readIds(['s', 'support', 'buffs', 'utility'], out.s);
+    readIds(['p', 'passive', 'passives'], out.p);
+    return out;
+  }
+
+  function extractHeroSkillEntries(hero) {
+    const map = new Map();
+    if (!hero || typeof hero !== 'object') return [];
+    const put = (code, lv) => {
+      const clean = String(code || '').trim();
+      if (!clean) return;
+      const lvl = Math.max(1, Math.round(num(lv, 1)));
+      const prev = map.get(clean);
+      if (prev === undefined || lvl > prev) map.set(clean, lvl);
+    };
+    const readAny = (src) => {
+      if (!src) return;
+      if (Array.isArray(src)) {
+        for (let i = 0; i < src.length; i++) {
+          const x = src[i];
+          if (typeof x === 'string') put(x, 1);
+          else if (Array.isArray(x) && x.length >= 1) put(x[0], x[1] !== undefined ? x[1] : 1);
+          else if (x && typeof x === 'object' && (x.id || x.code || x.skillId)) {
+            put(x.id || x.code || x.skillId, x.level !== undefined ? x.level : (x.lv !== undefined ? x.lv : 1));
+          }
+        }
+      } else if (isPlainObject(src)) {
+        Object.keys(src).forEach((k) => {
+          const v = src[k];
+          if (typeof v === 'number' || (typeof v === 'string' && Number.isFinite(Number(v)))) {
+            if (num(v, 0) > 0) put(k, v);
+          } else if (v && typeof v === 'object') {
+            const lv = v.level !== undefined ? v.level : (v.lv !== undefined ? v.lv : 1);
+            if (num(lv, 1) > 0) put(k, lv);
+          } else if (v === true) {
+            put(k, 1);
+          }
+        });
       }
-    } else {
-      return info;
+    };
+    readAny(hero.k);
+    readAny(hero.skills);
+    readAny(hero.skillLevels);
+    readAny(hero.learnedSkills);
+    if (isPlainObject(hero.loadout)) readAny(hero.loadout.levels);
+    const csp = extractHeroLoadoutCSP(hero);
+    csp.c.forEach((id) => { if (!map.has(id)) put(id, 1); });
+    csp.s.forEach((id) => { if (!map.has(id)) put(id, 1); });
+    csp.p.forEach((id) => { if (!map.has(id)) put(id, 1); });
+
+    const entries = [];
+    map.forEach((lv, id) => { entries.push([id, lv]); });
+    return entries;
+  }
+
+  function parseAscensionBonus(hero, saveOpt) {
+    const save = saveOpt || STATE.save || null;
+    const w = BALANCE_CONFIG.ascensionWeights;
+    const info = { total: 0, burst: 0, survival: 0, farm: 0, nodes: {}, unmapped: [] };
+
+    const absorb = (rawAsc) => {
+      if (!rawAsc) return;
+      if (Array.isArray(rawAsc)) {
+        for (let i = 0; i < rawAsc.length; i++) {
+          const entry = rawAsc[i];
+          if (Array.isArray(entry) && entry.length >= 2) {
+            const k = String(entry[0] || '').trim().toLowerCase();
+            const val = num(entry[1], 0);
+            if (k && val > 0) info.nodes[k] = Math.max(num(info.nodes[k], 0), val);
+          }
+        }
+      } else if (isPlainObject(rawAsc)) {
+        Object.keys(rawAsc).forEach((rk) => {
+          const k = String(rk || '').trim().toLowerCase();
+          const val = num(rawAsc[rk], 0);
+          if (k && val > 0) info.nodes[k] = Math.max(num(info.nodes[k], 0), val);
+        });
+      }
+    };
+
+    // Merge account-level ascension FIRST, then hero-level ascension (matching RagnaIdle v3 saves)
+    if (save && typeof save === 'object') {
+      absorb(save.ascension);
+      absorb(save.ascensionNodes);
+      absorb(save.accountAscension);
+      absorb(save.x);
+      if (isPlainObject(save.meta)) absorb(save.meta.ascension);
+    }
+    if (hero && typeof hero === 'object') {
+      absorb(hero.ascension);
+      absorb(hero.x);
     }
 
-    for (let i = 0; i < pairs.length; i++) {
-      const k = pairs[i][0];
-      const lk = k.toLowerCase();
-      const val = pairs[i][1];
-      if (val <= 0) continue;
-      info.nodes[lk] = val;
-
+    Object.keys(info.nodes).forEach((lk) => {
+      const val = info.nodes[lk];
       if (lk.startsWith('rc_')) {
         const b = val * num(w.rcPrefixBonus, 16);
         info.total += b; info.burst += b;
@@ -1438,9 +1616,9 @@
         const b = val * num(w[lk], 26);
         info.total += b; info.farm += b;
       } else {
-        info.unmapped.push(`ascension.${k}`);
+        info.unmapped.push(`ascension.${lk}`);
       }
-    }
+    });
     return info;
   }
 
@@ -2190,22 +2368,9 @@
 
   function collectHeroSkillCodes(hero) {
     const out = new Set();
-    if (!hero || typeof hero !== 'object') return out;
-    const addSkill = (val) => {
-      if (!val) return;
-      if (typeof val === 'string') out.add(val.trim().toUpperCase());
-      else if (Array.isArray(val) && val.length >= 1 && typeof val[0] === 'string') out.add(val[0].trim().toUpperCase());
-      else if (typeof val === 'object' && (val.id || val.code || val.skillId)) {
-        out.add(String(val.id || val.code || val.skillId).trim().toUpperCase());
-      }
-    };
-    if (Array.isArray(hero.skills)) hero.skills.forEach(addSkill);
-    if (Array.isArray(hero.k)) hero.k.forEach(addSkill);
-    const lo = hero.loadout || hero.o;
-    if (isPlainObject(lo)) {
-      ['s', 'c', 'p', 'support', 'combat', 'passive', 'skills', 'active'].forEach((k) => {
-        if (Array.isArray(lo[k])) lo[k].forEach(addSkill);
-      });
+    const entries = extractHeroSkillEntries(hero);
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i][0]) out.add(String(entries[i][0]).trim().toUpperCase());
     }
     return out;
   }
@@ -2238,7 +2403,7 @@
   }
 
   // Official Wiki "Os Seis Arquetipos" evaluator (floor 40 / cap 130, highest active channel ONLY).
-  function evaluateHeroArchetype(hero, idx, invMap) {
+  function evaluateHeroArchetype(hero, idx, invMap, saveOpt) {
     const aCfg = BALANCE_CONFIG.archetypes;
     const floor = num(aCfg.floorStat, 40);
     const cap = num(aCfg.capStat, 130);
@@ -2249,15 +2414,15 @@
 
     const dist = getHeroDistributedStats(hero);
     const skillCodes = collectHeroSkillCodes(hero);
-    const asc = parseAscensionBonus(hero);
+    const asc = parseAscensionBonus(hero, saveOpt);
     let hasPartyBuff = false;
     skillCodes.forEach((sk) => {
-      if (PARTY_BUFF_SKILLS.has(sk)) hasPartyBuff = true;
+      if (isPartyBuffSkillCode(sk)) hasPartyBuff = true;
     });
 
     const leftHand = resolveEquipEntry(hero, 'leftHand', invMap);
     const hasLeftHand = !!(leftHand && leftHand.item);
-    const hasHomun = !!(hero && (hero.homunculus || (isPlainObject(hero.y) && hero.y.h)));
+    const hasHomun = !!extractHeroHomunculus(hero, saveOpt);
     let hasSummonSkill = false;
     let hasComboSkill = false;
     let hasEleSkill = false;
@@ -2343,7 +2508,14 @@
     });
 
     // Official Wiki rule: ONLY the single highest active archetype applies!
-    const actives = evaluated.filter((x) => x.active).sort((a, b) => b.multiplier - a.multiplier);
+    // Apply native-class & role affinity so e.g. a DPS Genetic carrying a shield activates Alcateia,
+    // and Support/party-buffer classes (Minstrel, AB, Soul Reaper) activate Regencia over account-wide lethal.
+    const heroRole = resolveEffectiveHeroRole(hero, idx);
+    const actives = evaluated.filter((x) => x.active).sort((a, b) => {
+      const bonusA = (a.id === nativeId ? 1.35 : 1.0) * (heroRole === 'support' && a.id === 'regencia' ? 1.45 : 1.0);
+      const bonusB = (b.id === nativeId ? 1.35 : 1.0) * (heroRole === 'support' && b.id === 'regencia' ? 1.45 : 1.0);
+      return (b.multiplier * bonusB) - (a.multiplier * bonusA);
+    });
     const chosen = actives[0] || evaluated.find((x) => x.id === nativeId) || evaluated[0];
     let hintPt = '';
     let hintEn = '';
@@ -3158,6 +3330,15 @@
       missingFields: report.missingFields,
       invalidValues: report.invalidValues,
       fingerprintDiff: report.diff,
+      schemaKeysOnly: {
+        topSaveKeys: STATE.save && isPlainObject(STATE.save) ? Object.keys(STATE.save).slice(0, 40) : [],
+        sampleHeroKeys: STATE.save && Array.isArray(STATE.save.heroes) && isPlainObject(STATE.save.heroes[0]) ? Object.keys(STATE.save.heroes[0]).slice(0, 40) : [],
+        sampleEquipKeys: STATE.save && Array.isArray(STATE.save.heroes) && STATE.save.heroes[0] && isPlainObject(STATE.save.heroes[0].equip) ? Object.keys(STATE.save.heroes[0].equip).slice(0, 20) : [],
+        sampleItemKeys: (() => {
+          const entries = extractRawInventoryEntries(STATE.save);
+          return entries[0] && isPlainObject(entries[0].item) ? Object.keys(entries[0].item).slice(0, 30) : [];
+        })(),
+      },
       recentErrors: ERROR_RING.getAll().slice(-10),
     }, null, 2);
     return maskSensitiveText(rawJson);
@@ -4696,13 +4877,15 @@
             ? ` · <span style="color:#8af0ab;">✓ ${esc(getLang() === 'en' ? sl.archetype.nameEn : sl.archetype.namePt)}</span>`
             : ` · <span style="color:#ffd486;">✗ ${esc(sl.archetype.floorMet ? (getLang() === 'en' ? sl.archetype.nameEn : sl.archetype.namePt) : L('Piso < 40', 'Floor < 40'))}</span>`)
         : '';
+      const isSelected = STATE.selectedHeroDetailId === sl.heroId && sl.created;
       return `
-      <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}">
+      <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}" ${sl.created ? `data-act="inspect-hero" data-hero-id="${esc(sl.heroId)}" style="cursor:pointer;${isSelected ? 'border-color:var(--rio-gold-hi);box-shadow:0 0 0 1px var(--rio-gold);' : ''}"` : ''}>
         <div class="rio-row">
           <strong style="font-size:10.5px;">#${sl.slotNum} ${esc(sl.name)}</strong>
           <span class="rio-badge">${esc(humanRoleLabel(sl.role))}${sl.roleLocked ? ' 🔒' : ''}</span>
         </div>
         <div class="rio-sub" style="margin-top:2px;">${roleNote}${archTag}</div>
+        ${sl.created ? `<div class="rio-sub" style="font-size:9.5px;color:var(--rio-gold-hi);margin-top:1px;">${isSelected ? L('Ocultar build ▴', 'Hide build ▴') : L('Ver build completa ▾', 'View full build ▾')}</div>` : ''}
       </div>`;
     }).join('');
 
@@ -4803,6 +4986,64 @@
       `<button class="rio-btn ${String(targetNumUi) === tp.val ? 'pri' : ''}" style="padding:2px 6px;font-size:10px;" data-act="target-preset" data-val="${tp.val}" title="${esc(targetTooltip)}">${tp.label}</button>`
     ).join(' ');
 
+    // Inline build sheet when user clicks any of the 4 recommended hero cards
+    let heroDetailHtml = '';
+    if (STATE.selectedHeroDetailId && STATE.save && Array.isArray(STATE.save.heroes)) {
+      const hIdx = STATE.save.heroes.findIndex((h, idx) => getHeroId(h, idx) === STATE.selectedHeroDetailId);
+      const selHero = hIdx >= 0 ? STATE.save.heroes[hIdx] : null;
+      if (selHero) {
+        const invMap = flushInventoryIndexSync(STATE.save);
+        const selDist = getHeroDistributedStats(selHero);
+        const selArch = evaluateHeroArchetype(selHero, hIdx, invMap, STATE.save);
+        const selCsp = extractHeroLoadoutCSP(selHero);
+        const selSkills = extractHeroSkillEntries(selHero);
+        const equipRows = CANONICAL_EQUIP_SLOTS.map((slot) => {
+          const cur = resolveEquipEntry(selHero, slot, invMap);
+          if (!cur.item) return `<div class="rio-sub"><strong>${esc(humanSlotLabel(slot))}:</strong> ${L('(vazio)', '(empty)')}</div>`;
+          const awk = getItemAwakening(cur.item);
+          const awkTxt = awk > 0 ? ` ☆${awk}` : '';
+          const gems = Array.isArray(cur.item.gems) ? cur.item.gems.filter(Boolean).map((g) => typeof g === 'string' ? g : (g.name || g.stat || '')).filter(Boolean) : [];
+          const cards = Array.isArray(cur.item.cards) ? cur.item.cards.filter(Boolean).map((c) => typeof c === 'string' ? c : (c.name || c.defId || '')).filter(Boolean) : [];
+          const extra = [
+            gems.length ? `Gemas: ${esc(gems.join(', '))}` : '',
+            cards.length ? `Cartas: ${esc(cards.join(', '))}` : '',
+          ].filter(Boolean).join(' · ');
+          return `<div class="rio-sub" style="border-top:1px solid rgba(58,74,120,0.3);padding:2px 0;">
+            <strong>${esc(humanSlotLabel(slot))}:</strong> ${esc(formatItemLabel(cur.item))}${awkTxt}${extra ? `<br/><span style="color:#b8c7ef;">${extra}</span>` : ''}
+          </div>`;
+        }).join('');
+        heroDetailHtml = `<div style="background:rgba(13,18,36,0.82);border:1px solid var(--rio-gold);border-radius:7px;padding:7px 8px;margin-bottom:7px;">
+          <div class="rio-row" style="margin-bottom:3px;">
+            <strong style="color:var(--rio-gold-hi);">${L('Build completa:', 'Full build:')} ${esc(selHero.name || selHero.job || STATE.selectedHeroDetailId)}</strong>
+            <button class="rio-btn" style="padding:1px 6px;font-size:10px;" data-act="inspect-hero" data-hero-id="">x</button>
+          </div>
+          <div class="rio-sub" style="margin-bottom:4px;">
+            <strong>${L('Atributos:', 'Stats:')}</strong> FOR ${selDist.str} · AGI ${selDist.agi} · VIT ${selDist.vit} · INT ${selDist.int} · DES ${selDist.dex} · SOR ${selDist.luk}<br/>
+            <strong>${L('Arquetipo:', 'Archetype:')}</strong> ${esc(getLang() === 'en' ? selArch.nameEn : selArch.namePt)} ${selArch.active ? `<span style="color:#8af0ab;">(✓ +${selArch.channelPct}%)</span>` : `<span style="color:#ffd486;">(✗ ${esc(getLang() === 'en' ? selArch.hintEn : selArch.hintPt)})</span>`}<br/>
+            <strong>Skills (${selSkills.length}):</strong> ${selCsp.c.concat(selCsp.s).length ? esc(selCsp.c.concat(selCsp.s).slice(0, 8).join(', ')) : (selSkills.length ? esc(selSkills.slice(0, 8).map((x) => `${x[0]}(${x[1]})`).join(', ')) : L('nenhuma lida do save', 'none read from save'))}
+          </div>
+          <div class="rio-list" style="max-height:150px;">${equipRows}</div>
+        </div>`;
+      }
+    }
+
+    // Compact visible summary of ALL pending changes right above the CTA button
+    const counts = sim.countsByCategory || {};
+    const catChipsHtml = SIM_CATEGORIES.map((cat) => {
+      const n = num(counts[cat], 0);
+      return `<button class="rio-btn ${n > 0 ? '' : ''}" style="padding:2px 6px;font-size:10px;opacity:${n > 0 ? '1' : '0.55'};" data-act="open-sim-cat" data-cat="${cat}">${humanCategoryLabel(cat)} (${n})</button>`;
+    }).join(' ');
+    const topPreviewLines = (sim.items || []).slice(0, 4).map((it) =>
+      `<div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">• <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}:</strong> ${esc(it.fromLabel)} → ${esc(it.toLabel)}</div>`
+    ).join('');
+    const moreCount = Math.max(0, (sim.items || []).length - 4);
+    const changesPreviewHtml = `<div style="background:rgba(13,18,36,0.68);border:1px solid var(--rio-border);border-radius:7px;padding:6px 8px;margin-bottom:7px;">
+      <div class="rio-sub" style="font-weight:700;margin-bottom:4px;color:var(--rio-text);">${L(`Resumo das mudancas (${pkgCount}):`, `Changes summary (${pkgCount}):`)}</div>
+      <div style="display:flex;gap:3px;flex-wrap:wrap;margin-bottom:4px;">${catChipsHtml}</div>
+      ${topPreviewLines || `<div class="rio-sub">${L('Nenhuma mudanca pendente acima do minimo.', 'No pending changes above threshold.')}</div>`}
+      ${moreCount > 0 ? `<div class="rio-sub" style="margin-top:2px;color:var(--rio-gold-hi);">+${moreCount} ${L('outras mudanca(s) na lista abaixo.', 'more change(s) in the list below.')}</div>` : ''}
+    </div>`;
+
     return `
       <div class="rio-hero-card">
         <div class="rio-row" style="margin-bottom:4px;">
@@ -4842,8 +5083,10 @@
         </div>
         ${wbStripHtml}
         <div class="rio-sub" style="margin-bottom:3px;"><strong>${L('Seu time atual:', 'Current team:')}</strong> ${curTeamInline || '-'}</div>
-        <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Time recomendado (4 herois):', 'Recommended team (4 heroes):')}</strong></div>
+        <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Time recomendado (4 herois — toque para ver build):', 'Recommended team (4 heroes — click to view build):')}</strong></div>
         <div class="rio-team-grid">${teamSlotsHtml}</div>
+        ${heroDetailHtml}
+        ${changesPreviewHtml}
         <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
           ${L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
         </button>
@@ -5208,6 +5451,16 @@
           queueFullTeamSwapPackage();
         } else if (act === 'open-official-builder') {
           openOfficialBuilderForTeam();
+        } else if (act === 'inspect-hero') {
+          const hid = String(t.getAttribute('data-hero-id') || '');
+          STATE.selectedHeroDetailId = (hid && STATE.selectedHeroDetailId !== hid) ? hid : '';
+          scheduleRender();
+        } else if (act === 'open-sim-cat') {
+          const cat = String(t.getAttribute('data-cat') || '');
+          if (cat && STATE.expandedSimCats) {
+            STATE.expandedSimCats[cat] = true;
+            scheduleRender();
+          }
         } else if (act === 'clear-exec-log') {
           STATE.lastExecutionLog = null;
           scheduleRender();
@@ -5278,16 +5531,23 @@
   }
 
   // ----------------------------------------- Official Builder v3 Export (#z=...)
-  function buildOfficialBuilderPayload(save, members) {
+  function buildOfficialBuilderPayload(save, members, opts) {
+    const o = opts || {};
+    const applySwaps = o.applyRecommendedSwaps !== false;
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
-    const invMap = INVENTORY_INDEX.map;
+    const invMap = flushInventoryIndexSync(save);
     const selected = (Array.isArray(members) && members.length ? members : []).slice(0, PARTY_SIZE);
+    const simItems = (applySwaps && STATE.lastSimulation && Array.isArray(STATE.lastSimulation.items))
+      ? STATE.lastSimulation.items
+      : [];
     const entries = [];
 
     for (let i = 0; i < selected.length; i++) {
       const m = selected[i];
-      const hero = heroes[m.heroIndex];
+      const hIdx = num(m.heroIndex, -1);
+      const hero = hIdx >= 0 ? heroes[hIdx] : null;
       if (!hero || typeof hero !== 'object') continue;
+      const heroId = getHeroId(hero, hIdx);
       const clsId = matchHeroClassId(hero) || m.classId || '';
       const clsObj = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
       const cKey = (hero.classKey || hero.c || (clsObj ? clsObj.builderKey : 'Merchant|B|third'));
@@ -5295,46 +5555,96 @@
       const dist = getHeroDistributedStats(hero);
       const sArr = [dist.str, dist.agi, dist.vit, dist.int, dist.dex, dist.luk].map((x) => Math.max(1, Math.min(130, Math.round(num(x, 1)))));
 
-      const eArr = [];
-      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
-        const slot = CANONICAL_EQUIP_SLOTS[s];
-        const it = resolveEquipEntry(hero, slot, invMap).item;
-        if (!it) continue;
-        const defId = String(it.defId || it.itemId || it.id || it.name || '');
-        const refine = getItemRefine(it);
-        const awaken = getItemAwakening(it);
-        const cards = Array.isArray(it.cards)
-          ? it.cards.filter(Boolean).map((cd) => typeof cd === 'string' ? cd : String(cd.defId || cd.id || cd.name || ''))
-          : [];
-        const gems = Array.isArray(it.gems)
-          ? it.gems.map((gm) => typeof gm === 'string' ? gm : (gm ? String(gm.stat || gm.defId || gm.id || '') : ''))
-          : [];
-        const affixes = Array.isArray(it.affixes) ? it.affixes : [];
-        eArr.push([slot, defId, refine, awaken, cards, gems, affixes]);
-      }
-
-      const kArr = [];
-      if (Array.isArray(hero.k)) {
-        hero.k.forEach((x) => { if (Array.isArray(x) && x.length >= 2) kArr.push([String(x[0]), num(x[1], 1)]); });
-      } else if (Array.isArray(hero.skills)) {
-        hero.skills.forEach((sk) => {
-          if (typeof sk === 'string') kArr.push([sk, 1]);
-          else if (sk && typeof sk === 'object' && (sk.id || sk.code)) kArr.push([String(sk.id || sk.code), num(sk.level || sk.lv, 1)]);
+      // In-memory overlay of recommended equip/gem/card swaps (strictly read-only, never mutates save)
+      const slotOverrides = {};
+      const gemOverrides = {};
+      const cardOverrides = {};
+      if (applySwaps) {
+        simItems.forEach((it) => {
+          if (it.heroId !== heroId) return;
+          if (it.category === 'equip') {
+            if (it.kind === 'acc_pair') {
+              const m1 = it.toUid && invMap.get(it.toUid);
+              const m2 = it.toUid2 && invMap.get(it.toUid2);
+              if (m1) slotOverrides.acc1 = m1.item;
+              if (m2) slotOverrides.acc2 = m2.item;
+            } else {
+              const mt = it.toUid && invMap.get(it.toUid);
+              if (mt) slotOverrides[it.slotKey] = mt.item;
+            }
+          } else if (it.category === 'gems' && it.toUid) {
+            const mt = invMap.get(it.toUid);
+            gemOverrides[it.slotKey] = mt && mt.item ? (mt.item.stat || mt.item.key || mt.item.name || '') : it.toUid;
+          } else if (it.category === 'cards' && it.toUid) {
+            const mt = invMap.get(it.toUid);
+            cardOverrides[it.slotKey] = mt && mt.item ? getItemDefId(mt.item) : it.toUid;
+          }
         });
       }
 
+      const eArr = [];
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const it = slotOverrides[slot] || resolveEquipEntry(hero, slot, invMap).item;
+        if (!it) continue;
+        const defId = getItemDefId(it);
+        if (!defId) continue;
+        const refine = getItemRefine(it);
+        const awaken = getItemAwakening(it);
+        const cards = Array.isArray(it.cards)
+          ? it.cards.filter(Boolean).map((cd) => typeof cd === 'string' ? cd : getItemDefId(cd)).filter(Boolean)
+          : [];
+        if (cardOverrides[slot] && cards.indexOf(cardOverrides[slot]) < 0) cards.push(cardOverrides[slot]);
+        const gems = Array.isArray(it.gems)
+          ? it.gems.map((gm) => typeof gm === 'string' ? gm : (gm ? String(gm.stat || gm.key || gm.defId || gm.name || '') : '')).filter(Boolean)
+          : [];
+        if (gemOverrides[slot] && gems.indexOf(gemOverrides[slot]) < 0) gems.push(gemOverrides[slot]);
+        const affixes = normalizeAffixesForBuilder(it);
+        eArr.push([slot, defId, refine, awaken, cards, gems, affixes]);
+      }
+
+      const kArr = extractHeroSkillEntries(hero);
+      const asc = parseAscensionBonus(hero, save);
       const xArr = [];
-      const asc = parseAscensionBonus(hero);
       Object.keys(asc.nodes).forEach((ak) => { xArr.push([ak, asc.nodes[ak]]); });
 
-      const lo = isPlainObject(hero.o) ? hero.o : (isPlainObject(hero.loadout) ? hero.loadout : {});
-      const bEntry = { v: 1, c: cKey, g, s: sArr, e: eArr, k: kArr, l: Array.isArray(hero.l) ? hero.l : [0, 0, 0, 0], x: xArr, o: lo };
-      if (hero.y) bEntry.y = hero.y;
-      if (hero.q || hero.pet) bEntry.q = hero.q || String(hero.pet);
+      const csp = extractHeroLoadoutCSP(hero);
+      const oObj = {};
+      if (csp.c.length) oObj.c = csp.c;
+      if (csp.s.length) oObj.s = csp.s;
+      if (csp.p.length) oObj.p = csp.p;
+
+      const lArr = Array.isArray(hero.l) ? hero.l : [Math.max(1, num(hero.ascensionCount || hero.rebirths, 1)), 0, 0, 0];
+      const bEntry = { v: 1, c: cKey, g, s: sArr, e: eArr, k: kArr, l: lArr, x: xArr, o: oObj };
+      const homun = extractHeroHomunculus(hero, save);
+      if (homun) bEntry.y = homun;
+      const pet = extractHeroPet(hero);
+      if (pet) bEntry.q = pet;
       entries.push(bEntry);
     }
 
     return { v: 3, b: entries, g: PARTY_SIZE, c: null };
+  }
+
+  function summarizeBuilderPayload(payload) {
+    const heroes = (payload && Array.isArray(payload.b)) ? payload.b : [];
+    let equipCount = 0;
+    let skillsCount = 0;
+    let ascensionCount = 0;
+    let gemsCount = 0;
+    let cardsCount = 0;
+    heroes.forEach((h) => {
+      if (Array.isArray(h.e)) {
+        equipCount += h.e.length;
+        h.e.forEach((eq) => {
+          if (Array.isArray(eq[4])) cardsCount += eq[4].length;
+          if (Array.isArray(eq[5])) gemsCount += eq[5].length;
+        });
+      }
+      if (Array.isArray(h.k)) skillsCount += h.k.length;
+      if (Array.isArray(h.x)) ascensionCount = Math.max(ascensionCount, h.x.length);
+    });
+    return { heroesCount: heroes.length, equipCount, skillsCount, ascensionCount, gemsCount, cardsCount };
   }
 
   async function encodeOfficialBuilderUrlAsync(payload) {
@@ -5366,7 +5676,8 @@
       const hIdx = heroes.findIndex((h, idx) => getHeroId(h, idx) === s.heroId);
       return { heroIndex: hIdx >= 0 ? hIdx : 0, classId: s.classId || '' };
     });
-    const payload = buildOfficialBuilderPayload(STATE.save, members);
+    const payload = buildOfficialBuilderPayload(STATE.save, members, { applyRecommendedSwaps: true });
+    const stats = summarizeBuilderPayload(payload);
     let url = `${GAME_ORIGIN}/wiki/builder`;
     try {
       url = await encodeOfficialBuilderUrlAsync(payload);
@@ -5379,7 +5690,13 @@
       }
     } catch (_) { /* ignore */ }
     postDesktop('open_external_url', { url });
-    showToast(L('Simulador Oficial aberto e link copiado!', 'Official Builder opened and link copied!'), 'ok');
+    showToast(
+      L(
+        `Simulador Oficial aberto: ${stats.heroesCount} herois · ${stats.equipCount} itens · ${stats.skillsCount} skills · ${stats.ascensionCount} asc.`,
+        `Official Builder opened: ${stats.heroesCount} heroes · ${stats.equipCount} items · ${stats.skillsCount} skills · ${stats.ascensionCount} asc.`
+      ),
+      'ok'
+    );
     return url;
   }
 
