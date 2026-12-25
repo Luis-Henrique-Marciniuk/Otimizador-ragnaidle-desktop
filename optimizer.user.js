@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.6
+// @version      0.1.7
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.6';
+  const VERSION = '0.1.7';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -86,25 +86,34 @@
     return 'dps';
   }
 
-  // 16 distinct RagnaIdle classes catalog (zero names/bosses/formulas from other games).
+  // 16 distinct RagnaIdle classes catalog aligned to official Wiki Ramo A/B roles (zero names/bosses/formulas from other games).
   const RAGNAIDLE_CLASSES = [
-    { id: 'rune_knight', pt: 'Cavaleiro Runico', en: 'Rune Knight', defaultRole: 'tank', aliases: ['rune knight', 'cavaleiro runico', 'knight', 'lord knight', 'rk'] },
-    { id: 'royal_guard', pt: 'Guardiao Real', en: 'Royal Guard', defaultRole: 'tank', aliases: ['royal guard', 'guardiao real', 'crusader', 'paladin', 'rg'] },
-    { id: 'arch_bishop', pt: 'Arcebispo', en: 'Arch Bishop', defaultRole: 'support', aliases: ['arch bishop', 'arcebispo', 'priest', 'high priest', 'ab'] },
-    { id: 'sura', pt: 'Shura', en: 'Sura', defaultRole: 'tank', aliases: ['sura', 'shura', 'monk', 'champion'] },
-    { id: 'warlock', pt: 'Arcano', en: 'Warlock', defaultRole: 'dps', aliases: ['warlock', 'arcano', 'wizard', 'high wizard', 'wl'] },
-    { id: 'sorcerer', pt: 'Feiticeiro', en: 'Sorcerer', defaultRole: 'support', aliases: ['sorcerer', 'feiticeiro', 'sage', 'professor'] },
-    { id: 'ranger', pt: 'Sentinela', en: 'Ranger', defaultRole: 'dps', aliases: ['ranger', 'sentinela', 'hunter', 'sniper'] },
-    { id: 'minstrel_wanderer', pt: 'Trovador / Musa', en: 'Minstrel / Wanderer', defaultRole: 'support', aliases: ['minstrel', 'wanderer', 'trovador', 'musa', 'bard', 'dancer'] },
-    { id: 'guillotine_cross', pt: 'Sicario', en: 'Guillotine Cross', defaultRole: 'dps', aliases: ['guillotine cross', 'sicario', 'assassin', 'sinx', 'gx'] },
-    { id: 'shadow_chaser', pt: 'Renegado', en: 'Shadow Chaser', defaultRole: 'dps', aliases: ['shadow chaser', 'renegado', 'rogue', 'stalker', 'sc'] },
-    { id: 'mechanic', pt: 'Mecanico', en: 'Mechanic', defaultRole: 'dps', aliases: ['mechanic', 'mecanico', 'blacksmith', 'mastersmith'] },
-    { id: 'geneticist', pt: 'Bioquimico', en: 'Geneticist', defaultRole: 'dps', aliases: ['geneticist', 'genetic', 'genetico', 'bioquimico', 'alchemist', 'creator'] },
-    { id: 'rebellion', pt: 'Justiceiro', en: 'Rebellion', defaultRole: 'dps', aliases: ['rebellion', 'justiceiro', 'gunslinger'] },
-    { id: 'kagerou_oboro', pt: 'Ninja (Kagerou/Oboro)', en: 'Ninja (Kagerou/Oboro)', defaultRole: 'dps', aliases: ['kagerou', 'oboro', 'ninja'] },
-    { id: 'star_emperor', pt: 'Mestre Taekwon', en: 'Star Emperor', defaultRole: 'dps', aliases: ['star emperor', 'taekwon', 'star gladiator'] },
-    { id: 'soul_reaper', pt: 'Espiritualista', en: 'Soul Reaper', defaultRole: 'support', aliases: ['soul reaper', 'espiritualista', 'soul linker'] },
+    { id: 'rune_knight', builderKey: 'Swordman|A|third', pt: 'Cavaleiro Runico', en: 'Rune Knight', defaultRole: 'dps', primaryStat: 'str', nativeArchetype: 'letalidade', aliases: ['rune knight', 'cavaleiro runico', 'lord knight', 'knight', 'rk'] },
+    { id: 'royal_guard', builderKey: 'Swordman|B|third', pt: 'Guardiao Real', en: 'Royal Guard', defaultRole: 'tank', primaryStat: 'vit', nativeArchetype: 'sentinela', aliases: ['royal guard', 'guardiao real', 'crusader', 'paladin', 'rg'] },
+    { id: 'ranger', builderKey: 'Archer|A|third', pt: 'Sentinela', en: 'Ranger', defaultRole: 'dps', primaryStat: 'dex', nativeArchetype: 'letalidade', aliases: ['ranger', 'sentinela', 'hunter', 'sniper'] },
+    { id: 'minstrel_wanderer', builderKey: 'Archer|B|third', pt: 'Trovador / Musa', en: 'Minstrel / Wanderer', defaultRole: 'support', primaryStat: 'dex', nativeArchetype: 'regencia', aliases: ['minstrel', 'wanderer', 'trovador', 'musa', 'bard', 'dancer', 'clown', 'gypsy'] },
+    { id: 'warlock', builderKey: 'Mage|A|third', pt: 'Arcano', en: 'Warlock', defaultRole: 'dps', primaryStat: 'int', nativeArchetype: 'harmonia', aliases: ['warlock', 'arcano', 'wizard', 'high wizard', 'wl'] },
+    { id: 'sorcerer', builderKey: 'Mage|B|third', pt: 'Feiticeiro', en: 'Sorcerer', defaultRole: 'support', primaryStat: 'int', nativeArchetype: 'regencia', aliases: ['sorcerer', 'feiticeiro', 'sage', 'professor', 'scholar'] },
+    { id: 'arch_bishop', builderKey: 'Acolyte|A|third', pt: 'Arcebispo', en: 'Arch Bishop', defaultRole: 'support', primaryStat: 'int', nativeArchetype: 'regencia', aliases: ['arch bishop', 'arcebispo', 'priest', 'high priest', 'ab'] },
+    { id: 'sura', builderKey: 'Acolyte|B|third', pt: 'Shura', en: 'Sura', defaultRole: 'dps', primaryStat: 'str', nativeArchetype: 'encadear', aliases: ['sura', 'shura', 'monk', 'champion'] },
+    { id: 'mechanic', builderKey: 'Merchant|A|third', pt: 'Mecanico', en: 'Mechanic', defaultRole: 'dps', primaryStat: 'str', nativeArchetype: 'alcateia', aliases: ['mechanic', 'mecanico', 'blacksmith', 'whitesmith', 'mastersmith'] },
+    { id: 'geneticist', builderKey: 'Merchant|B|third', pt: 'Bioquimico', en: 'Geneticist', defaultRole: 'dps', primaryStat: 'int', nativeArchetype: 'alcateia', aliases: ['geneticist', 'genetic', 'genetico', 'bioquimico', 'alchemist', 'creator'] },
+    { id: 'guillotine_cross', builderKey: 'Thief|A|third', pt: 'Sicario', en: 'Guillotine Cross', defaultRole: 'dps', primaryStat: 'agi', nativeArchetype: 'letalidade', aliases: ['guillotine cross', 'sicario', 'assassin', 'sinx', 'gx'] },
+    { id: 'shadow_chaser', builderKey: 'Thief|B|third', pt: 'Renegado', en: 'Shadow Chaser', defaultRole: 'dps', primaryStat: 'agi', nativeArchetype: 'letalidade', aliases: ['shadow chaser', 'renegado', 'rogue', 'stalker', 'sc'] },
+    { id: 'star_emperor', builderKey: 'Taekwon|A|third', pt: 'Mestre Taekwon', en: 'Star Emperor', defaultRole: 'dps', primaryStat: 'str', nativeArchetype: 'encadear', aliases: ['star emperor', 'taekwon', 'star gladiator'] },
+    { id: 'soul_reaper', builderKey: 'Taekwon|B|third', pt: 'Espiritualista', en: 'Soul Reaper', defaultRole: 'support', primaryStat: 'int', nativeArchetype: 'regencia', aliases: ['soul reaper', 'espiritualista', 'soul linker'] },
+    { id: 'rebellion', builderKey: 'Gunslinger|A|third', pt: 'Justiceiro', en: 'Rebellion', defaultRole: 'dps', primaryStat: 'dex', nativeArchetype: 'encadear', aliases: ['rebellion', 'justiceiro', 'gunslinger'] },
+    { id: 'kagerou_oboro', builderKey: 'Ninja|A|third', pt: 'Ninja (Kagerou/Oboro)', en: 'Ninja (Kagerou/Oboro)', defaultRole: 'dps', primaryStat: 'agi', nativeArchetype: 'letalidade', aliases: ['kagerou', 'oboro', 'ninja'] },
   ];
+
+  // Official Wiki Party Buff skills (single-target self-buffs do NOT activate Regencia!).
+  const PARTY_BUFF_SKILLS = new Set([
+    'PA_GOSPEL', 'RG3_KINGSGRACE', 'RG3_FAITH', 'PA_SACRIFICE',
+    'AB_CLEMENTIA', 'AB_EXPIATIO', 'AB_SECRAMENT', 'AB_EPICLESIS',
+    'AB_HEALPARTY', 'AB_LAUDA', 'AL_INCAGI', 'PR_SANCTUARY', 'HP_BASILICA',
+    'MI_WINDWALK_MI', 'MI_TALENT', 'MI_DONTFORGETME', 'CG_MARIONETTE', 'CG_LONGINGFREEDOM',
+    'SO_STRIKING', 'SO_ELEMENTAL', 'SR_SOULLINK',
+  ]);
 
   // ------------------------------------------------------- Centralized BALANCE_CONFIG
   const BALANCE_CONFIG = {
@@ -280,12 +289,33 @@
     ascensionWeights: {
       rcPrefixBonus: 16,
       szPrefixBonus: 14,
-      lethal: 26,
-      slayer: 24,
+      might: 24,
+      vigor: 20,
+      aegis: 22,
       bulwark: 22,
+      lethal: 26,
+      packlord: 26,
+      blight: 24,
+      warden: 24,
+      slayer: 24,
+      attune: 24,
+      rampart: 22,
       endure: 20,
       greed: 28,
       fortune: 26,
+    },
+    archetypes: {
+      floorStat: 40,
+      capStat: 130,
+      awakeningPerStar: 0.08,
+      channels: {
+        alcateia: { pt: 'Alcateia', en: 'Pack', capPct: 630, statKeys: ['int', 'str'], ascNode: 'packlord' },
+        harmonia: { pt: 'Harmonia', en: 'Harmony', capPct: 580, statKeys: ['int'], ascNode: 'attune' },
+        regencia: { pt: 'Regencia', en: 'Regency', capPct: 520, statKeys: ['dex'], ascNode: 'buff_pot' },
+        letalidade: { pt: 'Letalidade', en: 'Lethality', capPct: 930, statKeys: ['luk', 'agi', 'dex', 'str'], ascNode: 'lethal' },
+        sentinela: { pt: 'Sentinela', en: 'Sentinel', capPct: 960, statKeys: ['vit'], ascNode: 'warden' },
+        encadear: { pt: 'Encadear', en: 'Chain', capPct: 500, statKeys: ['str', 'dex'], ascNode: 'slayer' },
+      },
     },
     pairSynergy: {
       sameSetBonus: 32,
@@ -1301,7 +1331,30 @@
     'flee', 'hit', 'str', 'agi', 'vit', 'int', 'dex', 'luk',
     'zenybonus', 'zenypct', 'zeny', 'expbonus', 'exppct', 'exp',
     'dropbonus', 'droppct', 'drop', 'dmgred', 'cdr',
+    // Real RagnaIdle v3 / Official Builder affix & gem keys
+    'atk_pct', 'matk_pct', 'hp_pct', 'sp_pct',
+    'dano_perto', 'dano_longe', 'dano_dot', 'chefe',
+    'buff_pot', 'mdef_pierce', 'def_pierce', 'red_geral', 'dmg_red', 'cast',
+    'dot_mastery', 'guard_mastery', 'combo_mastery', 'ele_mastery', 'summon_dmg',
   ]);
+
+  function isKnownStatKey(rawKey) {
+    const lk = String(rawKey || '').toLowerCase();
+    if (!lk) return false;
+    if (KNOWN_STAT_KEYS.has(lk)) return true;
+    return /^(raca_|tam_|ele_|rc_|sz_)/.test(lk);
+  }
+
+  function getItemAwakening(item) {
+    if (!item || typeof item !== 'object') return 0;
+    const candidates = [item.awakening, item.awaken, item.stars, item.despertar, item.star];
+    for (let i = 0; i < candidates.length; i++) {
+      if (candidates[i] !== undefined && candidates[i] !== null && Number.isFinite(Number(candidates[i]))) {
+        return Math.max(0, Math.min(10, Math.round(Number(candidates[i]))));
+      }
+    }
+    return 0;
+  }
 
   function getHeroId(hero, idx) {
     if (hero && hero.id !== undefined && hero.id !== null) return String(hero.id);
@@ -1340,41 +1393,49 @@
   }
 
   function parseAscensionBonus(hero) {
-    const asc = hero && hero.ascension;
+    const rawAsc = hero && (hero.ascension !== undefined ? hero.ascension : hero.x);
     const w = BALANCE_CONFIG.ascensionWeights;
-    const info = { total: 0, burst: 0, survival: 0, farm: 0, unmapped: [] };
-    if (!isPlainObject(asc)) return info;
+    const info = { total: 0, burst: 0, survival: 0, farm: 0, nodes: {}, unmapped: [] };
+    if (!rawAsc) return info;
 
-    const keys = Object.keys(asc);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    const pairs = [];
+    if (Array.isArray(rawAsc)) {
+      for (let i = 0; i < rawAsc.length; i++) {
+        const entry = rawAsc[i];
+        if (Array.isArray(entry) && entry.length >= 2) {
+          pairs.push([String(entry[0]), num(entry[1], 0)]);
+        }
+      }
+    } else if (isPlainObject(rawAsc)) {
+      const keys = Object.keys(rawAsc);
+      for (let i = 0; i < keys.length; i++) {
+        pairs.push([keys[i], num(rawAsc[keys[i]], 0)]);
+      }
+    } else {
+      return info;
+    }
+
+    for (let i = 0; i < pairs.length; i++) {
+      const k = pairs[i][0];
       const lk = k.toLowerCase();
-      const val = num(asc[k], 0);
+      const val = pairs[i][1];
       if (val <= 0) continue;
+      info.nodes[lk] = val;
 
       if (lk.startsWith('rc_')) {
-        const b = val * w.rcPrefixBonus;
+        const b = val * num(w.rcPrefixBonus, 16);
         info.total += b; info.burst += b;
       } else if (lk.startsWith('sz_')) {
-        const b = val * w.szPrefixBonus;
+        const b = val * num(w.szPrefixBonus, 14);
         info.total += b; info.burst += b;
-      } else if (lk === 'lethal') {
-        const b = val * w.lethal;
+      } else if (lk === 'might' || lk === 'lethal' || lk === 'packlord' || lk === 'blight' || lk === 'slayer' || lk === 'attune') {
+        const b = val * num(w[lk], 24);
         info.total += b; info.burst += b;
-      } else if (lk === 'slayer') {
-        const b = val * w.slayer;
-        info.total += b; info.burst += b;
-      } else if (lk === 'bulwark') {
-        const b = val * w.bulwark;
+      } else if (lk === 'vigor' || lk === 'aegis' || lk === 'bulwark' || lk === 'warden' || lk === 'rampart' || lk === 'endure') {
+        const b = val * num(w[lk], 22);
         info.total += b; info.survival += b;
-      } else if (lk === 'endure') {
-        const b = val * w.endure;
-        info.total += b; info.survival += b;
-      } else if (lk === 'greed') {
-        const b = val * w.greed;
-        info.total += b; info.farm += b;
-      } else if (lk === 'fortune') {
-        const b = val * w.fortune;
+      } else if (lk === 'greed' || lk === 'fortune') {
+        const b = val * num(w[lk], 26);
         info.total += b; info.farm += b;
       } else {
         info.unmapped.push(`ascension.${k}`);
@@ -1437,7 +1498,7 @@
           if (src[k] !== null && src[k] !== undefined && src[k] !== '') unmapped.push(`stat.${k}`);
           continue;
         }
-        if (KNOWN_STAT_KEYS.has(lk)) {
+        if (isKnownStatKey(lk)) {
           stats[lk] = (stats[lk] || 0) + v;
         } else {
           unmapped.push(`stat.${k}`);
@@ -1451,11 +1512,26 @@
       if (!Array.isArray(arr)) continue;
       for (let j = 0; j < arr.length; j++) {
         const r = arr[j];
-        if (!r || typeof r !== 'object') continue;
+        if (!r) continue;
+        // Support Builder v3 nested affix format: ["legendary", [["atk_pct", 8], ["buff_pot", 8]]]
+        if (Array.isArray(r) && r.length >= 2 && Array.isArray(r[1])) {
+          for (let m = 0; m < r[1].length; m++) {
+            const pair = r[1][m];
+            if (!Array.isArray(pair) || pair.length < 2) continue;
+            const pk = String(pair[0] || '').toLowerCase();
+            const pv = Number(pair[1]);
+            if (pk && Number.isFinite(pv)) {
+              if (isKnownStatKey(pk)) stats[pk] = (stats[pk] || 0) + pv;
+              else unmapped.push(`affix.${pk}`);
+            }
+          }
+          continue;
+        }
+        if (typeof r !== 'object') continue;
         const rk = String(r.stat || r.key || r.attr || r.name || '').toLowerCase();
         const rv = Number(r.value !== undefined ? r.value : (r.val !== undefined ? r.val : r.amount));
         if (rk && Number.isFinite(rv)) {
-          if (KNOWN_STAT_KEYS.has(rk)) stats[rk] = (stats[rk] || 0) + rv;
+          if (isKnownStatKey(rk)) stats[rk] = (stats[rk] || 0) + rv;
           else unmapped.push(`affix.${rk}`);
         }
       }
@@ -1465,7 +1541,7 @@
     const topKeys = Object.keys(item);
     for (let i = 0; i < topKeys.length; i++) {
       const lk = topKeys[i].toLowerCase();
-      if (KNOWN_STAT_KEYS.has(lk) && Number.isFinite(Number(item[topKeys[i]]))) {
+      if (isKnownStatKey(lk) && Number.isFinite(Number(item[topKeys[i]]))) {
         stats[lk] = (stats[lk] || 0) + Number(item[topKeys[i]]);
       }
     }
@@ -1481,7 +1557,7 @@
         } else if (typeof c === 'object' && isPlainObject(c.stats)) {
           Object.keys(c.stats).forEach((ck) => {
             const clk = ck.toLowerCase();
-            if (KNOWN_STAT_KEYS.has(clk)) stats[clk] = (stats[clk] || 0) + num(c.stats[ck], 0);
+            if (isKnownStatKey(clk)) stats[clk] = (stats[clk] || 0) + num(c.stats[ck], 0);
             else unmapped.push(`card.${ck}`);
           });
         }
@@ -1496,10 +1572,16 @@
         const g = item.gems[i];
         if (!g) continue;
         gemsCount++;
-        if (typeof g === 'object' && isPlainObject(g.stats)) {
+        if (typeof g === 'string') {
+          const gk = g.trim().toLowerCase();
+          if (gk) {
+            if (isKnownStatKey(gk)) stats[gk] = (stats[gk] || 0) + 1;
+            else unmapped.push(`gem.${gk}`);
+          }
+        } else if (typeof g === 'object' && isPlainObject(g.stats)) {
           Object.keys(g.stats).forEach((gk) => {
             const glk = gk.toLowerCase();
-            if (KNOWN_STAT_KEYS.has(glk)) stats[glk] = (stats[glk] || 0) + num(g.stats[gk], 0);
+            if (isKnownStatKey(glk)) stats[glk] = (stats[glk] || 0) + num(g.stats[glk], 0);
             else unmapped.push(`gem.${gk}`);
           });
         } else if (typeof g === 'object') {
@@ -1611,12 +1693,19 @@
     const parsed = extractItemStatsAndConfidence(item);
     const st = parsed.stats;
     const ref = getItemRefine(item);
+    const awaken = getItemAwakening(item);
+    const awakenMul = 1 + awaken * num(BALANCE_CONFIG.archetypes && BALANCE_CONFIG.archetypes.awakeningPerStar, 0.08);
 
     let combat = 0;
     const atkW = num(rw.atk, 1) * (1 - loadout.magicBias * 0.4);
     const matkW = num(rw.matk, 0.5) * (1 + loadout.magicBias);
     combat += num(st.atk, 0) * atkW;
     combat += num(st.matk, 0) * matkW;
+    combat += (num(st.atk_pct, 0) * atkW + num(st.matk_pct, 0) * matkW) * 18;
+    combat += (num(st.dano_perto, 0) + num(st.dano_longe, 0) + num(st.dano_dot, 0) + num(st.chefe, 0)) * 22;
+    combat += num(st.buff_pot, 0) * (role === 'support' ? 30 : 12);
+    combat += (num(st.dot_mastery, 0) + num(st.combo_mastery, 0) + num(st.ele_mastery, 0) + num(st.summon_dmg, 0)) * 20;
+    combat += (num(st.mdef_pierce, 0) + num(st.def_pierce, 0) + num(st.cast, 0) + num(st.cdr, 0)) * 10;
     combat += num(st.crit, 0) * num(rw.crit, 1);
     combat += num(st.critdmg, 0) * num(rw.critDmg, 1);
     combat += num(st.aspd, 0) * num(rw.aspd, 1);
@@ -1626,12 +1715,18 @@
     combat += num(st.int, 0) * num(rw.int, 1);
     combat += num(st.dex, 0) * num(rw.dex, 1);
     combat += num(st.luk, 0) * num(rw.luk, 1);
+    Object.keys(st).forEach((sk) => {
+      if (/^(raca_|tam_|ele_)/.test(sk)) combat += num(st[sk], 0) * 14;
+    });
 
     let survival = 0;
     survival += num(st.def, 0) * num(rw.def, 1);
     survival += num(st.mdef, 0) * num(rw.mdef, 1);
     survival += num(st.hp, 0) * num(rw.hp, 0.05);
+    survival += num(st.hp_pct, 0) * (role === 'tank' ? 28 : 10);
+    survival += (num(st.dmg_red, 0) + num(st.dmgred, 0) + num(st.red_geral, 0) + num(st.guard_mastery, 0)) * (role === 'tank' ? 24 : 8);
     survival += num(st.sp, 0) * num(rw.sp, 0.04);
+    survival += num(st.sp_pct, 0) * 6;
     survival += num(st.flee, 0) * num(rw.flee, 0.6);
     survival += num(st.vit, 0) * num(rw.vit, 1);
 
@@ -1645,10 +1740,10 @@
     const mapStr = String(currentMap || '').toLowerCase();
     const mapSurvMul = /(torre|tower|abismo|abyss|pesadelo|nightmare|covil|lair)/.test(mapStr) ? 1.15 : 1.0;
 
-    let score = (combat * loadout.combatMul * loadout.skillMul * presetCfg.combatWeight)
+    let score = ((combat * loadout.combatMul * loadout.skillMul * presetCfg.combatWeight)
       + (survival * presetCfg.survivalWeight * mapSurvMul)
       + refBonus
-      + slotBonus
+      + slotBonus) * awakenMul
       + (zenyPct * (num(rw.zenyBonus, 100) / 100) * presetCfg.zenyWeight)
       + (expPct * (num(rw.expBonus, 80) / 100) * presetCfg.expWeight)
       + (dropPct * (num(rw.dropBonus, 100) / 100) * presetCfg.dropWeight);
@@ -2093,17 +2188,200 @@
   // ---------------------------- Quartet Simulator (partySize = 4, up to 16 heroes)
   const quartetCache = new Map();
 
+  function collectHeroSkillCodes(hero) {
+    const out = new Set();
+    if (!hero || typeof hero !== 'object') return out;
+    const addSkill = (val) => {
+      if (!val) return;
+      if (typeof val === 'string') out.add(val.trim().toUpperCase());
+      else if (Array.isArray(val) && val.length >= 1 && typeof val[0] === 'string') out.add(val[0].trim().toUpperCase());
+      else if (typeof val === 'object' && (val.id || val.code || val.skillId)) {
+        out.add(String(val.id || val.code || val.skillId).trim().toUpperCase());
+      }
+    };
+    if (Array.isArray(hero.skills)) hero.skills.forEach(addSkill);
+    if (Array.isArray(hero.k)) hero.k.forEach(addSkill);
+    const lo = hero.loadout || hero.o;
+    if (isPlainObject(lo)) {
+      ['s', 'c', 'p', 'support', 'combat', 'passive', 'skills', 'active'].forEach((k) => {
+        if (Array.isArray(lo[k])) lo[k].forEach(addSkill);
+      });
+    }
+    return out;
+  }
+
+  function getHeroDistributedStats(hero) {
+    const out = { str: 0, agi: 0, vit: 0, int: 0, dex: 0, luk: 0 };
+    if (!hero || typeof hero !== 'object') return out;
+    if (Array.isArray(hero.s) && hero.s.length >= 6) {
+      out.str = num(hero.s[0], 0);
+      out.agi = num(hero.s[1], 0);
+      out.vit = num(hero.s[2], 0);
+      out.int = num(hero.s[3], 0);
+      out.dex = num(hero.s[4], 0);
+      out.luk = num(hero.s[5], 0);
+      return out;
+    }
+    // Wiki rule: ONLY distributed sheet stats count for archetype floor 40 (never equipment bonuses).
+    const src = isPlainObject(hero.baseStats)
+      ? hero.baseStats
+      : (isPlainObject(hero.allocatedStats)
+        ? hero.allocatedStats
+        : (isPlainObject(hero.stats) ? hero.stats : {}));
+    out.str = num(src.str !== undefined ? src.str : src.for, 0);
+    out.agi = num(src.agi, 0);
+    out.vit = num(src.vit, 0);
+    out.int = num(src.int, 0);
+    out.dex = num(src.dex !== undefined ? src.dex : src.des, 0);
+    out.luk = num(src.luk !== undefined ? src.luk : src.sor, 0);
+    return out;
+  }
+
+  // Official Wiki "Os Seis Arquetipos" evaluator (floor 40 / cap 130, highest active channel ONLY).
+  function evaluateHeroArchetype(hero, idx, invMap) {
+    const aCfg = BALANCE_CONFIG.archetypes;
+    const floor = num(aCfg.floorStat, 40);
+    const cap = num(aCfg.capStat, 130);
+    const awkPerStar = num(aCfg.awakeningPerStar, 0.08);
+    const clsId = matchHeroClassId(hero);
+    const clsObj = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
+    const nativeId = clsObj ? clsObj.nativeArchetype : 'letalidade';
+
+    const dist = getHeroDistributedStats(hero);
+    const skillCodes = collectHeroSkillCodes(hero);
+    const asc = parseAscensionBonus(hero);
+    let hasPartyBuff = false;
+    skillCodes.forEach((sk) => {
+      if (PARTY_BUFF_SKILLS.has(sk)) hasPartyBuff = true;
+    });
+
+    const leftHand = resolveEquipEntry(hero, 'leftHand', invMap);
+    const hasLeftHand = !!(leftHand && leftHand.item);
+    const hasHomun = !!(hero && (hero.homunculus || (isPlainObject(hero.y) && hero.y.h)));
+    let hasSummonSkill = false;
+    let hasComboSkill = false;
+    let hasEleSkill = false;
+    skillCodes.forEach((sk) => {
+      if (/(CALLHOMUN|SUMMONPLANT|HELLPLANT|PLANT|ROBOT|TURRET|MECHA)/.test(sk)) hasSummonSkill = true;
+      if (/(COMBO|TORNADO|BANISHING|SEVERE|RAPID|FLASH|TRIPLE|CHAIN|STAR)/.test(sk)) hasComboSkill = true;
+      if (/(STORM|METEOR|COMET|BOLT|VERMILION|FROST|FLAME|ELEM|MAGNUS|ADORAMUS|GENESIS)/.test(sk)) hasEleSkill = true;
+    });
+
+    const chFill = { alcateia: 0, harmonia: 0, regencia: 0, letalidade: 0, sentinela: 0, encadear: 0 };
+    let totalBuffPotPct = 0;
+    let totalCrit = num(hero && hero.stats && hero.stats.crit, 0);
+    let hasEleAffix = false;
+    let hasAspdCdr = false;
+
+    for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+      const item = resolveEquipEntry(hero, CANONICAL_EQUIP_SLOTS[s], invMap).item;
+      if (!item) continue;
+      const parsed = extractItemStatsAndConfidence(item);
+      const st = parsed.stats;
+      const awkMul = 1 + getItemAwakening(item) * awkPerStar;
+      totalBuffPotPct += num(st.buff_pot, 0) * awkMul;
+      totalCrit += num(st.crit, 0);
+      if (num(st.aspd, 0) > 0 || num(st.cdr, 0) > 0) hasAspdCdr = true;
+      Object.keys(st).forEach((k) => { if (k.startsWith('ele_')) hasEleAffix = true; });
+
+      chFill.alcateia += (num(st.dot_mastery, 0) * 18 + num(st.dano_dot, 0) * 6 + num(st.summon_dmg, 0) * 10) * awkMul;
+      chFill.harmonia += (num(st.ele_mastery, 0) * 18 + num(st.matk_pct, 0) * 6) * awkMul;
+      chFill.regencia += (num(st.buff_pot, 0) * 16 + num(st.cdr, 0) * 4) * awkMul;
+      chFill.letalidade += (num(st.crit, 0) * 5 + num(st.critdmg, 0) * 4 + num(st.atk_pct, 0) * 4) * awkMul;
+      chFill.sentinela += (num(st.guard_mastery, 0) * 18 + num(st.hp_pct, 0) * 8 + num(st.dmg_red, 0) * 8) * awkMul;
+      chFill.encadear += (num(st.combo_mastery, 0) * 18 + num(st.aspd, 0) * 6 + num(st.dano_perto, 0) * 5 + num(st.dano_longe, 0) * 5) * awkMul;
+    }
+
+    const condMap = {
+      alcateia: hasHomun || hasSummonSkill || chFill.alcateia > 0 || num(asc.nodes.packlord, 0) > 0,
+      harmonia: hasEleSkill || hasEleAffix || num(asc.nodes.attune, 0) > 0 || (clsObj && clsObj.primaryStat === 'int' && nativeId === 'harmonia'),
+      // Wiki rule: Regencia ONLY activates when at least 1 PARTY buff skill is equipped (self-buffs do NOT count).
+      regencia: hasPartyBuff,
+      letalidade: totalCrit > 0 || chFill.letalidade > 0 || num(asc.nodes.lethal, 0) > 0,
+      // Wiki rule: Sentinela requires leftHand (shield/offhand) equipped.
+      sentinela: hasLeftHand,
+      encadear: hasComboSkill || hasAspdCdr || chFill.encadear > 0 || num(asc.nodes.slayer, 0) > 0,
+    };
+
+    const evaluated = [];
+    Object.keys(aCfg.channels).forEach((id) => {
+      const ch = aCfg.channels[id];
+      let bestStatKey = ch.statKeys[0];
+      let bestStatVal = num(dist[bestStatKey], 0);
+      for (let i = 1; i < ch.statKeys.length; i++) {
+        const sk = ch.statKeys[i];
+        const sv = num(dist[sk], 0);
+        if (sv > bestStatVal) { bestStatKey = sk; bestStatVal = sv; }
+      }
+      const floorMet = bestStatVal >= floor;
+      const conditionMet = !!condMap[id];
+      const active = conditionMet && floorMet;
+      const statRatio = floorMet ? Math.min(1, (Math.min(cap, bestStatVal) - floor) / Math.max(1, cap - floor)) : 0;
+      const gearRatio = Math.min(1, chFill[id] / 260);
+      const fillRatio = active ? Math.min(1, statRatio * 0.35 + gearRatio * 0.65) : 0;
+      // Non-linear accelerated curve matching Wiki ("a segunda peca rende mais que a primeira")
+      const channelPct = active ? Math.round(ch.capPct * Math.pow(fillRatio, 1.35)) : 0;
+      const ascBonusPct = num(asc.nodes[ch.ascNode], 0) * 6;
+      const multiplier = 1 + (channelPct + ascBonusPct) / 100;
+
+      evaluated.push({
+        id,
+        namePt: ch.pt,
+        nameEn: ch.en,
+        active,
+        conditionMet,
+        floorMet,
+        statKey: bestStatKey,
+        statVal: bestStatVal,
+        capPct: ch.capPct,
+        channelPct,
+        multiplier,
+        hasPartyBuff,
+        buffPotPct: Math.round(totalBuffPotPct),
+        nativeId,
+      });
+    });
+
+    // Official Wiki rule: ONLY the single highest active archetype applies!
+    const actives = evaluated.filter((x) => x.active).sort((a, b) => b.multiplier - a.multiplier);
+    const chosen = actives[0] || evaluated.find((x) => x.id === nativeId) || evaluated[0];
+    let hintPt = '';
+    let hintEn = '';
+    if (!chosen.active) {
+      if (!chosen.floorMet) {
+        hintPt = `Coloque >= ${floor} pts distribuidos em ${chosen.statKey.toUpperCase()} para destravar ${chosen.namePt}.`;
+        hintEn = `Put >= ${floor} distributed pts in ${chosen.statKey.toUpperCase()} to unlock ${chosen.nameEn}.`;
+      } else if (chosen.id === 'regencia') {
+        hintPt = 'Equipe um buff de grupo (Party) para ativar Regencia.';
+        hintEn = 'Equip a Party buff skill to activate Regency.';
+      } else if (chosen.id === 'sentinela') {
+        hintPt = 'Equipe um escudo/item na mao esquerda para ativar Sentinela.';
+        hintEn = 'Equip an off-hand/shield to activate Sentinel.';
+      } else {
+        hintPt = `Cumpra a condicao de ${chosen.namePt} para ativar o multiplicador.`;
+        hintEn = `Meet ${chosen.nameEn} condition to unlock its multiplier.`;
+      }
+    }
+
+    return Object.assign({}, chosen, { hintPt, hintEn });
+  }
+
   function evaluateSingleHeroForMode(hero, idx, mode, targetNum, invMap, currentMap) {
     const role = resolveEffectiveHeroRole(hero, idx);
     const created = isHeroCreated(hero);
+    const classId = matchHeroClassId(hero);
     if (!created) {
       return {
         heroIndex: idx,
         heroId: getHeroId(hero, idx),
         name: String((hero && hero.name) || `Slot #${idx + 1}`),
         role,
+        classId,
         created: false,
         eligibleForImmediateSwap: false,
+        hasPartyBuff: false,
+        buffPotPct: 0,
+        archetype: null,
         power: 0,
         survival: 0,
         farm: 0,
@@ -2114,6 +2392,8 @@
     const st = (hero && isPlainObject(hero.stats)) ? hero.stats : {};
     const asc = parseAscensionBonus(hero);
     const loadout = parseLoadoutScale(hero);
+    const archetype = evaluateHeroArchetype(hero, idx, invMap);
+    const archScale = archetype && archetype.active ? Math.sqrt(Math.max(1, archetype.multiplier)) : 1.0;
     const lvl = Math.max(1, num(hero.level || hero.baseLevel, 1));
     let gearScore = 0;
     let zenyPct = 0;
@@ -2133,8 +2413,9 @@
 
     const baseAtk = num(st.atk, 0) + num(st.matk, 0) + lvl * 6;
     const baseDef = num(st.def, 0) + num(st.mdef, 0) + num(st.hp, 0) * 0.04 + lvl * 4;
-    const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0);
-    const survival = baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0);
+    const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0) * archScale;
+    const survival = (baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0))
+      * (archetype && archetype.active && archetype.id === 'sentinela' ? archScale : 1.0);
     const farm = gearScore + zenyPct * 2.5 + expPct * 1.8 + dropPct * 2.2 + asc.farm;
 
     return {
@@ -2142,9 +2423,13 @@
       heroId: getHeroId(hero, idx),
       name: String(hero.name || hero.job || `Hero #${idx + 1}`),
       role,
+      classId,
       level: lvl,
       created: true,
       eligibleForImmediateSwap: true,
+      hasPartyBuff: !!(archetype && archetype.hasPartyBuff),
+      buffPotPct: archetype ? num(archetype.buffPotPct, 0) : 0,
+      archetype,
       power: mode === 'wb' ? burst : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
       survival,
       farm,
@@ -2305,20 +2590,22 @@
     const hasTank = tankCount > 0;
     const hasSupport = supportCount > 0;
 
-    // Count distinct support classes for WB aura stacking
-    const uniqueSupportClasses = new Set(
-      list.filter((h) => normalizeRole(h.role) === 'support').map((h) => h.classId || h.heroId)
-    ).size;
+    // Recognize BOTH dedicated support heroes AND hybrid party-buffers (e.g., Royal Guard with PA_GOSPEL + buff_pot)
+    const bufferHeroes = list.filter((h) => normalizeRole(h.role) === 'support' || h.hasPartyBuff === true);
+    const effectiveSupportCount = Math.min(3, bufferHeroes.length);
+    const uniqueSupportClasses = new Set(bufferHeroes.map((h) => h.classId || h.heroId)).size;
+    const totalBuffPotPct = bufferHeroes.reduce((acc, h) => acc + Math.max(0, num(h.buffPotPct, 0)), 0);
+    const buffPotMul = 1 + Math.min(0.35, totalBuffPotPct / 200);
 
     // WB Hypercarry model: multiplicative buff stacking on DPS carries, NO tank penalty in WB
     const supStackArr = Array.isArray(wbCfg.supportStackOnDps) ? wbCfg.supportStackOnDps : [1.00, 1.55, 2.35, 3.55];
-    const wbSupportStack = supStackArr[Math.min(supStackArr.length - 1, supportCount)] || 1.0;
+    const wbSupportStack = supStackArr[Math.min(supStackArr.length - 1, effectiveSupportCount)] || 1.0;
     const wbUniqueSupMul = 1 + Math.max(0, uniqueSupportClasses - 1) * num(wbCfg.uniqueSupportBonus, 0.10);
-    const wbFunnelMul = (dpsCount === 1 && supportCount >= 2) ? num(wbCfg.hypercarryFunnelBonus, 1.18) : 1.0;
+    const wbFunnelMul = (dpsCount === 1 && effectiveSupportCount >= 2) ? num(wbCfg.hypercarryFunnelBonus, 1.18) : 1.0;
     const dpsShareArr = Array.isArray(wbCfg.dpsShareFactors) ? wbCfg.dpsShareFactors : [0.00, 1.00, 0.78, 0.64, 0.56];
     const wbDpsShareMul = dpsShareArr[Math.min(dpsShareArr.length - 1, dpsCount)] || 0.56;
-    const wbCarryTotalMul = wbSupportStack * wbUniqueSupMul * wbFunnelMul * wbDpsShareMul;
-    const wbSupportBuffPct = Math.round((wbSupportStack * wbUniqueSupMul * wbFunnelMul - 1) * 100);
+    const wbCarryTotalMul = wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul * wbDpsShareMul;
+    const wbSupportBuffPct = Math.round((wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul - 1) * 100);
     const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (safeMode === 'wb' ? (1 + Math.max(0, targetCount - 1) * 0.18) : 1.0);
     const wbSupPersonal = num(wbCfg.supportPersonalDpsFactor, 0.60);
     const wbTankPersonal = num(wbCfg.tankPersonalDpsFactor, 0.65);
@@ -2327,10 +2614,10 @@
     const tankMul = hasTank ? 1.08 : 0.94;
     const dpsMul = dpsCount >= 1 ? 1.05 : 0.85;
     const modeSupportMul = safeMode === 'covil'
-      ? (1 + supportCount * 0.18)
-      : (1 + supportCount * 0.16);
+      ? (1 + effectiveSupportCount * 0.18)
+      : (1 + effectiveSupportCount * 0.16);
     const synergyMul = safeMode === 'wb'
-      ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul)
+      ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul)
       : (tankMul * modeSupportMul * dpsMul);
 
     let modeBonusMul = 1.0;
@@ -2439,11 +2726,12 @@
         dpsCount,
         tankMul: safeMode === 'wb' ? 1.0 : tankMul,
         dpsMul: safeMode === 'wb' ? wbDpsShareMul : dpsMul,
-        supportMul: safeMode === 'wb' ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul) : modeSupportMul,
+        supportMul: safeMode === 'wb' ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul) : modeSupportMul,
         supportBuffPct: wbSupportBuffPct,
+        buffPotPct: Math.round(totalBuffPotPct),
         synergyMul,
         modeBonusMul,
-        wbSynergyMul: wbSupportStack * wbUniqueSupMul * wbFunnelMul,
+        wbSynergyMul: wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul,
         wbModeBonusMul,
         targetCount,
         strategyPt: strategy.pt,
@@ -2458,10 +2746,18 @@
 
   function matchHeroClassId(hero) {
     if (!hero || typeof hero !== 'object') return '';
+    // Check official Builder v3 key (Base|Branch|Tier) FIRST for exact class precision
+    const rawKey = String(hero.classKey || hero.c || hero.builderKey || '').trim().toLowerCase();
+    if (rawKey) {
+      for (let i = 0; i < RAGNAIDLE_CLASSES.length; i++) {
+        if (RAGNAIDLE_CLASSES[i].builderKey.toLowerCase() === rawKey) return RAGNAIDLE_CLASSES[i].id;
+      }
+    }
     const raw = `${hero.classId || ''} ${hero.className || ''} ${hero.job || ''} ${hero.name || ''}`.toLowerCase();
     for (let i = 0; i < RAGNAIDLE_CLASSES.length; i++) {
       const cls = RAGNAIDLE_CLASSES[i];
       if (raw.includes(cls.id)) return cls.id;
+      if (raw.includes(cls.builderKey.toLowerCase())) return cls.id;
       for (let j = 0; j < cls.aliases.length; j++) {
         if (raw.includes(cls.aliases[j])) return cls.id;
       }
@@ -3452,12 +3748,16 @@
         || (role === 'tank' && strVal > vitVal * 1.25 && strVal >= 40)
         || (role === 'support' && strVal > Math.max(intVal, vitVal) * 1.25 && strVal >= 40);
       const targetStat = role === 'tank' ? 'VIT/DEF' : (role === 'support' ? 'INT/VIT' : 'STR/DEX/INT');
-      if (freeStatPts > 0 || critOver || aspdOver || fleeOver || roleStatMismatch) {
-        const gainPct = freeStatPts > 0 ? Math.min(10, Math.max(hystPct, freeStatPts * 0.15)) : Math.max(hystPct, 2.5);
+      const archInfo = cand.archetype || evaluateHeroArchetype(hero, h, invMap);
+      const archFloorMissing = !!(archInfo && !archInfo.floorMet);
+      if (freeStatPts > 0 || critOver || aspdOver || fleeOver || roleStatMismatch || archFloorMissing) {
+        const gainPct = archFloorMissing ? Math.max(hystPct, 6.0) : (freeStatPts > 0 ? Math.min(10, Math.max(hystPct, freeStatPts * 0.15)) : Math.max(hystPct, 2.5));
         const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
         const gd = formatGapDelta(gainPct, gapBefore, mode);
         const conf = computeConfidence(isPlainObject(hero.stats) ? (roleStatMismatch ? ['stats.respecCost'] : []) : ['hero.stats']);
-        const capHint = critOver ? 'CRIT>cap' : (aspdOver ? 'ASPD>cap' : (fleeOver ? 'FLEE>cap' : (roleStatMismatch ? L('desalinhado ao papel', 'off-role stats') : `${freeStatPts} pts`)));
+        const capHint = archFloorMissing
+          ? `${archInfo.statKey.toUpperCase()} < 40 (${archInfo.namePt})`
+          : (critOver ? 'CRIT>cap' : (aspdOver ? 'ASPD>cap' : (fleeOver ? 'FLEE>cap' : (roleStatMismatch ? L('desalinhado ao papel', 'off-role stats') : `${freeStatPts} pts`))));
         items.push({
           id: `stat:${h}:${targetStat}:${freeStatPts}`,
           category: 'stats',
@@ -3468,7 +3768,9 @@
           fromUid: null,
           fromLabel: `${L('Atual', 'Current')} (${capHint})`,
           toUid: null,
-          toLabel: `${L('Alocar em', 'Allocate to')} ${targetStat}`,
+          toLabel: archFloorMissing
+            ? `${L('Distribuir ate >=40 em', 'Allocate >=40 to')} ${archInfo.statKey.toUpperCase()}`
+            : `${L('Alocar em', 'Allocate to')} ${targetStat}`,
           costZeny: 0,
           costSummary: freeStatPts > 0 ? `${freeStatPts} stat pts` : L('Revisar cap/alocacao', 'Review cap/allocation'),
           currentNetGainPerHour: equipPlan.baseline.netPerHour,
@@ -3580,6 +3882,14 @@
         dpsEst: hb.effectiveModeDps,
         wbDpsEst: hb.effectiveWbDps,
         supportBuffPct: hb.supportBuffPct || 0,
+        archetype: m.archetype ? {
+          id: m.archetype.id,
+          namePt: m.archetype.namePt,
+          nameEn: m.archetype.nameEn,
+          active: m.archetype.active,
+          floorMet: m.archetype.floorMet,
+          channelPct: m.archetype.channelPct,
+        } : null,
       });
     }
 
@@ -3600,6 +3910,14 @@
         dpsEst: hb.effectiveModeDps,
         wbDpsEst: hb.effectiveWbDps,
         supportBuffPct: hb.supportBuffPct || 0,
+        archetype: m.archetype ? {
+          id: m.archetype.id,
+          namePt: m.archetype.namePt,
+          nameEn: m.archetype.nameEn,
+          active: m.archetype.active,
+          floorMet: m.archetype.floorMet,
+          channelPct: m.archetype.channelPct,
+        } : null,
       });
     }
     const uncreatedList = (quartetSim.uncreatedClasses || []).map((u) => Object.assign({}, u, { defaultRole: normalizeRole(u.defaultRole) }));
@@ -4373,13 +4691,18 @@
           ? `${L('Buffs p/ DPS + dano', 'DPS buffs + dmg')} (${fmtInt(sl.dpsEst)}/s)`
           : `${L('Suporte', 'Support')} (${fmtInt(sl.dpsEst)}/s)`;
       }
+      const archTag = (sl.created && sl.archetype)
+        ? (sl.archetype.active
+            ? ` · <span style="color:#8af0ab;">✓ ${esc(getLang() === 'en' ? sl.archetype.nameEn : sl.archetype.namePt)}</span>`
+            : ` · <span style="color:#ffd486;">✗ ${esc(sl.archetype.floorMet ? (getLang() === 'en' ? sl.archetype.nameEn : sl.archetype.namePt) : L('Piso < 40', 'Floor < 40'))}</span>`)
+        : '';
       return `
       <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}">
         <div class="rio-row">
           <strong style="font-size:10.5px;">#${sl.slotNum} ${esc(sl.name)}</strong>
           <span class="rio-badge">${esc(humanRoleLabel(sl.role))}${sl.roleLocked ? ' 🔒' : ''}</span>
         </div>
-        <div class="rio-sub" style="margin-top:2px;">${roleNote}</div>
+        <div class="rio-sub" style="margin-top:2px;">${roleNote}${archTag}</div>
       </div>`;
     }).join('');
 
@@ -4523,6 +4846,9 @@
         <div class="rio-team-grid">${teamSlotsHtml}</div>
         <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
           ${L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
+        </button>
+        <button class="rio-btn" style="width:100%;margin-top:5px;" data-act="open-official-builder">
+          ${L('Validar no Simulador Oficial (1 clique)', 'Validate in Official Builder (1 click)')}
         </button>
       </div>
       ${topCompareHtml}
@@ -4880,6 +5206,8 @@
           setTarget(String(t.getAttribute('data-val') || '1'));
         } else if (act === 'queue-full-team') {
           queueFullTeamSwapPackage();
+        } else if (act === 'open-official-builder') {
+          openOfficialBuilderForTeam();
         } else if (act === 'clear-exec-log') {
           STATE.lastExecutionLog = null;
           scheduleRender();
@@ -4947,6 +5275,112 @@
     } else if (data.type === 'hot_reload_applied') {
       showToast(L(`Hot-reload aplicado: v${String(data.version || VERSION)}`, `Hot-reload applied: v${String(data.version || VERSION)}`), 'ok');
     }
+  }
+
+  // ----------------------------------------- Official Builder v3 Export (#z=...)
+  function buildOfficialBuilderPayload(save, members) {
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const invMap = INVENTORY_INDEX.map;
+    const selected = (Array.isArray(members) && members.length ? members : []).slice(0, PARTY_SIZE);
+    const entries = [];
+
+    for (let i = 0; i < selected.length; i++) {
+      const m = selected[i];
+      const hero = heroes[m.heroIndex];
+      if (!hero || typeof hero !== 'object') continue;
+      const clsId = matchHeroClassId(hero) || m.classId || '';
+      const clsObj = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
+      const cKey = (hero.classKey || hero.c || (clsObj ? clsObj.builderKey : 'Merchant|B|third'));
+      const g = (String(hero.gender || hero.g || 'm').toLowerCase().startsWith('f')) ? 'f' : 'm';
+      const dist = getHeroDistributedStats(hero);
+      const sArr = [dist.str, dist.agi, dist.vit, dist.int, dist.dex, dist.luk].map((x) => Math.max(1, Math.min(130, Math.round(num(x, 1)))));
+
+      const eArr = [];
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const it = resolveEquipEntry(hero, slot, invMap).item;
+        if (!it) continue;
+        const defId = String(it.defId || it.itemId || it.id || it.name || '');
+        const refine = getItemRefine(it);
+        const awaken = getItemAwakening(it);
+        const cards = Array.isArray(it.cards)
+          ? it.cards.filter(Boolean).map((cd) => typeof cd === 'string' ? cd : String(cd.defId || cd.id || cd.name || ''))
+          : [];
+        const gems = Array.isArray(it.gems)
+          ? it.gems.map((gm) => typeof gm === 'string' ? gm : (gm ? String(gm.stat || gm.defId || gm.id || '') : ''))
+          : [];
+        const affixes = Array.isArray(it.affixes) ? it.affixes : [];
+        eArr.push([slot, defId, refine, awaken, cards, gems, affixes]);
+      }
+
+      const kArr = [];
+      if (Array.isArray(hero.k)) {
+        hero.k.forEach((x) => { if (Array.isArray(x) && x.length >= 2) kArr.push([String(x[0]), num(x[1], 1)]); });
+      } else if (Array.isArray(hero.skills)) {
+        hero.skills.forEach((sk) => {
+          if (typeof sk === 'string') kArr.push([sk, 1]);
+          else if (sk && typeof sk === 'object' && (sk.id || sk.code)) kArr.push([String(sk.id || sk.code), num(sk.level || sk.lv, 1)]);
+        });
+      }
+
+      const xArr = [];
+      const asc = parseAscensionBonus(hero);
+      Object.keys(asc.nodes).forEach((ak) => { xArr.push([ak, asc.nodes[ak]]); });
+
+      const lo = isPlainObject(hero.o) ? hero.o : (isPlainObject(hero.loadout) ? hero.loadout : {});
+      const bEntry = { v: 1, c: cKey, g, s: sArr, e: eArr, k: kArr, l: Array.isArray(hero.l) ? hero.l : [0, 0, 0, 0], x: xArr, o: lo };
+      if (hero.y) bEntry.y = hero.y;
+      if (hero.q || hero.pet) bEntry.q = hero.q || String(hero.pet);
+      entries.push(bEntry);
+    }
+
+    return { v: 3, b: entries, g: PARTY_SIZE, c: null };
+  }
+
+  async function encodeOfficialBuilderUrlAsync(payload) {
+    const jsonStr = JSON.stringify(payload || { v: 3, b: [], g: PARTY_SIZE, c: null });
+    if (typeof CompressionStream !== 'function' || typeof TextEncoder !== 'function') {
+      throw new Error('CompressionStream unavailable');
+    }
+    const bytes = new TextEncoder().encode(jsonStr);
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const compressedBuf = await new Response(cs.readable).arrayBuffer();
+    const arr = new Uint8Array(compressedBuf);
+    let bin = '';
+    for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+    const b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `${GAME_ORIGIN}/wiki/builder#z=${b64url}`;
+  }
+
+  async function openOfficialBuilderForTeam() {
+    if (!STATE.save) {
+      showToast(L('Nenhum save ativo para exportar.', 'No active save to export.'), 'warn');
+      return '';
+    }
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget() });
+    const members = (sim.proposedTeamSlots || []).filter((s) => s.created).map((s) => {
+      const heroes = Array.isArray(STATE.save.heroes) ? STATE.save.heroes : [];
+      const hIdx = heroes.findIndex((h, idx) => getHeroId(h, idx) === s.heroId);
+      return { heroIndex: hIdx >= 0 ? hIdx : 0, classId: s.classId || '' };
+    });
+    const payload = buildOfficialBuilderPayload(STATE.save, members);
+    let url = `${GAME_ORIGIN}/wiki/builder`;
+    try {
+      url = await encodeOfficialBuilderUrlAsync(payload);
+    } catch (_) {
+      showToast(L('Abrindo Simulador Oficial (exportacao comprimida indisponivel neste ambiente).', 'Opening Official Builder (compressed export unavailable here).'), 'warn');
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(url).catch(() => {});
+      }
+    } catch (_) { /* ignore */ }
+    postDesktop('open_external_url', { url });
+    showToast(L('Simulador Oficial aberto e link copiado!', 'Official Builder opened and link copied!'), 'ok');
+    return url;
   }
 
   // ---------------------------------------------------- Hot-Reload Teardown
@@ -5019,6 +5453,10 @@
       analyzeEquipOptimizations,
       simulateQuartets,
       buildDetailedSimulationReport,
+      evaluateHeroArchetype,
+      buildOfficialBuilderPayload,
+      encodeOfficialBuilderUrlAsync,
+      openOfficialBuilderForTeam,
       detectSchemaDrift,
       buildDriftDiagnosticJson,
       copyDriftDiagnostic,
