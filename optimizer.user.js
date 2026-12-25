@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.10
+// @version      0.1.11
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.10';
+  const VERSION = '0.1.11';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -54,6 +54,7 @@
     driftLog: 'rio.driftLog',
     actionHistory: 'rio.actionHistory',
     combatTelemetryPrefix: 'rio.combatTelemetry::',
+    dailyRotationPrefix: 'rio.dailyRotation::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
 
@@ -337,8 +338,8 @@
     },
     modes: {
       torre: {
-        labelPt: 'Torre',
-        labelEn: 'Tower',
+        labelPt: 'Torre de Thanatos',
+        labelEn: 'Thanatos Tower',
         baseFloorThreat: 180,
         threatPerFloor: 32,
         survivalWeight: 1.35,
@@ -346,23 +347,62 @@
         wipePenaltyWeight: 1.80,
       },
       wb: {
-        labelPt: 'WB / Boss de Cla',
-        labelEn: 'WB / Guild Boss',
+        labelPt: 'WB / Boss',
+        labelEn: 'WB / Boss',
         burstWeight: 1.30,
         sustainedWeight: 1.25,
         ascensionBonusWeight: 1.45,
         supportUptimeBonus: 1.45,
-        // Multiplicative support buff stacking on DPS carries in WB (0, 1, 2, 3 dedicated supports)
         supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
-        // Fractional weight for hybrid non-support buffers (e.g. Tank with PA_GOSPEL)
         hybridTankBuffWeight: 0.35,
-        // Extra aura multiplier per distinct dedicated support class beyond the 1st
         uniqueSupportBonus: 0.10,
-        // Hypercarry funnel bonus when 2+ dedicated supports funnel buffs onto a single DPS carry
         hypercarryFunnelBonus: 1.18,
-        // Share factor when multiple DPS compete for limited buff/debuff windows (index = dpsCount)
         dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
-        // Personal damage weight of dedicated support & tank roles in WB (tank < support)
+        supportPersonalDpsFactor: 0.55,
+        tankPersonalDpsFactor: 0.40,
+      },
+      wb_freya: {
+        labelPt: 'WB: Freya',
+        labelEn: 'WB: Freya',
+        burstWeight: 1.32,
+        sustainedWeight: 1.22,
+        ascensionBonusWeight: 1.45,
+        supportUptimeBonus: 1.48,
+        supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
+        hybridTankBuffWeight: 0.35,
+        uniqueSupportBonus: 0.10,
+        hypercarryFunnelBonus: 1.18,
+        dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
+        supportPersonalDpsFactor: 0.55,
+        tankPersonalDpsFactor: 0.40,
+      },
+      wb_morroc: {
+        labelPt: 'WB: Morroc',
+        labelEn: 'WB: Morroc',
+        burstWeight: 1.28,
+        sustainedWeight: 1.30,
+        ascensionBonusWeight: 1.45,
+        supportUptimeBonus: 1.42,
+        supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
+        hybridTankBuffWeight: 0.35,
+        uniqueSupportBonus: 0.10,
+        hypercarryFunnelBonus: 1.18,
+        dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
+        supportPersonalDpsFactor: 0.55,
+        tankPersonalDpsFactor: 0.40,
+      },
+      guild_boss: {
+        labelPt: 'Boss do Cla',
+        labelEn: 'Guild Boss',
+        burstWeight: 1.26,
+        sustainedWeight: 1.28,
+        ascensionBonusWeight: 1.40,
+        supportUptimeBonus: 1.40,
+        supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
+        hybridTankBuffWeight: 0.35,
+        uniqueSupportBonus: 0.10,
+        hypercarryFunnelBonus: 1.16,
+        dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
         supportPersonalDpsFactor: 0.55,
         tankPersonalDpsFactor: 0.40,
       },
@@ -436,15 +476,22 @@
         key: 'partyVsSelfBuffs',
         source: 'wiki_official',
         confidence: 'medium',
-        pt: 'No WB, suportes dedicados tem peso 1.0 no empilhamento de buffs (com bonus de Regencia); Tank com buff hibrido (ex.: PA_GOSPEL) tem peso fracionado (0.35) e menor DPS base. Self-buffs ficam individuais.',
-        en: 'In WB, dedicated supports carry 1.0 buff-stack weight (plus Regency amplification); hybrid-buff Tanks (e.g., PA_GOSPEL) carry fractional weight (0.35) and lower base DPS. Self-buffs remain individual.',
+        pt: 'No WB/Boss, suportes dedicados tem peso 1.0 no empilhamento de buffs (com bonus de Regencia); Tank com buff hibrido (ex.: PA_GOSPEL) tem peso fracionado (0.35) e menor DPS base. Self-buffs ficam individuais.',
+        en: 'In WB/Boss, dedicated supports carry 1.0 buff-stack weight (plus Regency amplification); hybrid-buff Tanks (e.g., PA_GOSPEL) carry fractional weight (0.35) and lower base DPS. Self-buffs remain individual.',
+      },
+      {
+        key: 'liveContentAndBossRotation',
+        source: 'wiki_official',
+        confidence: 'medium',
+        pt: 'Boss do dia (WB Freya vs. WB Morroc vs. Boss do Cla), andar travado da Torre de Thanatos e camada do Abismo lidos do save v3/DOM (prioridade) com GET publico anonimo somente-leitura em /wiki (credentials: omit, cache diario, sem cookies/auth/UUID) e fallback local com flag stale.',
+        en: 'Daily boss (WB Freya vs. WB Morroc vs. Guild Boss), stuck Thanatos Tower floor, and Abyss depth read from save v3/DOM (priority) with anonymous read-only public GET to /wiki (credentials: omit, daily cache, no cookies/auth/UUID) and stale-flagged local fallback.',
       },
       {
         key: 'targetAndModeScaling',
         source: 'simulation_approx',
         confidence: 'medium',
-        pt: 'Ranking dps_first sem vies artificial de Tank nos 4 modos (wb, torre, covil, abismo). Escalonamento por quantidade de alvos (1..50), ameaca da Torre, WB Hypercarry, custo/h do Covil e mitigacao do Abismo.',
-        en: 'dps_first ranking without artificial Tank bias across all 4 modes (wb, torre, covil, abismo). Target count scaling (1..50), Tower threat, WB Hypercarry, Lair net/h, and Abyss mitigation.',
+        pt: 'Ranking dps_first sem vies artificial de Tank nos 6 conteudos (wb_freya, wb_morroc, guild_boss, torre, abismo, covil). Escalonamento por elemento/raca/tamanho do chefe, alvos (1..50), ameaca da Torre, custo/h do Covil e mitigacao do Abismo.',
+        en: 'dps_first ranking without artificial Tank bias across all 6 contents (wb_freya, wb_morroc, guild_boss, torre, abismo, covil). Boss element/race/size scaling, target count (1..50), Tower threat, Lair net/h, and Abyss mitigation.',
       },
       {
         key: 'ehpAndWipeModel',
@@ -455,6 +502,111 @@
       },
     ],
   };
+
+  const CONTENT_MODE_ORDER = ['wb_freya', 'wb_morroc', 'guild_boss', 'torre', 'abismo', 'covil'];
+
+  const BOSS_PROFILES = {
+    wb_freya: {
+      id: 'wb_freya',
+      namePt: 'Twisted God Freyja',
+      nameEn: 'Twisted God Freyja',
+      element: 'holy',
+      elementLabelPt: 'Sagrado',
+      elementLabelEn: 'Holy',
+      race: 'angel',
+      raceLabelPt: 'Anjo',
+      raceLabelEn: 'Angel',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['shadow'],
+      weakLabelPt: 'Sombra (175%)',
+      weakLabelEn: 'Shadow (175%)',
+      resists: ['holy'],
+      defaultTargets: 1,
+      mechanicsPt: 'Dano Sagrado em alvo unico com picos altos — favorece Hypercarry (1 DPS + 3 Suportes) e bonus vs. Anjo/Grande/Sombra.',
+      mechanicsEn: 'Single-target heavy Holy bursts — favors Hypercarry (1 DPS + 3 Supports) and vs. Angel/Large/Shadow bonuses.',
+      raceKeys: ['raca_anjo', 'raca_angel', 'rc_angel'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_sombra', 'ele_shadow', 'ele_dark'],
+      resistKeys: ['ele_sagrado', 'ele_holy'],
+      source: 'wiki_official',
+    },
+    wb_morroc: {
+      id: 'wb_morroc',
+      namePt: 'Satan Morocc',
+      nameEn: 'Satan Morocc',
+      element: 'shadow',
+      elementLabelPt: 'Sombra',
+      elementLabelEn: 'Shadow',
+      race: 'demon',
+      raceLabelPt: 'Demonio',
+      raceLabelEn: 'Demon',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['holy'],
+      weakLabelPt: 'Sagrado (175%)',
+      weakLabelEn: 'Holy (175%)',
+      resists: ['shadow', 'poison'],
+      defaultTargets: 3,
+      mechanicsPt: 'Invoca servos (Encarnacoes) e lanca Fogo/Sombra/Terra — recebe 175% Sagrado; priorize Sagrado/Demonio/Grande e cleave.',
+      mechanicsEn: 'Summons Incarnations and casts Fire/Shadow/Earth — takes 175% Holy; prioritize Holy/Demon/Large and cleave.',
+      raceKeys: ['raca_demonio', 'raca_demon', 'rc_demon'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_sagrado', 'ele_holy'],
+      resistKeys: ['ele_sombra', 'ele_shadow', 'ele_veneno', 'ele_poison'],
+      source: 'wiki_official',
+    },
+    guild_boss: {
+      id: 'guild_boss',
+      namePt: 'Boss do Cla (Diario)',
+      nameEn: 'Guild Boss (Daily)',
+      element: 'neutral',
+      elementLabelPt: 'Neutro',
+      elementLabelEn: 'Neutral',
+      race: 'boss',
+      raceLabelPt: 'Chefe',
+      raceLabelEn: 'Boss',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['holy', 'fire'],
+      weakLabelPt: 'Variavel (cheque rotacao)',
+      weakLabelEn: 'Varies (check rotation)',
+      resists: [],
+      defaultTargets: 1,
+      mechanicsPt: 'Chefe diario do cla — priorize 1 DPS + 3 Suportes, dano em Chefe (chefe), tamanho Grande e resistencia ao elemento do dia.',
+      mechanicsEn: 'Daily guild boss — prioritize 1 DPS + 3 Supports, Boss affix (chefe), Large size, and today’s elemental resist.',
+      raceKeys: ['raca_demonio', 'raca_bruto', 'raca_morto', 'rc_demon', 'rc_brute', 'rc_undead'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_sagrado', 'ele_holy', 'ele_fogo', 'ele_fire'],
+      resistKeys: [],
+      source: 'preset',
+    },
+  };
+
+  function isWbLikeMode(mode) {
+    const m = String(mode || '').toLowerCase();
+    return m === 'wb' || m === 'wb_freya' || m === 'wb_morroc' || m === 'guild_boss';
+  }
+
+  function getActiveContentBossProfile(mode) {
+    const m = String(mode || '').toLowerCase();
+    if (m === 'wb_freya') return Object.assign({}, BOSS_PROFILES.wb_freya);
+    if (m === 'wb_morroc') return Object.assign({}, BOSS_PROFILES.wb_morroc);
+    if (m === 'guild_boss') {
+      const liveGb = STATE && STATE.liveContentState && STATE.liveContentState.guildBoss;
+      return liveGb && liveGb.name
+        ? Object.assign({}, BOSS_PROFILES.guild_boss, liveGb)
+        : Object.assign({}, BOSS_PROFILES.guild_boss);
+    }
+    if (m === 'wb') {
+      const activeWb = (STATE && STATE.liveContentState && STATE.liveContentState.activeWorldBoss) || 'wb_morroc';
+      return Object.assign({}, BOSS_PROFILES[activeWb] || BOSS_PROFILES.wb_morroc);
+    }
+    return null;
+  }
 
   const FORMULA_PROVENANCE = BALANCE_CONFIG.formulaProvenance;
 
@@ -517,6 +669,264 @@
 
   function getCombatTelemetryStorageKey() {
     return `${STORAGE_KEYS.combatTelemetryPrefix}${getProfileId()}`;
+  }
+
+  function getDailyRotationStorageKey() {
+    return `${STORAGE_KEYS.dailyRotationPrefix}${getProfileId()}`;
+  }
+
+  function getUtcDateKey() {
+    const d = new Date();
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function readLiveContentState(save) {
+    const dateKey = getUtcDateKey();
+    const cachedRot = lsGet(getDailyRotationStorageKey(), null);
+    const cacheValidToday = !!(cachedRot && cachedRot.dateKey === dateKey);
+    const dayParity = new Date().getUTCDate() % 2 === 0;
+
+    let activeWorldBoss = (cacheValidToday && (cachedRot.activeWorldBoss === 'wb_freya' || cachedRot.activeWorldBoss === 'wb_morroc'))
+      ? cachedRot.activeWorldBoss
+      : (dayParity ? 'wb_freya' : 'wb_morroc');
+    let worldBossSource = cacheValidToday ? (cachedRot.source || 'cache') : 'preset';
+
+    const gbDefault = Object.assign({}, BOSS_PROFILES.guild_boss);
+    const guildBoss = (cacheValidToday && isPlainObject(cachedRot.guildBoss))
+      ? Object.assign({}, gbDefault, cachedRot.guildBoss)
+      : gbDefault;
+
+    let torreCur = 0;
+    let torreStuck = 0;
+    let torreSource = 'preset';
+    let abismoCur = 0;
+    let abismoStuck = 0;
+    let abismoSource = 'preset';
+    let covilLevel = 1;
+    let covilSource = 'preset';
+
+    // 1) Read-only save v3 inspection
+    if (save && typeof save === 'object') {
+      const twObj = isPlainObject(save.tower) ? save.tower
+        : (isPlainObject(save.thanatosTower) ? save.thanatosTower
+          : (isPlainObject(save.torre) ? save.torre : null));
+      const twFloor = num(
+        (twObj && (twObj.currentFloor || twObj.floor || twObj.maxFloor || twObj.stuckFloor))
+        || save.towerFloor || save.maxTowerFloor,
+        0
+      );
+      if (twFloor > 0) {
+        torreCur = Math.round(twFloor);
+        torreStuck = Math.round(num(twObj && twObj.stuckFloor, twFloor));
+        torreSource = 'save_v3';
+      }
+
+      const abObj = isPlainObject(save.abyss) ? save.abyss
+        : (isPlainObject(save.abismo) ? save.abismo : null);
+      let abDepth = num(
+        (abObj && (abObj.currentDepth || abObj.depth || abObj.level || abObj.stuckDepth))
+        || save.abyssDepth || save.abyssLevel,
+        0
+      );
+      const mapStr = String(save.currentMap || '');
+      if (abDepth <= 0) {
+        const abM = mapStr.match(/(?:abismo|abyss)[_\s-]*(\d+)/i);
+        if (abM) abDepth = num(abM[1], 0);
+      }
+      if (abDepth > 0) {
+        abismoCur = Math.round(abDepth);
+        abismoStuck = Math.round(num(abObj && abObj.stuckDepth, abDepth));
+        abismoSource = 'save_v3';
+      }
+
+      const cvObj = isPlainObject(save.covil) ? save.covil : (isPlainObject(save.lair) ? save.lair : null);
+      const cvLv = num((cvObj && (cvObj.level || cvObj.stage)) || save.covilLevel, 0);
+      if (cvLv > 0) {
+        covilLevel = Math.round(cvLv);
+        covilSource = 'save_v3';
+      } else if (mapStr) {
+        covilSource = 'save_v3';
+      }
+
+      const wbObj = isPlainObject(save.worldBoss) ? save.worldBoss : (isPlainObject(save.wb) ? save.wb : null);
+      const wbName = String((wbObj && (wbObj.name || wbObj.id || wbObj.boss)) || save.activeWorldBoss || '').toLowerCase();
+      if (wbName.includes('frey')) { activeWorldBoss = 'wb_freya'; worldBossSource = 'save_v3'; }
+      else if (wbName.includes('moroc')) { activeWorldBoss = 'wb_morroc'; worldBossSource = 'save_v3'; }
+
+      const gbObj = isPlainObject(save.guildBoss) ? save.guildBoss : (isPlainObject(save.clanBoss) ? save.clanBoss : null);
+      if (gbObj && (gbObj.name || gbObj.boss)) {
+        guildBoss.namePt = String(gbObj.name || gbObj.boss);
+        guildBoss.nameEn = String(gbObj.name || gbObj.boss);
+        if (gbObj.element) { guildBoss.element = String(gbObj.element).toLowerCase(); guildBoss.elementLabelPt = String(gbObj.element); guildBoss.elementLabelEn = String(gbObj.element); }
+        if (gbObj.race) { guildBoss.race = String(gbObj.race).toLowerCase(); guildBoss.raceLabelPt = String(gbObj.race); guildBoss.raceLabelEn = String(gbObj.race); }
+        if (gbObj.size) { guildBoss.size = String(gbObj.size).toLowerCase(); guildBoss.sizeLabelPt = String(gbObj.size); guildBoss.sizeLabelEn = String(gbObj.size); }
+        guildBoss.source = 'save_v3';
+      }
+    }
+
+    // 2) Lightweight read-only DOM scan (excludes #rio-root, zero mutation, bounded text)
+    safeSection('domLiveScan', () => {
+      if (!document || !document.body || typeof document.querySelectorAll !== 'function') return;
+      const nodes = document.querySelectorAll('h1,h2,h3,h4,[data-boss],[data-mode],[class*="boss"],[class*="tower"],[class*="abyss"]');
+      const chunks = [];
+      for (let i = 0; i < Math.min(nodes.length, 40); i++) {
+        const el = nodes[i];
+        if (!el || (el.closest && el.closest('#' + ROOT_ID))) continue;
+        const txt = String(el.textContent || '').trim();
+        if (txt && txt.length <= 220) chunks.push(txt);
+      }
+      const joined = chunks.join(' | ');
+      if (!joined) return;
+      if (/(twisted god freyja|deusa freya|\bfreyja\b|\bfreya\b)/i.test(joined)) {
+        activeWorldBoss = 'wb_freya';
+        worldBossSource = 'dom';
+      } else if (/(satan morocc|\bmorocc\b|\bmorroc\b)/i.test(joined)) {
+        activeWorldBoss = 'wb_morroc';
+        worldBossSource = 'dom';
+      }
+      const twMatch = joined.match(/(?:torre de thanatos|thanatos tower)[^0-9]{0,24}(?:andar|floor)?\s*(\d{1,4})/i);
+      if (twMatch && torreCur <= 0) {
+        torreCur = num(twMatch[1], 0);
+        torreStuck = torreCur;
+        torreSource = 'dom';
+      }
+      const abMatch = joined.match(/(?:abismo|abyss)[^0-9]{0,24}(?:camada|depth|nivel|lv)?\s*(\d{1,4})/i);
+      if (abMatch && abismoCur <= 0) {
+        abismoCur = num(abMatch[1], 0);
+        abismoStuck = abismoCur;
+        abismoSource = 'dom';
+      }
+      const gbMatch = joined.match(/(?:boss do cl[aã]|chefe da guilda|guild boss)[:\s-]{1,6}([A-Za-z0-9 _'-]{3,40})/i);
+      if (gbMatch && gbMatch[1]) {
+        const nm = gbMatch[1].trim();
+        guildBoss.namePt = nm;
+        guildBoss.nameEn = nm;
+        guildBoss.source = 'dom';
+      }
+    });
+
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const anyHeroDead = heroes.some((h) => h && (h.alive === false || (isPlainObject(h.stats) && num(h.stats.maxHp, 0) > 0 && h.stats.hp === 0)));
+    const abTelemetry = getCombatTelemetry('abismo').filter((e) => e && e.outcome !== 'clear');
+    const hasWipeOrDeadHero = anyHeroDead || abTelemetry.length > 0;
+
+    const liveState = {
+      dateKey,
+      activeWorldBoss,
+      worldBossSource,
+      guildBoss,
+      torre: {
+        currentFloor: torreCur,
+        stuckFloor: torreStuck,
+        statusLabelPt: torreStuck > 0 ? `Torre de Thanatos: travado no Andar ${torreStuck}` : 'Torre de Thanatos: informe ou abra o andar no jogo',
+        statusLabelEn: torreStuck > 0 ? `Thanatos Tower: stuck on Floor ${torreStuck}` : 'Thanatos Tower: enter or open floor in game',
+        source: torreSource,
+      },
+      abismo: {
+        currentDepth: abismoCur,
+        stuckDepth: abismoStuck,
+        hasWipeOrDeadHero,
+        statusLabelPt: abismoStuck > 0
+          ? `Abismo: ${hasWipeOrDeadHero ? 'travado com wipe/morte' : 'camada atual'} na Camada ${abismoStuck}`
+          : `Abismo: ${hasWipeOrDeadHero ? 'wipe/morte registrada' : 'monitorando camada'}`,
+        statusLabelEn: abismoStuck > 0
+          ? `Abyss: ${hasWipeOrDeadHero ? 'stuck with wipe/death' : 'current depth'} at Depth ${abismoStuck}`
+          : `Abyss: ${hasWipeOrDeadHero ? 'wipe/death logged' : 'monitoring depth'}`,
+        source: abismoSource,
+      },
+      covil: {
+        currentLevel: covilLevel,
+        mapName: String((save && save.currentMap) || ''),
+        targetCount: Math.max(1, num(getTarget(), 1)),
+        statusLabelPt: `Covil: nivel ${covilLevel}${save && save.currentMap ? ` · mapa ${save.currentMap}` : ''}`,
+        statusLabelEn: `Lair: level ${covilLevel}${save && save.currentMap ? ` · map ${save.currentMap}` : ''}`,
+        source: covilSource,
+      },
+      publicRotationMeta: {
+        source: cacheValidToday ? (cachedRot.source || 'cache') : (cachedRot ? 'cache' : worldBossSource),
+        stale: !cacheValidToday && !!cachedRot,
+        fetchedAt: cachedRot ? (cachedRot.fetchedAt || '') : '',
+        lastError: cachedRot ? (cachedRot.lastError || '') : '',
+      },
+    };
+    STATE.liveContentState = liveState;
+    return liveState;
+  }
+
+  function getLiveContentSig() {
+    const ls = STATE.liveContentState;
+    if (!ls) return 'none';
+    return fastHash(`${ls.dateKey}|${ls.activeWorldBoss}|${ls.guildBoss && ls.guildBoss.namePt}|${ls.torre.stuckFloor}|${ls.abismo.stuckDepth}|${ls.abismo.hasWipeOrDeadHero}`);
+  }
+
+  // Strictly ANONYMOUS public GET to GAME_ORIGIN/wiki (zero cookies, zero headers, zero auth, zero UUID/save/telemetry).
+  async function fetchPublicDailyRotationAsync(force) {
+    const dateKey = getUtcDateKey();
+    const cached = lsGet(getDailyRotationStorageKey(), null);
+    if (!force && cached && cached.dateKey === dateKey) {
+      return { ok: true, source: 'cache', stale: false, data: cached };
+    }
+    if (typeof fetch !== 'function') {
+      return { ok: false, source: cached ? 'cache' : 'preset', stale: true, error: 'fetch_unavailable', data: cached };
+    }
+
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) { /* ignore */ } }, 3500) : null;
+    try {
+      const resp = await fetch(`${GAME_ORIGIN}/wiki`, {
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      if (!resp || !resp.ok) {
+        const statusErr = `http_${resp ? resp.status : 0}`;
+        if (STATE.liveContentState && STATE.liveContentState.publicRotationMeta) {
+          STATE.liveContentState.publicRotationMeta.stale = true;
+          STATE.liveContentState.publicRotationMeta.lastError = statusErr;
+        }
+        return { ok: false, source: cached ? 'cache' : 'preset', stale: true, error: statusErr, data: cached };
+      }
+      const html = await resp.text();
+      let detectedWb = (STATE.liveContentState && STATE.liveContentState.activeWorldBoss) || (new Date().getUTCDate() % 2 === 0 ? 'wb_freya' : 'wb_morroc');
+      let srcTag = 'public_get';
+      if (/(twisted god freyja|carta da deusa freya)/i.test(html) && !/(satan morocc)/i.test(html)) {
+        detectedWb = 'wb_freya';
+      } else if (/(satan morocc)/i.test(html) && !/(twisted god freyja)/i.test(html)) {
+        detectedWb = 'wb_morroc';
+      } else if (cached && cached.activeWorldBoss) {
+        detectedWb = cached.activeWorldBoss;
+        srcTag = 'cache';
+      } else {
+        srcTag = 'preset';
+      }
+      const entry = {
+        dateKey,
+        activeWorldBoss: detectedWb,
+        guildBoss: (STATE.liveContentState && STATE.liveContentState.guildBoss) || BOSS_PROFILES.guild_boss,
+        source: srcTag,
+        fetchedAt: new Date().toISOString(),
+        lastError: '',
+      };
+      lsSet(getDailyRotationStorageKey(), entry);
+      if (STATE.save) readLiveContentState(STATE.save);
+      if (STATE.liveContentState && STATE.liveContentState.publicRotationMeta) {
+        STATE.liveContentState.publicRotationMeta = { source: srcTag, stale: false, fetchedAt: entry.fetchedAt, lastError: '' };
+      }
+      return { ok: true, source: srcTag, stale: false, data: entry };
+    } catch (_) {
+      const errTag = 'network_or_timeout';
+      if (STATE.liveContentState && STATE.liveContentState.publicRotationMeta) {
+        STATE.liveContentState.publicRotationMeta.stale = true;
+        STATE.liveContentState.publicRotationMeta.lastError = errTag;
+      }
+      return { ok: false, source: cached ? 'cache' : 'preset', stale: true, error: errTag, data: cached };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   function hydrateCombatTelemetryIfNeeded() {
@@ -1090,6 +1500,7 @@
     lastQuartets: null,
     lastSimulation: null,
     lastContentMatrix: null,
+    liveContentState: null,
     selectedPlanView: 'dps',
     simFilter: 'all',
     expandedSimCats: { equip: false, gems: false, cards: false, skills: false, stats: false, characters: false },
@@ -2176,7 +2587,7 @@
     return { nativeKey, uid: null, item: null };
   }
 
-  function scoreItemForHero(hero, heroIdx, item, canonicalSlot, currentMap, saveOpt) {
+  function scoreItemForHero(hero, heroIdx, item, canonicalSlot, currentMap, saveOpt, modeOpt) {
     if (!item || typeof item !== 'object') {
       return { score: 0, zenyPct: 0, expPct: 0, dropPct: 0, unmapped: [] };
     }
@@ -2233,9 +2644,28 @@
     const expPct = num(st.expbonus || st.exppct || st.exp, 0);
     const dropPct = num(st.dropbonus || st.droppct || st.drop, 0);
 
-    // Map-aware subtle scaling (without bundling any game tables)
+    // Map-aware subtle scaling + Boss element/race/size profile matching (Freya vs. Morroc vs. Guild Boss)
     const mapStr = String(currentMap || '').toLowerCase();
     const mapSurvMul = /(torre|tower|abismo|abyss|pesadelo|nightmare|covil|lair)/.test(mapStr) ? 1.15 : 1.0;
+    const bossProfile = getActiveContentBossProfile(modeOpt || getMode());
+    if (bossProfile) {
+      const rKeys = Array.isArray(bossProfile.raceKeys) ? bossProfile.raceKeys : [];
+      const sKeys = Array.isArray(bossProfile.sizeKeys) ? bossProfile.sizeKeys : [];
+      const wKeys = Array.isArray(bossProfile.weakKeys) ? bossProfile.weakKeys : [];
+      const resKeys = Array.isArray(bossProfile.resistKeys) ? bossProfile.resistKeys : [];
+      Object.keys(st).forEach((sk) => {
+        const val = num(st[sk], 0);
+        if (val <= 0) return;
+        if (rKeys.indexOf(sk) >= 0) combat += val * 32;
+        if (sKeys.indexOf(sk) >= 0) combat += val * 28;
+        if (wKeys.indexOf(sk) >= 0) combat += val * 45;
+        if (resKeys.indexOf(sk) >= 0) combat -= val * 18;
+      });
+      if (num(st.chefe, 0) > 0) combat += num(st.chefe, 0) * 24;
+      if (bossProfile.race === 'demon' && num(asc.nodes.rc_demon, 0) > 0) combat += asc.nodes.rc_demon * 18;
+      if (bossProfile.race === 'angel' && num(asc.nodes.rc_angel, 0) > 0) combat += asc.nodes.rc_angel * 18;
+      if (bossProfile.size === 'large' && num(asc.nodes.sz_large, 0) > 0) combat += asc.nodes.sz_large * 14;
+    }
 
     let score = ((combat * loadout.combatMul * loadout.skillMul * presetCfg.combatWeight)
       + (survival * presetCfg.survivalWeight * mapSurvMul)
@@ -2440,6 +2870,7 @@
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const currentMap = extractSaveMeta(save).currentMap;
 
+    const activeMode = o.mode && BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
     const targetIndexSet = Array.isArray(o.heroIndices) && o.heroIndices.length
       ? new Set(o.heroIndices)
       : (o.heroIndices instanceof Set && o.heroIndices.size ? o.heroIndices : null);
@@ -2473,7 +2904,7 @@
             refine: getItemRefine(bCur.item),
             identified: bCur.item.identified !== false,
             aegis: isItemAegis(bCur.item),
-            matFav: isItemMatFav(bCur.item),
+            matFav: isItemMatFav(bCur.item, save),
             slot,
             fromHeroName: bName,
             fromHeroIndex: bh,
@@ -2481,6 +2912,28 @@
         }
       }
     }
+
+    // Pre-bucket eligible items by slot so 3,500+ item inventories evaluate in a few ms without freezing WebView2
+    const freeBySlot = {
+      rightHand: [], leftHand: [], armor: [], garment: [], shoes: [],
+      headTop: [], headMid: [], headLow: [], acc1: [], acc2: [],
+    };
+    const quickItemRank = (meta) => (num(meta.refine, 0) * 12) + (getItemAwakening(meta.item) * 20) + (meta.item && isPlainObject(meta.item.stats) ? Object.keys(meta.item.stats).length * 8 : 0);
+    for (let i = 0; i < allFree.length; i++) {
+      const m = allFree[i];
+      const inf = inferItemSlotAndKind(m.item);
+      if (inf.category === 'card' || inf.category === 'gem' || inf.category === 'material') continue;
+      if (inf.slot === 'acc1' || inf.slot === 'acc2') {
+        freeBySlot.acc1.push(m);
+        freeBySlot.acc2.push(m);
+      } else if (inf.slot && freeBySlot[inf.slot]) {
+        freeBySlot[inf.slot].push(m);
+      }
+    }
+    Object.keys(freeBySlot).forEach((sk) => {
+      freeBySlot[sk].sort((a, b) => quickItemRank(b) - quickItemRank(a));
+      if (freeBySlot[sk].length > 16) freeBySlot[sk] = freeBySlot[sk].slice(0, 16);
+    });
 
     for (let h = 0; h < heroes.length; h++) {
       if (targetIndexSet && !targetIndexSet.has(h)) continue;
@@ -2499,15 +2952,15 @@
           if (!curSafety.eligible) continue;
         }
         const curRes = cur.item
-          ? scoreItemForHero(hero, h, cur.item, slot, currentMap)
+          ? scoreItemForHero(hero, h, cur.item, slot, currentMap, save, activeMode)
           : { score: 0, unmapped: [] };
 
         let best = null;
-        for (let i = 0; i < allFree.length; i++) {
-          const meta = allFree[i];
+        const slotPool = freeBySlot[slot] || [];
+        for (let i = 0; i < slotPool.length; i++) {
+          const meta = slotPool[i];
           if (reservedUids.has(meta.uid)) continue;
-          if (!itemMatchesSlot(meta.item, slot)) continue;
-          const sc = scoreItemForHero(hero, h, meta.item, slot, currentMap);
+          const sc = scoreItemForHero(hero, h, meta.item, slot, currentMap, save, activeMode);
           if (sc.score <= curRes.score) continue;
           if (!best || sc.score > best.sc.score) best = { meta, sc };
         }
@@ -2924,7 +3377,7 @@
       const item = resolveEquipEntry(hero, slot, invMap).item;
       if (!item) continue;
       if (slot === 'leftHand') hasShield = true;
-      const sc = scoreItemForHero(hero, idx, item, slot, currentMap, saveOpt || STATE.save);
+      const sc = scoreItemForHero(hero, idx, item, slot, currentMap, saveOpt || STATE.save, mode);
       gearScore += sc.score;
       zenyPct += sc.zenyPct;
       expPct += sc.expPct;
@@ -2987,7 +3440,7 @@
       buffPotPct: archetype ? num(archetype.buffPotPct, 0) : 0,
       regenciaBuffBonusPct,
       archetype,
-      power: mode === 'wb' ? (role === 'support' ? burst + (archetype ? num(archetype.buffPotPct, 0) : 0) * 5 + regenciaBuffBonusPct * 10 : burst) : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
+      power: isWbLikeMode(mode) ? (role === 'support' ? burst + (archetype ? num(archetype.buffPotPct, 0) : 0) * 5 + regenciaBuffBonusPct * 10 : burst) : (mode === 'torre' ? survival * 0.6 + burst * 0.5 : farm),
       survival,
       farm,
       burst,
@@ -3085,12 +3538,12 @@
     const dpsList = bestList.filter((h) => normalizeRole(h.role) === 'dps');
     const supCount = bestList.filter((h) => normalizeRole(h.role) === 'support').length;
     const tankCount = bestList.filter((h) => normalizeRole(h.role) === 'tank').length;
-    const beforeDps = mode === 'wb' ? beforeEval.teamWbDps : beforeEval.teamModeDps;
-    const afterDps = mode === 'wb' ? afterEval.teamWbDps : afterEval.teamModeDps;
+    const beforeDps = isWbLikeMode(mode) ? beforeEval.teamWbDps : beforeEval.teamModeDps;
+    const afterDps = isWbLikeMode(mode) ? afterEval.teamWbDps : afterEval.teamModeDps;
     const gainPct = beforeDps > 0 ? Math.round(((afterDps - beforeDps) / beforeDps) * 100) : 0;
     const buffPct = afterEval.formulaBreakdown ? num(afterEval.formulaBreakdown.supportBuffPct, 0) : 0;
 
-    if (mode === 'wb') {
+    if (isWbLikeMode(mode)) {
       if (dpsList.length === 1 && supCount >= 2 && tankCount === 0) {
         const carryName = dpsList[0].name;
         if (gainPct > 0) {
@@ -3186,23 +3639,23 @@
     const wbDpsShareMul = dpsShareArr[Math.min(dpsShareArr.length - 1, dpsCount)] || 0.56;
     const wbCarryTotalMul = wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul * wbDpsShareMul;
     const wbSupportBuffPct = Math.round((wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul - 1) * 100);
-    const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (safeMode === 'wb' ? (1 + Math.max(0, targetCount - 1) * 0.18) : 1.0);
+    const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (isWbLikeMode(safeMode) ? (1 + Math.max(0, targetCount - 1) * (safeMode === 'wb_morroc' ? 0.22 : 0.16)) : 1.0);
     const wbSupPersonal = num(wbCfg.supportPersonalDpsFactor, 0.55);
     const wbTankPersonal = num(wbCfg.tankPersonalDpsFactor, 0.40);
 
-    // Zero artificial Tank DPS bias in dps_first across ALL 4 modes (wb, torre, covil, abismo).
+    // Zero artificial Tank DPS bias in dps_first across ALL modes (wb_freya, wb_morroc, guild_boss, torre, covil, abismo).
     // Tank bonus applies ONLY in survival_adaptive mode.
     const tankMul = objMode === 'survival_adaptive' ? (hasTank ? 1.08 : 0.94) : 1.0;
     const dpsMul = dpsCount >= 1 ? 1.05 : 0.85;
     const modeSupportMul = safeMode === 'covil'
       ? (1 + effectiveSupportWeight * 0.18)
       : (1 + effectiveSupportWeight * 0.16);
-    const synergyMul = safeMode === 'wb'
+    const synergyMul = isWbLikeMode(safeMode)
       ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul)
       : (tankMul * modeSupportMul * dpsMul);
 
     let modeBonusMul = 1.0;
-    if (safeMode === 'wb') {
+    if (isWbLikeMode(safeMode)) {
       modeBonusMul = wbModeBonusMul;
     } else if (safeMode === 'torre') {
       modeBonusMul = mCfg.clearSpeedWeight * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.12);
@@ -3235,7 +3688,7 @@
         effectiveWbDps = Math.round(baseHeroDps * wbTankPersonal * wbModeBonusMul);
       }
 
-      const effectiveModeDps = safeMode === 'wb'
+      const effectiveModeDps = isWbLikeMode(safeMode)
         ? effectiveWbDps
         : Math.round(baseHeroDps * synergyMul * modeBonusMul);
 
@@ -3278,7 +3731,7 @@
         ? (mitMargin * 280 * mCfg.mitigationWeight) + teamModeDps - (wipeRiskPct * 9 * mCfg.wipePenaltyWeight)
         : teamModeDps;
       metricLabel = `${fmtInt(teamModeDps)} DPS/s · Wipe: ${wipeRiskPct.toFixed(0)}%`;
-    } else if (safeMode === 'wb') {
+    } else if (isWbLikeMode(safeMode)) {
       score = teamModeDps;
       metricLabel = `DPS est.: ${fmtInt(teamModeDps)}`;
     } else {
@@ -3472,7 +3925,7 @@
     const objective = o.objective === 'survival_adaptive' ? 'survival_adaptive' : 'dps_first';
     const target = String(o.target !== undefined ? o.target : getTarget());
     const targetNum = Math.max(1, num(target, 1));
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}|${getLiveContentSig()}`;
 
     if (!o.force && quartetCache.has(cacheKey)) {
       return quartetCache.get(cacheKey);
@@ -3765,6 +4218,7 @@
       invalidValues: report.invalidValues,
       fingerprintDiff: report.diff,
       formulaProvenance: FORMULA_PROVENANCE,
+      liveContentState: STATE.liveContentState,
       combatTelemetrySummary: {
         totalEvents: getCombatTelemetry().length,
         byMode: ['wb', 'torre', 'covil', 'abismo'].reduce((acc, mk) => {
@@ -4028,7 +4482,7 @@
       : currentParty;
 
     const candidateIndices = bestMembers.map((m) => m.heroIndex);
-    const equipPlan = analyzeEquipOptimizations(save, { heroIndices: candidateIndices });
+    const equipPlan = analyzeEquipOptimizations(save, { heroIndices: candidateIndices, mode });
     STATE.lastPlan = equipPlan;
 
     const evalBeforeRes = evaluateFormationMetrics(currentParty, mode, targetNum, null);
@@ -4101,7 +4555,9 @@
       if (inf.category === 'card') pushFreeCard(uid, meta.item);
     });
 
-    // 3) Gems, Cards, Skills & Attributes on ALL heroes in the Best Candidate Formation
+    // 3) Gems, Cards, Skills & Attributes on ALL heroes in the Best Candidate Formation (deduplicated UIDs)
+    const usedMainGemUids = new Set();
+    const usedMainCardUids = new Set();
     for (let bi = 0; bi < bestMembers.length; bi++) {
       const cand = bestMembers[bi];
       const h = cand.heroIndex;
@@ -4127,8 +4583,9 @@
         if (gemSlots > 0 || (gemArr && gemArr.length > 0) || canInferGemSocket) {
           const curGem = gemArr && gemArr[0] ? gemArr[0] : null;
           const curTier = curGem && typeof curGem === 'object' ? num(curGem.tier || curGem.level, 1) : (curGem ? 1 : 0);
-          const bestGem = freeGems.slice().sort((a, b) => b.tier - a.tier)[0] || null;
+          const bestGem = freeGems.filter((g) => !usedMainGemUids.has(g.uid)).sort((a, b) => b.tier - a.tier)[0] || null;
           if (!curGem && bestGem) {
+            usedMainGemUids.add(bestGem.uid);
             addedGemForHero = true;
             const gainPct = Math.max(hystPct, bestGem.tier * 1.4);
             const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
@@ -4212,10 +4669,11 @@
         const canInferCardSlot = !addedCardForHero && cardSlots === 0 && !cardArr && freeCards.length > 0;
         if (cardSlots > 0 || (cardArr && cardArr.length > 0) || canInferCardSlot) {
           const emptyIdx = cardArr ? cardArr.findIndex((c) => !c) : (cardSlots > 0 || canInferCardSlot ? 0 : -1);
-          const bestCard = freeCards.slice().sort((a, b) =>
-            scoreItemForHero(hero, h, b.item, slot, currentMap).score - scoreItemForHero(hero, h, a.item, slot, currentMap).score
+          const bestCard = freeCards.filter((cd) => !usedMainCardUids.has(cd.uid)).sort((a, b) =>
+            scoreItemForHero(hero, h, b.item, slot, currentMap, save, mode).score - scoreItemForHero(hero, h, a.item, slot, currentMap, save, mode).score
           )[0] || null;
           if (emptyIdx >= 0 && bestCard) {
+            usedMainCardUids.add(bestCard.uid);
             addedCardForHero = true;
             const gainPct = Math.max(hystPct, 2.5);
             const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
@@ -4674,11 +5132,139 @@
       fullPackageIds: [],
     });
     report.survivalPlan = survivalPlan;
+    report.bossProfile = getActiveContentBossProfile(mode);
+    report.objectiveGap = safeSection('objectiveGap', () => computeObjectiveMilestoneGap(save, {
+      mode,
+      targetNum,
+      dpsReport: report,
+      quartetSim,
+      survivalPlan,
+      heroes,
+      invMap,
+    }), null);
 
     if (!o.skipStateAssign) {
       STATE.lastSimulation = report;
     }
     return report;
+  }
+
+  // ---------------------- Objective "O que falta para passar" Milestone Gap
+  function computeObjectiveMilestoneGap(save, ctx) {
+    const o = ctx || {};
+    const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
+    const live = STATE.liveContentState || readLiveContentState(save);
+    const dpsReport = o.dpsReport || {};
+    const sp = o.survivalPlan || { triggered: false };
+    const heroes = Array.isArray(o.heroes) ? o.heroes : (Array.isArray(save && save.heroes) ? save.heroes : []);
+    const invMap = o.invMap || INVENTORY_INDEX.map;
+    const targetNum = Math.max(1, Math.round(num(o.targetNum, getTarget())));
+    const boss = getActiveContentBossProfile(mode);
+    const dpsAfter = num(dpsReport.dps && dpsReport.dps.after ? dpsReport.dps.after.modeDps : 0, 0);
+    const ehpAfter = num(dpsReport.after ? dpsReport.after.teamEhp : 0, 0);
+    const wipePct = Math.round(num(dpsReport.after ? dpsReport.after.wipeRiskPct : 0, 0));
+
+    let statusPt = '';
+    let statusEn = '';
+    let missingDpsAbs = 0;
+    let missingEhpPct = 0;
+    let missingMitigationPct = 0;
+    let missingSustainPt = '';
+    let missingSustainEn = '';
+    let bossSummaryPt = '';
+    let bossSummaryEn = '';
+
+    if (boss) {
+      const bName = getLang() === 'en' ? boss.nameEn : boss.namePt;
+      bossSummaryPt = `${bName} · ${boss.elementLabelPt} · ${boss.raceLabelPt} · ${boss.sizeLabelPt} · Fraco: ${boss.weakLabelPt}`;
+      bossSummaryEn = `${bName} · ${boss.elementLabelEn} · ${boss.raceLabelEn} · ${boss.sizeLabelEn} · Weak: ${boss.weakLabelEn}`;
+      statusPt = `${BALANCE_CONFIG.modes[mode].labelPt}: ${bossSummaryPt}`;
+      statusEn = `${BALANCE_CONFIG.modes[mode].labelEn}: ${bossSummaryEn}`;
+      const tierGoal = Math.max(1200, targetNum * (mode === 'wb_morroc' ? 18000 : (mode === 'wb_freya' ? 22000 : 15000)));
+      missingDpsAbs = Math.max(0, Math.round(tierGoal - dpsAfter));
+    } else if (mode === 'torre') {
+      const fl = live.torre.stuckFloor > 0 ? live.torre.stuckFloor : targetNum;
+      statusPt = `Torre de Thanatos: ${live.torre.stuckFloor > 0 ? `travado no Andar ${fl}` : `Andar alvo ${fl}`}`;
+      statusEn = `Thanatos Tower: ${live.torre.stuckFloor > 0 ? `stuck on Floor ${fl}` : `target Floor ${fl}`}`;
+      if (wipePct > 20) {
+        missingEhpPct = Math.max(10, Math.round((wipePct - 20) * 1.6));
+        missingMitigationPct = Math.max(5, Math.round((wipePct - 20) * 0.45));
+      }
+      const dpsGoal = 8000 + fl * 950;
+      missingDpsAbs = Math.max(0, Math.round(dpsGoal - dpsAfter));
+    } else if (mode === 'abismo') {
+      const dp = live.abismo.stuckDepth > 0 ? live.abismo.stuckDepth : targetNum;
+      statusPt = `Abismo: ${live.abismo.hasWipeOrDeadHero ? `travado com wipe/morte na Camada ${dp}` : `Camada ${dp}`}`;
+      statusEn = `Abyss: ${live.abismo.hasWipeOrDeadHero ? `stuck with wipe/death at Depth ${dp}` : `Depth ${dp}`}`;
+      const effWipe = sp.triggered ? num(sp.wipeRiskBefore, wipePct) : wipePct;
+      if (effWipe > 25 || live.abismo.hasWipeOrDeadHero) {
+        missingEhpPct = Math.max(15, Math.round(Math.max(20, effWipe - 20) * 1.5));
+        missingMitigationPct = Math.max(8, Math.round(Math.max(12, effWipe - 20) * 0.5));
+      }
+      const dpsGoal = 12000 + dp * 1400;
+      missingDpsAbs = Math.max(0, Math.round(dpsGoal - dpsAfter));
+    } else {
+      statusPt = live.covil.statusLabelPt;
+      statusEn = live.covil.statusLabelEn;
+      const targetNet = Math.max(5000, targetNum * 8000);
+      const curNet = num(dpsReport.after ? dpsReport.after.netPerHour : 0, 0);
+      if (curNet < targetNet) missingDpsAbs = Math.round((targetNet - curNet) * 0.25);
+    }
+
+    const bestSlots = (dpsReport.proposedTeamSlots || []).filter((s) => s.created);
+    const hasSup = bestSlots.some((s) => normalizeRole(s.role) === 'support');
+    if (!hasSup && (mode === 'torre' || mode === 'abismo' || isWbLikeMode(mode))) {
+      missingSustainPt = 'Inclua pelo menos 1 Suporte com cura/buff de grupo.';
+      missingSustainEn = 'Include at least 1 Support with party heal/buff.';
+    }
+
+    // Check archetype floor 40 gaps on the 4 recommended heroes
+    const archetypeFloorGaps = [];
+    bestSlots.forEach((sl) => {
+      const hIdx = heroes.findIndex((h, i) => getHeroId(h, i) === sl.heroId);
+      if (hIdx < 0) return;
+      const arch = evaluateHeroArchetype(heroes[hIdx], hIdx, invMap, save);
+      if (arch && !arch.floorMet) {
+        archetypeFloorGaps.push({
+          heroName: sl.name,
+          archetypeName: getLang() === 'en' ? arch.nameEn : arch.namePt,
+          statKey: String(arch.statKey || '').toUpperCase(),
+          currentVal: num(arch.statVal, 0),
+          neededPts: Math.max(1, 40 - num(arch.statVal, 0)),
+        });
+      }
+    });
+
+    const probableCause = (sp.triggered && sp.probableCause) ? sp.probableCause : null;
+    const ready = missingDpsAbs === 0 && missingEhpPct === 0 && missingMitigationPct === 0 && !missingSustainPt && archetypeFloorGaps.length === 0;
+    const partsPt = [];
+    const partsEn = [];
+    if (missingDpsAbs > 0) { partsPt.push(`+${fmtInt(missingDpsAbs)} DPS/s`); partsEn.push(`+${fmtInt(missingDpsAbs)} DPS/s`); }
+    if (missingEhpPct > 0) { partsPt.push(`+${missingEhpPct}% EHP`); partsEn.push(`+${missingEhpPct}% EHP`); }
+    if (missingMitigationPct > 0) { partsPt.push(`+${missingMitigationPct}% mitigacao/res.`); partsEn.push(`+${missingMitigationPct}% mitigation/res.`); }
+    if (archetypeFloorGaps.length > 0) {
+      partsPt.push(`${archetypeFloorGaps.length} heroi(s) abaixo do piso 40`);
+      partsEn.push(`${archetypeFloorGaps.length} hero(es) below floor 40`);
+    }
+
+    return {
+      mode,
+      statusPt,
+      statusEn,
+      ready,
+      missingDpsAbs,
+      missingEhpPct,
+      missingMitigationPct,
+      missingSustainPt,
+      missingSustainEn,
+      archetypeFloorGaps,
+      probableCause,
+      bossSummaryPt,
+      bossSummaryEn,
+      ehpAfter,
+      summaryPt: ready ? 'Pronto para o marco atual!' : `Falta: ${partsPt.join(' · ') || 'ajuste fino'}`,
+      summaryEn: ready ? 'Ready for current milestone!' : `Missing: ${partsEn.join(' · ') || 'fine tuning'}`,
+    };
   }
 
   // ------------------------ Death-Cause Classifier & Adaptive Survival Pass
@@ -5189,12 +5775,12 @@
     if (!save) return { cacheKey: '', computedAt: new Date().toISOString(), rows: [] };
     const o = opts || {};
     const target = String(o.target !== undefined ? o.target : getTarget());
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}|${getLiveContentSig()}`;
     if (!o.force && contentMatrixCache.has(cacheKey)) {
       return contentMatrixCache.get(cacheKey);
     }
 
-    const modeOrder = ['wb', 'torre', 'covil', 'abismo'];
+    const modeOrder = CONTENT_MODE_ORDER;
     const rows = modeOrder.map((mKey) => {
       const mCfg = BALANCE_CONFIG.modes[mKey];
       const sim = buildDetailedSimulationReport(save, { mode: mKey, target, force: !!o.force, skipStateAssign: true });
@@ -5735,7 +6321,7 @@
   border: 1.5px solid var(--rio-gold); border-radius: 10px; padding: 10px; margin-bottom: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(246, 216, 132, 0.22);
 }
-#${ROOT_ID} .rio-mode-pills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 7px; }
+#${ROOT_ID} .rio-mode-pills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 7px; }
 #${ROOT_ID} .rio-mode-pill {
   background: rgba(13, 18, 36, 0.75); color: var(--rio-muted); border: 1px solid var(--rio-border);
   border-radius: 6px; padding: 4px 3px; font-size: 10px; font-weight: 700; cursor: pointer; text-align: center;
@@ -5900,15 +6486,20 @@
       wbMilestoneGap: { ready: false, gapTextPt: '-', gapTextEn: '-' },
     };
 
+    const live = STATE.liveContentState || readLiveContentState(STATE.save);
     const modeLabels = {
       wb: L('WB / Boss', 'WB / Boss'),
+      wb_freya: L('WB: Freya', 'WB: Freya'),
+      wb_morroc: L('WB: Morroc', 'WB: Morroc'),
+      guild_boss: L('Boss do Cla', 'Guild Boss'),
       torre: L('Torre', 'Tower'),
-      covil: L('Covil', 'Lair'),
       abismo: L('Abismo', 'Abyss'),
+      covil: L('Covil', 'Lair'),
     };
-    const modePillsHtml = ['wb', 'torre', 'covil', 'abismo'].map((mKey) =>
-      `<button class="rio-mode-pill ${mode === mKey ? 'active' : ''}" data-act="mode-pill" data-mode="${mKey}">${modeLabels[mKey]}</button>`
-    ).join('');
+    const modePillsHtml = CONTENT_MODE_ORDER.map((mKey) => {
+      const todayBadge = live.activeWorldBoss === mKey ? ` ★` : '';
+      return `<button class="rio-mode-pill ${mode === mKey ? 'active' : ''}" data-act="mode-pill" data-mode="${mKey}">${modeLabels[mKey]}${todayBadge}</button>`;
+    }).join('');
 
     const strategyText = sim.strategy
       ? (getLang() === 'en' ? sim.strategy.en : sim.strategy.pt)
@@ -6181,6 +6772,23 @@
         </div>`
       : '';
 
+    const og = sim.objectiveGap || null;
+    const objectiveGapHtml = og
+      ? `<div style="background:rgba(13,18,36,0.82);border:1px solid ${og.ready ? 'rgba(60,208,112,0.6)' : 'rgba(240,168,60,0.65)'};border-radius:7px;padding:6px 8px;margin-bottom:6px;font-size:10.5px;">
+          <div class="rio-row" style="margin-bottom:2px;">
+            <strong style="color:${og.ready ? '#8af0ab' : 'var(--rio-gold-hi)'};">${esc(getLang() === 'en' ? og.statusEn : og.statusPt)}</strong>
+            <span class="rio-badge ${og.ready ? 'ok' : 'warn'}">${og.ready ? 'OK' : 'GAP'}</span>
+          </div>
+          <div class="rio-sub" style="color:var(--rio-text);">${esc(getLang() === 'en' ? og.summaryEn : og.summaryPt)}</div>
+          ${(og.archetypeFloorGaps && og.archetypeFloorGaps.length)
+            ? `<div class="rio-sub" style="color:#ffd486;margin-top:2px;">${L('Piso 40:', 'Floor 40:')} ${og.archetypeFloorGaps.map((g) => `${esc(g.heroName)} (+${g.neededPts} ${esc(g.statKey)})`).join(' · ')}</div>`
+            : ''}
+          ${og.probableCause
+            ? `<div class="rio-sub" style="color:#ffb3ba;margin-top:2px;"><strong>${L('Causa provavel:', 'Probable cause:')}</strong> ${esc(getLang() === 'en' ? og.probableCause.labelEn : og.probableCause.labelPt)}</div>`
+            : ''}
+        </div>`
+      : '';
+
     return `
       <div class="rio-hero-card">
         <div class="rio-row" style="margin-bottom:4px;">
@@ -6188,6 +6796,7 @@
           <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
         </div>
         <div class="rio-mode-pills">${modePillsHtml}</div>
+        ${objectiveGapHtml}
         <div class="rio-row" style="margin-bottom:6px;">
           <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" title="${esc(targetTooltip)}">
             <span class="rio-sub">${L('Alvos:', 'Targets:')}</span>
@@ -6461,7 +7070,8 @@
         <div class="rio-mono" style="margin:5px 0;">
           version: ${VERSION} | LEGACY_AUTO: ${String(LEGACY_AUTO)} | rev: ${num(PROFILE_CONFIG.revision, 1)}<br/>
           profile: ${esc(getProfileId())} | save: ${esc(STATE.saveUuidMasked || '(none)')}<br/>
-          seq: ${esc(STATE.saveSeq)} | epoch: ${esc(STATE.worldEpoch)} | calib: x${getCalibrationFactor().toFixed(2)} (${calSamples.length})
+          seq: ${esc(STATE.saveSeq)} | epoch: ${esc(STATE.worldEpoch)} | calib: x${getCalibrationFactor().toFixed(2)} (${calSamples.length})<br/>
+          wb_hoje: ${esc(STATE.liveContentState ? STATE.liveContentState.activeWorldBoss : '-')} | rot_src: ${esc(STATE.liveContentState && STATE.liveContentState.publicRotationMeta ? STATE.liveContentState.publicRotationMeta.source : '-')} | stale: ${String(!!(STATE.liveContentState && STATE.liveContentState.publicRotationMeta && STATE.liveContentState.publicRotationMeta.stale))}
         </div>
         ${diffSummary}
         <div class="rio-row" style="margin-top:7px;">
@@ -6598,6 +7208,13 @@
         } else if (act === 'refresh') {
           invalidateSimCaches();
           refreshCycle(true);
+          fetchPublicDailyRotationAsync(true).then(() => {
+            if (!STATE.disposed && STATE.save) {
+              invalidateSimCaches();
+              STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+              scheduleRender();
+            }
+          }).catch(() => {});
           showToast(L('Matriz e builds recalculadas em tempo real.', 'Matrix and builds recalculated in real time.'), 'ok');
         } else if (act === 'sim-filter') {
           STATE.simFilter = String(t.getAttribute('data-cat') || 'all');
@@ -6664,6 +7281,7 @@
     if (read.dirty || force) {
       if (read.save) {
         observeCombatTelemetryFromSave(read.save);
+        readLiveContentState(read.save);
         recordCalibrationObservation(read.save);
         scheduleInventoryIndexUpdate(read.save);
         safeSection('detectSchemaDrift', () => detectSchemaDrift(read.save));
@@ -6926,10 +7544,16 @@
       MAX_ROSTER,
       INVENTORY_CHUNK_SIZE,
       BALANCE_CONFIG,
+      CONTENT_MODE_ORDER,
+      BOSS_PROFILES,
       FORMULA_PROVENANCE,
       CANONICAL_EQUIP_SLOTS,
       RAGNAIDLE_CLASSES,
       DEATH_CAUSE_CODES,
+      readLiveContentState,
+      fetchPublicDailyRotationAsync,
+      computeObjectiveMilestoneGap,
+      getLiveContentState: () => STATE.liveContentState,
       getProfileConfig: () => deepMerge({}, PROFILE_CONFIG),
       getEffectiveBalanceConfig,
       getCalibrationFactor,
