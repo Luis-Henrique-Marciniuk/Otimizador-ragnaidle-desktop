@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.1
+// @version      1.0.2
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -55,6 +55,7 @@
     actionHistory: 'rio.actionHistory',
     combatTelemetryPrefix: 'rio.combatTelemetry::',
     dailyRotationPrefix: 'rio.dailyRotation::',
+    guildBossOverridePrefix: 'rio.guildBossOverride::',
     saveBackupPrefix: 'rio.lastSaveBackup::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
@@ -508,6 +509,13 @@
         pt: 'Regras oficiais de Abismo e Pesadelo (4 mapas x 3 dificuldades: normal, pesadelo, abismo). Regra especial vale SOMENTE no Abismo (Sem Pocoes em magma_3, Enxame em varmundt_1, Nevoa em rudus_3, Couraca Arcana em verus_3), com Provas no Pesadelo, requisitos (4x175 + 30 MVPs no Normal + 3a classe), Vigor 1h/dia (00:00 BRT) e deteccao do veredito oficial do DOM.',
         en: 'Official Abyss & Nightmare rules (4 maps x 3 difficulties: normal, pesadelo, abismo). Special map rule applies ONLY in Abyss (No Potions in magma_3, Swarm in varmundt_1, Mist in rudus_3, Arcane Shell in verus_3), Nightmare trials, unlock gates (4x175 + 30 Normal MVP wins + 3rd class), 1h/day Vigor (00:00 BRT), and live DOM verdict detection.',
       },
+      {
+        key: 'guildBossFourTypes',
+        source: 'wiki_official',
+        confidence: 'medium',
+        pt: 'Os 4 tipos dinamicos de Boss do Cla (Igneo/Bruto, Sombrio/Morto-Vivo, Celestial/Anjo, Arcano/Dragao) com deteccao ao vivo via save v3/DOM, fallback de GET publico anonimo em /wiki (credentials: omit, cache diario) e seletor manual de contingencia por perfil.',
+        en: '4 dynamic Guild Boss types (Infernal/Brute, Umbral/Undead, Celestial/Angel, Arcane/Dragon) detected live via save v3/DOM, anonymous public GET fallback on /wiki (credentials: omit, daily cache), and per-profile manual fallback selector.',
+      },
     ],
   };
 
@@ -628,6 +636,169 @@
     },
   };
 
+  const GUILD_BOSS_TYPE_ORDER = ['gb_fire_brute', 'gb_undead_shadow', 'gb_holy_angel', 'gb_arcane_dragon'];
+
+  const GUILD_BOSS_TYPES = {
+    gb_fire_brute: {
+      typeId: 'gb_fire_brute',
+      labelPt: 'Igneo (Fogo)',
+      labelEn: 'Infernal (Fire)',
+      namePt: 'Chefe Igneo (Bruto / Fogo)',
+      nameEn: 'Infernal Boss (Brute / Fire)',
+      element: 'fire',
+      elementLabelPt: 'Fogo',
+      elementLabelEn: 'Fire',
+      race: 'brute',
+      raceLabelPt: 'Bruto',
+      raceLabelEn: 'Brute',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['water'],
+      weakLabelPt: 'Agua (175%)',
+      weakLabelEn: 'Water (175%)',
+      resists: ['fire'],
+      defaultTargets: 1,
+      mechanicsPt: 'Dano de Fogo contra o grupo — priorize 1 DPS + 3 Suportes, dano Agua/Bruto/Grande e resistencia a Fogo.',
+      mechanicsEn: 'Fire bursts against the party — prioritize 1 DPS + 3 Supports, Water/Brute/Large bonuses, and Fire resist.',
+      raceKeys: ['raca_bruto', 'raca_brute', 'rc_brute'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_agua', 'ele_water'],
+      resistKeys: ['ele_fogo', 'ele_fire'],
+      aliases: ['ifrit', 'eddga', 'edgga', 'kasa', 'igneo', 'fogo', 'bruto', 'fire', 'brute'],
+    },
+    gb_undead_shadow: {
+      typeId: 'gb_undead_shadow',
+      labelPt: 'Sombrio (Morto-Vivo)',
+      labelEn: 'Umbral (Undead)',
+      namePt: 'Chefe Sombrio (Morto-Vivo / Sombra)',
+      nameEn: 'Umbral Boss (Undead / Shadow)',
+      element: 'undead',
+      elementLabelPt: 'Morto-Vivo / Sombra',
+      elementLabelEn: 'Undead / Shadow',
+      race: 'undead',
+      raceLabelPt: 'Morto-Vivo',
+      raceLabelEn: 'Undead',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['holy', 'fire'],
+      weakLabelPt: 'Sagrado / Fogo (175%)',
+      weakLabelEn: 'Holy / Fire (175%)',
+      resists: ['shadow', 'poison', 'undead'],
+      defaultTargets: 1,
+      mechanicsPt: 'Ataques de Sombra/Morto-Vivo — priorize 1 DPS + 3 Suportes, dano Sagrado/Fogo, Morto-Vivo/Grande.',
+      mechanicsEn: 'Shadow/Undead attacks — prioritize 1 DPS + 3 Supports, Holy/Fire damage, Undead/Large bonuses.',
+      raceKeys: ['raca_morto', 'raca_undead', 'rc_undead', 'raca_demonio', 'rc_demon'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_sagrado', 'ele_holy', 'ele_fogo', 'ele_fire'],
+      resistKeys: ['ele_sombra', 'ele_shadow', 'ele_veneno', 'ele_poison'],
+      aliases: ['dracula', 'dark lord', 'osiris', 'baphomet', 'sombrio', 'morto-vivo', 'undead', 'shadow'],
+    },
+    gb_holy_angel: {
+      typeId: 'gb_holy_angel',
+      labelPt: 'Celestial (Anjo)',
+      labelEn: 'Celestial (Angel)',
+      namePt: 'Chefe Celestial (Anjo / Sagrado)',
+      nameEn: 'Celestial Boss (Angel / Holy)',
+      element: 'holy',
+      elementLabelPt: 'Sagrado',
+      elementLabelEn: 'Holy',
+      race: 'angel',
+      raceLabelPt: 'Anjo',
+      raceLabelEn: 'Angel',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['shadow'],
+      weakLabelPt: 'Sombra (175%)',
+      weakLabelEn: 'Shadow (175%)',
+      resists: ['holy'],
+      defaultTargets: 1,
+      mechanicsPt: 'Rajadas Sagradas em chefe Grande — priorize 1 DPS + 3 Suportes, dano Sombra e bonus Anjo/Grande.',
+      mechanicsEn: 'Holy bursts on a Large boss — prioritize 1 DPS + 3 Supports, Shadow damage, and Angel/Large bonuses.',
+      raceKeys: ['raca_anjo', 'raca_angel', 'rc_angel'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_sombra', 'ele_shadow', 'ele_dark'],
+      resistKeys: ['ele_sagrado', 'ele_holy'],
+      aliases: ['valkyrie', 'randgris', 'celestial', 'anjo', 'sagrado', 'angel', 'holy'],
+    },
+    gb_arcane_dragon: {
+      typeId: 'gb_arcane_dragon',
+      labelPt: 'Arcano (Dragao)',
+      labelEn: 'Arcane (Dragon)',
+      namePt: 'Chefe Arcano (Dragao / Fantasma)',
+      nameEn: 'Arcane Boss (Dragon / Ghost)',
+      element: 'ghost',
+      elementLabelPt: 'Fantasma',
+      elementLabelEn: 'Ghost',
+      race: 'dragon',
+      raceLabelPt: 'Dragao',
+      raceLabelEn: 'Dragon',
+      size: 'large',
+      sizeLabelPt: 'Grande',
+      sizeLabelEn: 'Large',
+      weakTo: ['ghost', 'water', 'earth'],
+      weakLabelPt: 'Fantasma / Elemental (150%+)',
+      weakLabelEn: 'Ghost / Elemental (150%+)',
+      resists: ['neutral'],
+      defaultTargets: 1,
+      mechanicsPt: 'Resiste a dano Neutro — priorize 1 DPS + 3 Suportes, dano Fantasma/Elemental e bonus Dragao/Grande.',
+      mechanicsEn: 'Resists Neutral damage — prioritize 1 DPS + 3 Supports, Ghost/Elemental damage, and Dragon/Large bonuses.',
+      raceKeys: ['raca_dragao', 'raca_dragon', 'rc_dragon'],
+      sizeKeys: ['tam_grande', 'tam_large', 'sz_large'],
+      weakKeys: ['ele_fantasma', 'ele_ghost', 'ele_agua', 'ele_water'],
+      resistKeys: ['ele_neutro', 'ele_neutral'],
+      aliases: ['detardeurus', 'nidhogg', 'ktullanux', 'beelzebub', 'dragao', 'dragon', 'arcano', 'fantasma', 'ghost'],
+    },
+  };
+
+  function detectGuildBossTypeFromText(rawText) {
+    const txt = String(rawText || '').trim().toLowerCase();
+    if (!txt) return '';
+    for (let i = 0; i < GUILD_BOSS_TYPE_ORDER.length; i++) {
+      const id = GUILD_BOSS_TYPE_ORDER[i];
+      if (txt.includes(id)) return id;
+    }
+    for (let i = 0; i < GUILD_BOSS_TYPE_ORDER.length; i++) {
+      const id = GUILD_BOSS_TYPE_ORDER[i];
+      const spec = GUILD_BOSS_TYPES[id];
+      for (let j = 0; j < spec.aliases.length; j++) {
+        if (txt.includes(spec.aliases[j])) return id;
+      }
+    }
+    return '';
+  }
+
+  function getGuildBossOverrideStorageKey() {
+    return `${STORAGE_KEYS.guildBossOverridePrefix}${getProfileId()}`;
+  }
+
+  function getGuildBossOverride() {
+    const fromCfg = typeof PROFILE_CONFIG !== 'undefined' && PROFILE_CONFIG && PROFILE_CONFIG.guildBossOverride;
+    const raw = String(fromCfg || lsGet(getGuildBossOverrideStorageKey(), 'auto') || 'auto').trim().toLowerCase();
+    return GUILD_BOSS_TYPES[raw] ? raw : 'auto';
+  }
+
+  function setGuildBossOverride(typeId) {
+    const raw = String(typeId || 'auto').trim().toLowerCase();
+    const norm = GUILD_BOSS_TYPES[raw] ? raw : 'auto';
+    if (typeof PROFILE_CONFIG !== 'undefined' && PROFILE_CONFIG) {
+      PROFILE_CONFIG.guildBossOverride = norm;
+      lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
+    }
+    lsSet(getGuildBossOverrideStorageKey(), norm);
+    invalidateSimCaches();
+    if (STATE.save) {
+      readLiveContentState(STATE.save);
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+      recordRefreshSnapshot(STATE.lastSimulation, STATE.lastContentMatrix, true);
+    }
+    scheduleRender();
+    return norm;
+  }
+
   const BOSS_PROFILES = {
     wb_freya: {
       id: 'wb_freya',
@@ -720,9 +891,13 @@
     if (m === 'wb_morroc') return Object.assign({}, BOSS_PROFILES.wb_morroc);
     if (m === 'guild_boss') {
       const liveGb = STATE && STATE.liveContentState && STATE.liveContentState.guildBoss;
-      return liveGb && liveGb.name
-        ? Object.assign({}, BOSS_PROFILES.guild_boss, liveGb)
-        : Object.assign({}, BOSS_PROFILES.guild_boss);
+      const fallbackTypeId = (liveGb && liveGb.typeId && GUILD_BOSS_TYPES[liveGb.typeId])
+        ? liveGb.typeId
+        : GUILD_BOSS_TYPE_ORDER[new Date().getUTCDate() % GUILD_BOSS_TYPE_ORDER.length];
+      const baseType = GUILD_BOSS_TYPES[fallbackTypeId] || GUILD_BOSS_TYPES.gb_fire_brute;
+      return liveGb && liveGb.namePt
+        ? Object.assign({}, BOSS_PROFILES.guild_boss, baseType, liveGb)
+        : Object.assign({}, BOSS_PROFILES.guild_boss, baseType, { detectionMode: 'pending_detection', source: 'preset' });
     }
     if (m === 'wb') {
       const activeWb = (STATE && STATE.liveContentState && STATE.liveContentState.activeWorldBoss) || 'wb_morroc';
@@ -817,10 +992,29 @@
       : (dayParity ? 'wb_freya' : 'wb_morroc');
     let worldBossSource = cacheValidToday ? (cachedRot.source || 'cache') : 'preset';
 
-    const gbDefault = Object.assign({}, BOSS_PROFILES.guild_boss);
-    const guildBoss = (cacheValidToday && isPlainObject(cachedRot.guildBoss))
-      ? Object.assign({}, gbDefault, cachedRot.guildBoss)
-      : gbDefault;
+    const gbOverride = getGuildBossOverride();
+    const defaultGbTypeId = GUILD_BOSS_TYPE_ORDER[new Date().getUTCDate() % GUILD_BOSS_TYPE_ORDER.length];
+    let guildBossTypeId = (cacheValidToday && cachedRot.guildBoss && GUILD_BOSS_TYPES[cachedRot.guildBoss.typeId])
+      ? cachedRot.guildBoss.typeId
+      : defaultGbTypeId;
+    let guildBossDetectionMode = (cacheValidToday && cachedRot.guildBoss && GUILD_BOSS_TYPES[cachedRot.guildBoss.typeId])
+      ? (cachedRot.guildBoss.detectionMode === 'dynamic' ? 'dynamic' : 'cached')
+      : 'pending_detection';
+    let guildBossSource = (cacheValidToday && cachedRot.guildBoss && cachedRot.guildBoss.source)
+      ? cachedRot.guildBoss.source
+      : 'preset';
+    let guildBoss = Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[guildBossTypeId], {
+      typeId: guildBossTypeId,
+      detectionMode: guildBossDetectionMode,
+      source: guildBossSource,
+    });
+    if (cacheValidToday && isPlainObject(cachedRot.guildBoss)) {
+      guildBoss = Object.assign({}, guildBoss, cachedRot.guildBoss, {
+        typeId: guildBossTypeId,
+        detectionMode: guildBossDetectionMode,
+        source: guildBossSource,
+      });
+    }
 
     let torreCur = 0;
     let torreStuck = 0;
@@ -880,12 +1074,22 @@
       else if (wbName.includes('moroc')) { activeWorldBoss = 'wb_morroc'; worldBossSource = 'save_v3'; }
 
       const gbObj = isPlainObject(save.guildBoss) ? save.guildBoss : (isPlainObject(save.clanBoss) ? save.clanBoss : null);
-      if (gbObj && (gbObj.name || gbObj.boss)) {
-        guildBoss.namePt = String(gbObj.name || gbObj.boss);
-        guildBoss.nameEn = String(gbObj.name || gbObj.boss);
+      if (gbObj && (gbObj.name || gbObj.boss || gbObj.type || gbObj.id || gbObj.element || gbObj.race)) {
+        const probe = `${gbObj.type || ''} ${gbObj.id || ''} ${gbObj.name || ''} ${gbObj.boss || ''} ${gbObj.element || ''} ${gbObj.race || ''}`;
+        const detectedGbType = detectGuildBossTypeFromText(probe);
+        if (detectedGbType && GUILD_BOSS_TYPES[detectedGbType]) {
+          guildBossTypeId = detectedGbType;
+          guildBoss = Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[detectedGbType]);
+        }
+        if (gbObj.name || gbObj.boss) {
+          guildBoss.namePt = String(gbObj.name || gbObj.boss);
+          guildBoss.nameEn = String(gbObj.name || gbObj.boss);
+        }
         if (gbObj.element) { guildBoss.element = String(gbObj.element).toLowerCase(); guildBoss.elementLabelPt = String(gbObj.element); guildBoss.elementLabelEn = String(gbObj.element); }
         if (gbObj.race) { guildBoss.race = String(gbObj.race).toLowerCase(); guildBoss.raceLabelPt = String(gbObj.race); guildBoss.raceLabelEn = String(gbObj.race); }
         if (gbObj.size) { guildBoss.size = String(gbObj.size).toLowerCase(); guildBoss.sizeLabelPt = String(gbObj.size); guildBoss.sizeLabelEn = String(gbObj.size); }
+        guildBoss.typeId = guildBossTypeId;
+        guildBoss.detectionMode = 'dynamic';
         guildBoss.source = 'save_v3';
       }
     }
@@ -925,11 +1129,28 @@
       const gbMatch = joined.match(/(?:boss do cl[aã]|chefe da guilda|guild boss)[:\s-]{1,6}([A-Za-z0-9 _'-]{3,40})/i);
       if (gbMatch && gbMatch[1]) {
         const nm = gbMatch[1].trim();
+        const detectedGbType = detectGuildBossTypeFromText(nm);
+        if (detectedGbType && GUILD_BOSS_TYPES[detectedGbType]) {
+          guildBossTypeId = detectedGbType;
+          guildBoss = Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[detectedGbType]);
+        }
         guildBoss.namePt = nm;
         guildBoss.nameEn = nm;
+        guildBoss.typeId = guildBossTypeId;
+        guildBoss.detectionMode = 'dynamic';
         guildBoss.source = 'dom';
       }
     });
+
+    // Apply explicit manual fallback override if user picked one of the 4 Guild Boss types
+    if (gbOverride !== 'auto' && GUILD_BOSS_TYPES[gbOverride]) {
+      guildBossTypeId = gbOverride;
+      guildBoss = Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[gbOverride], {
+        typeId: gbOverride,
+        detectionMode: 'manual_fallback',
+        source: 'manual',
+      });
+    }
 
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const anyHeroDead = heroes.some((h) => h && (h.alive === false || (isPlainObject(h.stats) && num(h.stats.maxHp, 0) > 0 && h.stats.hp === 0)));
@@ -982,7 +1203,8 @@
   function getLiveContentSig() {
     const ls = STATE.liveContentState;
     if (!ls) return 'none';
-    return fastHash(`${ls.dateKey}|${ls.activeWorldBoss}|${ls.guildBoss && ls.guildBoss.namePt}|${ls.torre.stuckFloor}|${ls.abismo.stuckDepth}|${ls.abismo.hasWipeOrDeadHero}`);
+    const gb = ls.guildBoss || {};
+    return fastHash(`${ls.dateKey}|${ls.activeWorldBoss}|${gb.typeId || ''}|${gb.detectionMode || ''}|${gb.namePt || ''}|${ls.torre.stuckFloor}|${ls.abismo.stuckDepth}|${ls.abismo.hasWipeOrDeadHero}`);
   }
 
   // Strictly ANONYMOUS public GET to GAME_ORIGIN/wiki (zero cookies, zero headers, zero auth, zero UUID/save/telemetry).
@@ -1026,10 +1248,24 @@
       } else {
         srcTag = 'preset';
       }
+      const gbSnippetMatch = html.match(/(?:boss do cl[aã]|chefe da guilda|guild boss)[^<]{0,90}/i);
+      let nextGuildBoss = (STATE.liveContentState && STATE.liveContentState.guildBoss)
+        ? Object.assign({}, STATE.liveContentState.guildBoss)
+        : Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[GUILD_BOSS_TYPE_ORDER[new Date().getUTCDate() % GUILD_BOSS_TYPE_ORDER.length]]);
+      if (gbSnippetMatch && gbSnippetMatch[0]) {
+        const detectedGbType = detectGuildBossTypeFromText(gbSnippetMatch[0]);
+        if (detectedGbType && GUILD_BOSS_TYPES[detectedGbType]) {
+          nextGuildBoss = Object.assign({}, BOSS_PROFILES.guild_boss, GUILD_BOSS_TYPES[detectedGbType], {
+            typeId: detectedGbType,
+            detectionMode: 'dynamic',
+            source: 'public_get',
+          });
+        }
+      }
       const entry = {
         dateKey,
         activeWorldBoss: detectedWb,
-        guildBoss: (STATE.liveContentState && STATE.liveContentState.guildBoss) || BOSS_PROFILES.guild_boss,
+        guildBoss: nextGuildBoss,
         source: srcTag,
         fetchedAt: new Date().toISOString(),
         lastError: '',
@@ -1482,7 +1718,11 @@
   function applyIncomingProfileConfig(incoming) {
     if (!isPlainObject(incoming)) return false;
     if (num(incoming.revision, 0) < num(PROFILE_CONFIG.revision, 0)) return false;
+    const prevGb = getGuildBossOverride();
     PROFILE_CONFIG = deepMerge(createDefaultProfileConfig(), incoming);
+    if (!incoming.guildBossOverride) {
+      PROFILE_CONFIG.guildBossOverride = prevGb;
+    }
     window.__rioLang = normalizeLang(PROFILE_CONFIG.lang);
     lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
     invalidateSimCaches();
@@ -2206,6 +2446,14 @@
     save: null,
     lastReadAt: 0,
     lastDirtyAt: 0,
+    lastRefreshAt: 0,
+    lastRefreshSource: 'preset',
+    lastRefreshChangedHero: false,
+    lastRefreshChangedModes: {},
+    lastHeroSig: '',
+    lastMatrixModeSigs: {},
+    pulseUntil: 0,
+    lastRefreshCount: 0,
     lastDriftReport: null,
     lastPlan: null,
     lastQuartets: null,
@@ -4706,7 +4954,7 @@
     const objective = o.objective === 'survival_adaptive' ? 'survival_adaptive' : 'dps_first';
     const target = String(o.target !== undefined ? o.target : getTarget());
     const targetNum = Math.max(1, num(target, 1));
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}|${getGuildBossOverride()}`;
 
     if (!o.force && quartetCache.has(cacheKey)) {
       return quartetCache.get(cacheKey);
@@ -5407,6 +5655,7 @@
               autoEquip: false,
             });
           } else if (curGem && bestGem && bestGem.tier > curTier) {
+            usedMainGemUids.add(bestGem.uid);
             addedGemForHero = true;
             const gainPct = Math.max(hystPct, (bestGem.tier - curTier) * 1.3);
             const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
@@ -5500,6 +5749,7 @@
             const curSc = scoreItemForHero(hero, h, cardArr[0], slot, currentMap).score;
             const nextSc = scoreItemForHero(hero, h, bestCard.item, slot, currentMap).score;
             if (nextSc > curSc * (1 + hystPct / 100)) {
+              usedMainCardUids.add(bestCard.uid);
               addedCardForHero = true;
               const gainPct = Math.min(18, ((nextSc - curSc) / Math.max(1, curSc)) * 100 * 0.25);
               const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
@@ -5692,11 +5942,12 @@
       });
     }
 
-    const totalDeltaH = items.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
+    const { dedupedItems, skippedConflicts } = deduplicateAndAnnotateSimItems(items);
+    const totalDeltaH = dedupedItems.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
     const countsByCategory = { equip: 0, gems: 0, cards: 0, skills: 0, stats: 0, characters: 0 };
     const groupedByCategory = { equip: [], gems: [], cards: [], skills: [], stats: [], characters: [] };
     const perHeroBonusPctMap = {};
-    items.forEach((it) => {
+    dedupedItems.forEach((it) => {
       countsByCategory[it.category] = (countsByCategory[it.category] || 0) + 1;
       if (!groupedByCategory[it.category]) groupedByCategory[it.category] = [];
       groupedByCategory[it.category].push(it);
@@ -5720,8 +5971,8 @@
     const wbMilestoneGap = computeMilestoneGap({ members: bestMembers, score: dpsAfter.wbDps }, 'wb', targetNum);
 
     // Attach per-item estimated DPS/s delta
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
+    for (let i = 0; i < dedupedItems.length; i++) {
+      const it = dedupedItems[i];
       it.estimatedDpsDelta = Math.round(dpsBefore.modeDps * (Math.max(0, num(it.netGainDeltaPct, 0)) / 100));
     }
 
@@ -5877,7 +6128,8 @@
       countsByCategory,
       groupedByCategory,
       fullTeamPackageIds,
-      items,
+      items: dedupedItems,
+      skippedConflicts,
       uncreatedClasses: uncreatedList,
       formulaProvenance: FORMULA_PROVENANCE,
       generatedAt: new Date().toISOString(),
@@ -6608,24 +6860,175 @@
     };
   }
 
+  function deduplicateAndAnnotateSimItems(rawItems) {
+    const list = Array.isArray(rawItems) ? rawItems : [];
+    const claimedUids = new Map();
+    const dedupedItems = [];
+    const skippedConflicts = [];
+
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      if (!it || typeof it !== 'object') continue;
+      const slotLbl = humanSlotLabel(it.slotKey);
+      const isItemTransfer = it.category === 'equip' || it.category === 'gems' || it.category === 'cards';
+      let originPt = it.fromHeroName ? `Heroi: ${it.fromHeroName}` : (isItemTransfer ? 'Banco/Inv.' : 'Ficha atual');
+      let originEn = it.fromHeroName ? `Hero: ${it.fromHeroName}` : (isItemTransfer ? 'Bank/Inv.' : 'Current sheet');
+      const destPt = `${it.heroName} (${slotLbl})`;
+      const destEn = `${it.heroName} (${slotLbl})`;
+      const transferPt = `${originPt} -> ${destPt}`;
+      const transferEn = `${originEn} -> ${destEn}`;
+
+      const uidsToClaim = [];
+      if (it.toUid !== undefined && it.toUid !== null && String(it.toUid) !== '') uidsToClaim.push(String(it.toUid));
+      if (it.toUid2 !== undefined && it.toUid2 !== null && String(it.toUid2) !== '') uidsToClaim.push(String(it.toUid2));
+
+      let conflictUid = '';
+      let prevClaim = null;
+      for (let u = 0; u < uidsToClaim.length; u++) {
+        const uidKey = uidsToClaim[u];
+        if (claimedUids.has(uidKey)) {
+          conflictUid = uidKey;
+          prevClaim = claimedUids.get(uidKey);
+          break;
+        }
+      }
+
+      if (conflictUid && prevClaim) {
+        skippedConflicts.push({
+          id: it.id,
+          uid: conflictUid,
+          category: it.category,
+          heroName: it.heroName,
+          slotKey: it.slotKey,
+          toLabel: it.toLabel,
+          originPt,
+          originEn,
+          destPt,
+          destEn,
+          claimedByHero: prevClaim.heroName,
+          claimedBySlot: prevClaim.slotKey,
+          reasonPt: `Conflito de UID (${conflictUid}): ja atribuido a ${prevClaim.heroName} (${humanSlotLabel(prevClaim.slotKey)})`,
+          reasonEn: `UID conflict (${conflictUid}): already assigned to ${prevClaim.heroName} (${humanSlotLabel(prevClaim.slotKey)})`,
+        });
+        continue;
+      }
+
+      for (let u = 0; u < uidsToClaim.length; u++) {
+        claimedUids.set(uidsToClaim[u], { heroName: it.heroName, slotKey: it.slotKey, category: it.category });
+      }
+      dedupedItems.push(Object.assign({}, it, { originPt, originEn, destPt, destEn, transferPt, transferEn }));
+    }
+
+    return { dedupedItems, skippedConflicts };
+  }
+
+  function resolveFreshnessOrigin(mode, liveOpt) {
+    const live = liveOpt || STATE.liveContentState;
+    if (!live) return 'preset';
+    let rawSrc = 'preset';
+    if (mode === 'guild_boss') rawSrc = (live.guildBoss && live.guildBoss.source) || 'preset';
+    else if (mode === 'torre') rawSrc = (live.torre && live.torre.source) || 'preset';
+    else if (mode === 'abismo') rawSrc = (live.abismo && live.abismo.source) || 'preset';
+    else if (mode === 'covil') rawSrc = (live.covil && live.covil.source) || 'preset';
+    else rawSrc = live.worldBossSource || 'preset';
+    if (rawSrc === 'save_v3' || rawSrc === 'dom' || rawSrc === 'manual') return 'save/DOM';
+    if (rawSrc === 'public_get' || rawSrc === 'cache') return 'wiki-cache';
+    return 'preset';
+  }
+
+  function formatSecondsAgo(tsMs) {
+    if (!tsMs || !Number.isFinite(tsMs) || tsMs <= 0) {
+      return { pt: 'agora', en: 'just now' };
+    }
+    const sec = Math.max(0, Math.round((Date.now() - tsMs) / 1000));
+    if (sec < 2) return { pt: 'agora', en: 'just now' };
+    if (sec < 60) return { pt: `ha ${sec}s`, en: `${sec}s ago` };
+    const min = Math.floor(sec / 60);
+    return { pt: `ha ${min}m`, en: `${min}m ago` };
+  }
+
+  function getFreshnessSummary(modeOpt) {
+    const mode = modeOpt || getMode();
+    const ts = STATE.lastRefreshAt || STATE.lastReadAt || 0;
+    const ago = formatSecondsAgo(ts);
+    const changedModesCount = Object.keys(STATE.lastRefreshChangedModes || {}).filter((k) => STATE.lastRefreshChangedModes[k]).length;
+    return {
+      origin: resolveFreshnessOrigin(mode, STATE.liveContentState),
+      saveSeq: STATE.saveSeq,
+      worldEpoch: STATE.worldEpoch,
+      updatedAt: ts,
+      agoPt: ago.pt,
+      agoEn: ago.en,
+      pulsing: Date.now() < (STATE.pulseUntil || 0),
+      changedHero: !!STATE.lastRefreshChangedHero,
+      changedModesCount,
+      refreshCount: STATE.lastRefreshCount || 0,
+    };
+  }
+
+  function recordRefreshSnapshot(sim, matrix, isManualRefresh) {
+    const now = Date.now();
+    const mode = getMode();
+    const gb = STATE.liveContentState && STATE.liveContentState.guildBoss;
+    const heroTeamIds = (sim && Array.isArray(sim.proposedTeamSlots))
+      ? sim.proposedTeamSlots.filter((s) => s.created).map((s) => s.heroId).join(',')
+      : '';
+    const heroDps = (sim && sim.dps && sim.dps.after) ? sim.dps.after.modeDps : 0;
+    const heroPkg = (sim && Array.isArray(sim.fullTeamPackageIds)) ? sim.fullTeamPackageIds.length : 0;
+    const heroSig = `${mode}|${STATE.saveSeq}|${STATE.worldEpoch}|${heroDps}|${heroTeamIds}|${heroPkg}|${gb ? gb.typeId : ''}|${getAbyssMap()}|${getAbyssDifficulty()}`;
+    const changedHero = !!(STATE.lastHeroSig && STATE.lastHeroSig !== heroSig);
+    STATE.lastHeroSig = heroSig;
+
+    const changedModes = {};
+    const nextModeSigs = {};
+    if (matrix && Array.isArray(matrix.rows)) {
+      for (let i = 0; i < matrix.rows.length; i++) {
+        const r = matrix.rows[i];
+        const sig = r.rowSig || `${(r.teamIds || []).join('|')}|${r.dpsAfter}|${r.wipeRiskPct}|${r.pendingChangesCount}`;
+        nextModeSigs[r.mode] = sig;
+        if (STATE.lastMatrixModeSigs[r.mode] && STATE.lastMatrixModeSigs[r.mode] !== sig) {
+          changedModes[r.mode] = true;
+        }
+      }
+      STATE.lastMatrixModeSigs = nextModeSigs;
+    }
+
+    STATE.lastRefreshAt = now;
+    STATE.lastRefreshSource = resolveFreshnessOrigin(mode, STATE.liveContentState);
+    STATE.lastRefreshChangedHero = changedHero || !!isManualRefresh;
+    STATE.lastRefreshChangedModes = changedModes;
+    STATE.lastRefreshCount = (STATE.lastRefreshCount || 0) + 1;
+    if (changedHero || Object.keys(changedModes).length > 0 || isManualRefresh) {
+      STATE.pulseUntil = now + 2600;
+    }
+    return getFreshnessSummary(mode);
+  }
+
   // ---------------------------- Real-Time 4-Content Ranking Matrix
   const contentMatrixCache = new Map();
 
   function buildContentMatrix(save, opts) {
-    if (!save) return { cacheKey: '', computedAt: new Date().toISOString(), rows: [] };
+    if (!save) return { cacheKey: '', computedAt: new Date().toISOString(), rows: [], freshness: getFreshnessSummary(getMode()) };
     const o = opts || {};
+    const activeMode = getMode();
     const target = String(o.target !== undefined ? o.target : getTarget());
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${activeMode}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}|${getGuildBossOverride()}`;
     if (!o.force && contentMatrixCache.has(cacheKey)) {
-      return contentMatrixCache.get(cacheKey);
+      const cached = contentMatrixCache.get(cacheKey);
+      return Object.assign({}, cached, { freshness: getFreshnessSummary(activeMode) });
     }
 
     const modeOrder = CONTENT_MODE_ORDER;
-    const rows = modeOrder.map((mKey) => {
+    const rawRows = modeOrder.map((mKey) => {
       const mCfg = BALANCE_CONFIG.modes[mKey];
       const sim = buildDetailedSimulationReport(save, { mode: mKey, target, force: !!o.force, skipStateAssign: true });
       const sp = sim.survivalPlan || { triggered: false, dpsAfter: 0, wipeRiskAfter: 0 };
       const slots = (sim.proposedTeamSlots || []).filter((s) => s.created);
+      const teamIds = slots.map((s) => s.heroId);
+      const teamIdsSig = teamIds.slice().sort().join('|');
+      const dpsAfter = sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0;
+      const wipeRiskPct = Math.round(num(sim.after && sim.after.wipeRiskPct, 0));
+      const pendingChangesCount = (sim.fullTeamPackageIds || []).length;
       return {
         mode: mKey,
         labelPt: mCfg.labelPt,
@@ -6633,21 +7036,75 @@
         target,
         strategyPt: sim.strategy ? sim.strategy.pt : '-',
         strategyEn: sim.strategy ? sim.strategy.en : '-',
+        teamIds,
+        teamIdsSig,
         teamNames: slots.map((s) => s.name),
         teamRoles: slots.map((s) => normalizeRole(s.role)),
         dpsBefore: sim.dps && sim.dps.before ? sim.dps.before.modeDps : 0,
-        dpsAfter: sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0,
+        dpsAfter,
         dpsDeltaPct: sim.dps ? num(sim.dps.deltaPct, 0) : 0,
-        wipeRiskPct: Math.round(num(sim.after && sim.after.wipeRiskPct, 0)),
+        wipeRiskPct,
         survivalTriggered: !!sp.triggered,
-        survivalDpsAfter: sp.triggered ? num(sp.dpsAfter, 0) : (sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0),
-        survivalWipeAfter: sp.triggered ? num(sp.wipeRiskAfter, 0) : Math.round(num(sim.after && sim.after.wipeRiskPct, 0)),
+        survivalDpsAfter: sp.triggered ? num(sp.dpsAfter, 0) : dpsAfter,
+        survivalWipeAfter: sp.triggered ? num(sp.wipeRiskAfter, 0) : wipeRiskPct,
         recommendedPlan: sp.triggered ? 'survival' : 'dps',
-        pendingChangesCount: (sim.fullTeamPackageIds || []).length,
+        pendingChangesCount,
+        rowSig: `${teamIdsSig}|${dpsAfter}|${wipeRiskPct}|${pendingChangesCount}`,
       };
     });
 
-    const matrix = { cacheKey, computedAt: new Date().toISOString(), rows };
+    const activeRow = rawRows.find((r) => r.mode === activeMode) || rawRows[0] || null;
+    const activeNamesById = {};
+    if (activeRow) {
+      for (let i = 0; i < activeRow.teamIds.length; i++) activeNamesById[activeRow.teamIds[i]] = activeRow.teamNames[i];
+    }
+
+    const rows = rawRows.map((row) => {
+      const isActiveMode = row.mode === activeMode;
+      const dpsDeltaVsActiveAbs = activeRow ? (row.dpsAfter - activeRow.dpsAfter) : 0;
+      const dpsDeltaVsActivePct = (activeRow && activeRow.dpsAfter > 0)
+        ? ((row.dpsAfter - activeRow.dpsAfter) / activeRow.dpsAfter) * 100
+        : 0;
+      const sameTeamAsActive = !!(activeRow && row.teamIdsSig === activeRow.teamIdsSig);
+      let teamReasonPt = 'Modo ativo atual';
+      let teamReasonEn = 'Current active mode';
+      if (!isActiveMode) {
+        if (sameTeamAsActive) {
+          teamReasonPt = 'Mesmo quarteto do modo ativo (melhor combinacao atual do roster)';
+          teamReasonEn = 'Same quartet as active mode (best available roster combo)';
+        } else {
+          const addedNames = [];
+          for (let i = 0; i < row.teamIds.length; i++) {
+            if (!activeNamesById[row.teamIds[i]]) addedNames.push(row.teamNames[i]);
+          }
+          const who = addedNames.length ? `+${addedNames.join('/')}: ` : '';
+          if (row.survivalTriggered) {
+            teamReasonPt = `${who}Troca p/ sobrevivencia/wipe`;
+            teamReasonEn = `${who}Swap for survival/wipe`;
+          } else if (isWbLikeMode(row.mode)) {
+            teamReasonPt = `${who}Hypercarry 1 DPS + 3 Sup no Boss`;
+            teamReasonEn = `${who}Hypercarry 1 DPS + 3 Sup on Boss`;
+          } else if (row.mode === 'abismo') {
+            teamReasonPt = `${who}Regra especial do Abismo`;
+            teamReasonEn = `${who}Abyss special rule`;
+          } else {
+            teamReasonPt = `${who}Maior DPS liquido neste modo`;
+            teamReasonEn = `${who}Higher net DPS in this mode`;
+          }
+        }
+      }
+      return Object.assign({}, row, {
+        isActiveMode,
+        dpsDeltaVsActiveAbs,
+        dpsDeltaVsActivePct,
+        sameTeamAsActive,
+        teamReasonPt,
+        teamReasonEn,
+        changedSinceLastRefresh: !!(STATE.lastRefreshChangedModes && STATE.lastRefreshChangedModes[row.mode]),
+      });
+    });
+
+    const matrix = { cacheKey, computedAt: new Date().toISOString(), activeMode, rows, freshness: getFreshnessSummary(activeMode) };
     if (contentMatrixCache.size >= 8) {
       contentMatrixCache.delete(contentMatrixCache.keys().next().value);
     }
@@ -7279,6 +7736,19 @@
 }
 #${ROOT_ID} .rio-matrix-row:hover { background: rgba(230, 184, 76, 0.09); }
 #${ROOT_ID} .rio-matrix-row.active { background: rgba(230, 184, 76, 0.16); border-left: 2px solid var(--rio-gold); }
+@keyframes rioPulseGlow {
+  0% { box-shadow: 0 0 0 0 rgba(246, 216, 132, 0.65); }
+  55% { box-shadow: 0 0 0 6px rgba(60, 208, 112, 0.28); }
+  100% { box-shadow: 0 0 0 0 rgba(246, 216, 132, 0); }
+}
+#${ROOT_ID} .rio-pulse { animation: rioPulseGlow 1.6s ease-out 1; }
+#${ROOT_ID} .rio-fresh-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  padding: 3px 7px; margin-bottom: 6px; border-radius: 5px;
+  background: rgba(13, 18, 36, 0.72); border: 1px solid rgba(154, 134, 86, 0.35);
+  font-size: 9.5px; color: var(--rio-muted);
+}
+#${ROOT_ID} .rio-fresh-strip strong { color: var(--rio-gold-hi); }
 `;
     document.head.appendChild(style);
   }
@@ -7676,15 +8146,26 @@
       const n = num(counts[cat], 0);
       return `<button class="rio-btn ${n > 0 ? '' : ''}" style="padding:2px 6px;font-size:10px;opacity:${n > 0 ? '1' : '0.55'};" data-act="open-sim-cat" data-cat="${cat}">${humanCategoryLabel(cat)} (${n})</button>`;
     }).join(' ');
-    const topPreviewLines = (sim.items || []).slice(0, 4).map((it) =>
-      `<div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">• <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}:</strong> ${esc(it.fromLabel)} → ${esc(it.toLabel)}</div>`
-    ).join('');
+    const topPreviewLines = (sim.items || []).slice(0, 4).map((it) => {
+      const xfer = (it.transferPt || it.transferEn)
+        ? ` <span style="color:#b8c7ef;">[${esc(getLang() === 'en' ? it.transferEn : it.transferPt)}]</span>`
+        : '';
+      return `<div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">• <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}:</strong> ${esc(it.fromLabel)} → ${esc(it.toLabel)}${xfer}</div>`;
+    }).join('');
+    const conflicts = Array.isArray(sim.skippedConflicts) ? sim.skippedConflicts : [];
+    const conflictsHtml = conflicts.length
+      ? `<div style="margin-top:4px;padding:4px 6px;border-radius:5px;border:1px solid rgba(240,168,60,0.65);background:rgba(68,42,18,0.45);font-size:9.5px;color:#ffe09a;">
+          <strong>${L(`Conflito(s) evitado(s) por UID (${conflicts.length}):`, `UID conflict(s) skipped (${conflicts.length}):`)}</strong>
+          ${conflicts.slice(0, 3).map((cf) => `<div>• ${esc(getLang() === 'en' ? cf.reasonEn : cf.reasonPt)} (${esc(cf.originPt)} → ${esc(cf.destPt)})</div>`).join('')}
+        </div>`
+      : '';
     const moreCount = Math.max(0, (sim.items || []).length - 4);
     const changesPreviewHtml = `<div style="background:rgba(13,18,36,0.68);border:1px solid var(--rio-border);border-radius:7px;padding:6px 8px;margin-bottom:7px;">
       <div class="rio-sub" style="font-weight:700;margin-bottom:4px;color:var(--rio-text);">${L(`Resumo das mudancas (${pkgCount}):`, `Changes summary (${pkgCount}):`)}</div>
       <div style="display:flex;gap:3px;flex-wrap:wrap;margin-bottom:4px;">${catChipsHtml}</div>
       ${topPreviewLines || `<div class="rio-sub">${L('Nenhuma mudanca pendente acima do minimo.', 'No pending changes above threshold.')}</div>`}
       ${moreCount > 0 ? `<div class="rio-sub" style="margin-top:2px;color:var(--rio-gold-hi);">+${moreCount} ${L('outras mudanca(s) na lista abaixo.', 'more change(s) in the list below.')}</div>` : ''}
+      ${conflictsHtml}
     </div>`;
 
     const matrix = STATE.lastContentMatrix || buildContentMatrix(STATE.save, { target });
@@ -7743,6 +8224,14 @@
       </div>
     </div>`;
 
+    const fresh = getFreshnessSummary(mode);
+    const freshSeqTxt = fresh.saveSeq !== null && fresh.saveSeq !== undefined ? fresh.saveSeq : '-';
+    const freshEpTxt = fresh.worldEpoch !== null && fresh.worldEpoch !== undefined ? fresh.worldEpoch : '-';
+    const freshStripHtml = `<div class="rio-fresh-strip">
+      <span>${L('Origem:', 'Source:')} <strong>${esc(fresh.origin)}</strong> · seq <strong>${esc(String(freshSeqTxt))}</strong> / ep <strong>${esc(String(freshEpTxt))}</strong></span>
+      <span>${L('Atualizado', 'Updated')} <strong>${esc(getLang() === 'en' ? fresh.agoEn : fresh.agoPt)}</strong></span>
+    </div>`;
+
     const matrixRowsHtml = (matrix && Array.isArray(matrix.rows))
       ? matrix.rows.map((row) => {
           const isCur = row.mode === mode;
@@ -7750,11 +8239,17 @@
           const stBadge = row.survivalTriggered
             ? `<span class="rio-badge warn">${L('Sobrev.', 'Surv.')} ${row.survivalWipeAfter}%</span>`
             : `<span class="rio-badge ok">DPS Máx</span>`;
-          return `<div class="rio-matrix-row ${isCur ? 'active' : ''}" data-act="mode-pill" data-mode="${esc(row.mode)}">
+          const deltaVsTxt = isCur
+            ? L('modo atual', 'active mode')
+            : `${L('dif. vs. atual:', 'vs. active:')} ${fmtSigned(row.dpsDeltaVsActivePct || 0, 1)}%`;
+          const reasonTxt = getLang() === 'en' ? (row.teamReasonEn || '') : (row.teamReasonPt || '');
+          const pulseCls = (fresh.pulsing && row.changedSinceLastRefresh) ? 'rio-pulse' : '';
+          return `<div class="rio-matrix-row ${isCur ? 'active' : ''} ${pulseCls}" data-act="mode-pill" data-mode="${esc(row.mode)}">
             <strong style="font-size:10.5px;">${esc(mLabel)}</strong>
             <div style="min-width:0;">
               <div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(row.teamNames.join(', ') || '-')}</div>
-              <div style="font-size:10px;color:#8af0ab;font-weight:700;">${fmtInt(row.dpsBefore)} → ${fmtInt(row.dpsAfter)} DPS/s</div>
+              <div style="font-size:10px;color:#8af0ab;font-weight:700;">${fmtInt(row.dpsBefore)} → ${fmtInt(row.dpsAfter)} DPS/s <span style="color:var(--rio-gold-hi);font-weight:600;">(${esc(deltaVsTxt)})</span></div>
+              ${reasonTxt ? `<div class="rio-sub" style="font-size:9.3px;color:#b8c7ef;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(reasonTxt)}</div>` : ''}
             </div>
             <div style="text-align:right;">${stBadge}<div class="rio-sub">${row.pendingChangesCount} ${L('mud.', 'chg')}</div></div>
           </div>`;
@@ -7762,10 +8257,11 @@
       : '';
     const matrixCardHtml = matrixRowsHtml
       ? `<div class="rio-card" style="padding:6px 0 4px;margin-bottom:8px;">
-          <div class="rio-row" style="padding:0 9px 5px;">
+          <div class="rio-row" style="padding:0 9px 4px;">
             <strong style="font-size:11px;color:var(--rio-gold-hi);">${L('Matriz por Conteudo (Tempo Real)', 'Content Matrix (Real-Time)')}</strong>
             <span class="rio-sub">${L('Clique p/ abrir modo', 'Click row to switch')}</span>
           </div>
+          <div style="padding:0 9px;">${freshStripHtml}</div>
           ${matrixRowsHtml}
         </div>`
       : '';
@@ -7845,14 +8341,43 @@
       </div>`;
     })() : '';
 
+    const gbPanelHtml = mode === 'guild_boss' ? (() => {
+      const gb = (live && live.guildBoss) || getActiveContentBossProfile('guild_boss');
+      const gbOv = getGuildBossOverride();
+      const detMode = gb.detectionMode || 'pending_detection';
+      const detBadgeCls = detMode === 'dynamic' ? 'ok' : (detMode === 'manual_fallback' ? 'warn' : '');
+      const detLabel = detMode === 'dynamic'
+        ? L('Dinamico', 'Dynamic')
+        : (detMode === 'manual_fallback' ? L('Fallback manual', 'Manual fallback') : L('Cache / pendente de deteccao', 'Cache / pending detection'));
+      const gbBtns = [`<button class="rio-mode-pill ${gbOv === 'auto' ? 'active' : ''}" style="padding:2px 6px;font-size:9.5px;" data-act="guild-boss-type" data-gb-type="auto">${L('Auto', 'Auto')}</button>`]
+        .concat(GUILD_BOSS_TYPE_ORDER.map((tid) => {
+          const sp = GUILD_BOSS_TYPES[tid];
+          const isActive = gbOv === tid;
+          return `<button class="rio-mode-pill ${isActive ? 'active' : ''}" style="padding:2px 6px;font-size:9.5px;" data-act="guild-boss-type" data-gb-type="${tid}">${esc(getLang() === 'en' ? sp.labelEn : sp.labelPt)}</button>`;
+        })).join('');
+      return `<div class="rio-card" style="background:rgba(13,18,36,0.88);border-color:rgba(212,175,55,0.45);margin-bottom:7px;padding:7px 9px;">
+        <div class="rio-row" style="margin-bottom:3px;">
+          <strong style="color:var(--rio-gold-hi);font-size:11px;">👑 ${L('Boss do Cla (4 tipos)', 'Guild Boss (4 types)')}</strong>
+          <span class="rio-badge ${detBadgeCls}">${esc(detLabel)}</span>
+        </div>
+        <div class="rio-sub" style="color:var(--rio-text);margin-bottom:4px;">
+          <strong>${esc(getLang() === 'en' ? gb.nameEn : gb.namePt)}</strong> · ${esc(getLang() === 'en' ? gb.elementLabelEn : gb.elementLabelPt)} · ${esc(getLang() === 'en' ? gb.raceLabelEn : gb.raceLabelPt)} · ${L('Fraco:', 'Weak:')} ${esc(getLang() === 'en' ? gb.weakLabelEn : gb.weakLabelPt)}
+        </div>
+        <div class="rio-sub" style="margin-bottom:4px;">${L('Seletor manual de contingencia (caso o DOM ainda nao carregou):', 'Manual fallback selector (if DOM has not loaded yet):')}</div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">${gbBtns}</div>
+      </div>`;
+    })() : '';
+
     return `
       ${renderExecutionToggleBar()}
-      <div class="rio-hero-card">
+      <div class="rio-hero-card ${fresh.pulsing && fresh.changedHero ? 'rio-pulse' : ''}">
         <div class="rio-row" style="margin-bottom:4px;">
           <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Onde voce vai jogar?', 'Where are you playing?')}</strong>
           <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
         </div>
+        ${freshStripHtml}
         <div class="rio-mode-pills">${modePillsHtml}</div>
+        ${gbPanelHtml}
         ${abyssPanelHtml}
         ${survivalDecisionHtml}
         ${objectiveGapHtml}
@@ -8351,14 +8876,25 @@
         } else if (act === 'refresh') {
           invalidateSimCaches();
           refreshCycle(true);
+          const snap = recordRefreshSnapshot(STATE.lastSimulation, STATE.lastContentMatrix, true);
           fetchPublicDailyRotationAsync(true).then(() => {
             if (!STATE.disposed && STATE.save) {
               invalidateSimCaches();
+              STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
               STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+              recordRefreshSnapshot(STATE.lastSimulation, STATE.lastContentMatrix, false);
               scheduleRender();
             }
           }).catch(() => {});
-          showToast(L('Matriz e builds recalculadas em tempo real.', 'Matrix and builds recalculated in real time.'), 'ok');
+          showToast(
+            (snap.changedHero || snap.changedModesCount > 0)
+              ? L(`Atualizado (${snap.changedModesCount} modo(s) alterado(s)).`, `Updated (${snap.changedModesCount} mode(s) changed).`)
+              : L('Atualizado — sem mudanca no save/DOM.', 'Updated — no changes in save/DOM.'),
+            'ok'
+          );
+          scheduleRender();
+        } else if (act === 'guild-boss-type') {
+          setGuildBossOverride(String(t.getAttribute('data-gb-type') || 'auto'));
         } else if (act === 'sim-filter') {
           STATE.simFilter = String(t.getAttribute('data-cat') || 'all');
           scheduleRender();
@@ -8445,6 +8981,7 @@
         STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
         STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(read.save, { force: !!force }), null);
         STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(read.save, { force: !!force }), null);
+        recordRefreshSnapshot(STATE.lastSimulation, STATE.lastContentMatrix, false);
       } else {
         cancelInventorySweep();
         STATE.lastPlan = null;
@@ -8706,6 +9243,13 @@
       BALANCE_CONFIG,
       CONTENT_MODE_ORDER,
       BOSS_PROFILES,
+      GUILD_BOSS_TYPE_ORDER,
+      GUILD_BOSS_TYPES,
+      getGuildBossOverride,
+      setGuildBossOverride,
+      detectGuildBossTypeFromText,
+      deduplicateAndAnnotateSimItems,
+      getFreshnessSummary,
       ABYSS_DIFFICULTIES,
       ABYSS_MAP_ORDER,
       ABYSS_GLOBAL_RULES,
