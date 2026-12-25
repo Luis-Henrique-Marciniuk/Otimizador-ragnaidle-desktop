@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.4
+// @version      0.1.5
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.4';
+  const VERSION = '0.1.5';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -77,6 +77,15 @@
     'acc2',
   ];
 
+  // Strict 3-role taxonomy ONLY (zero "flex" role anywhere in UI, simulator, or quartets).
+  const VALID_ROLES = ['dps', 'tank', 'support'];
+
+  function normalizeRole(raw) {
+    const r = String(raw || '').trim().toLowerCase();
+    if (r === 'tank' || r === 'support' || r === 'dps') return r;
+    return 'dps';
+  }
+
   // 16 distinct RagnaIdle classes catalog (zero names/bosses/formulas from other games).
   const RAGNAIDLE_CLASSES = [
     { id: 'rune_knight', pt: 'Cavaleiro Runico', en: 'Rune Knight', defaultRole: 'tank', aliases: ['rune knight', 'cavaleiro runico', 'knight', 'lord knight', 'rk'] },
@@ -88,9 +97,9 @@
     { id: 'ranger', pt: 'Sentinela', en: 'Ranger', defaultRole: 'dps', aliases: ['ranger', 'sentinela', 'hunter', 'sniper'] },
     { id: 'minstrel_wanderer', pt: 'Trovador / Musa', en: 'Minstrel / Wanderer', defaultRole: 'support', aliases: ['minstrel', 'wanderer', 'trovador', 'musa', 'bard', 'dancer'] },
     { id: 'guillotine_cross', pt: 'Sicario', en: 'Guillotine Cross', defaultRole: 'dps', aliases: ['guillotine cross', 'sicario', 'assassin', 'sinx', 'gx'] },
-    { id: 'shadow_chaser', pt: 'Renegado', en: 'Shadow Chaser', defaultRole: 'flex', aliases: ['shadow chaser', 'renegado', 'rogue', 'stalker', 'sc'] },
-    { id: 'mechanic', pt: 'Mecanico', en: 'Mechanic', defaultRole: 'flex', aliases: ['mechanic', 'mecanico', 'blacksmith', 'mastersmith'] },
-    { id: 'geneticist', pt: 'Bioquimico', en: 'Geneticist', defaultRole: 'flex', aliases: ['geneticist', 'bioquimico', 'alchemist', 'creator'] },
+    { id: 'shadow_chaser', pt: 'Renegado', en: 'Shadow Chaser', defaultRole: 'dps', aliases: ['shadow chaser', 'renegado', 'rogue', 'stalker', 'sc'] },
+    { id: 'mechanic', pt: 'Mecanico', en: 'Mechanic', defaultRole: 'dps', aliases: ['mechanic', 'mecanico', 'blacksmith', 'mastersmith'] },
+    { id: 'geneticist', pt: 'Bioquimico', en: 'Geneticist', defaultRole: 'dps', aliases: ['geneticist', 'genetic', 'genetico', 'bioquimico', 'alchemist', 'creator'] },
     { id: 'rebellion', pt: 'Justiceiro', en: 'Rebellion', defaultRole: 'dps', aliases: ['rebellion', 'justiceiro', 'gunslinger'] },
     { id: 'kagerou_oboro', pt: 'Ninja (Kagerou/Oboro)', en: 'Ninja (Kagerou/Oboro)', defaultRole: 'dps', aliases: ['kagerou', 'oboro', 'ninja'] },
     { id: 'star_emperor', pt: 'Mestre Taekwon', en: 'Star Emperor', defaultRole: 'dps', aliases: ['star emperor', 'taekwon', 'star gladiator'] },
@@ -119,46 +128,88 @@
       righthand: 'rightHand',
       right_hand: 'rightHand',
       weapon: 'rightHand',
+      weapon1: 'rightHand',
       mainhand: 'rightHand',
       main_hand: 'rightHand',
+      main: 'rightHand',
+      hand_r: 'rightHand',
+      rhand: 'rightHand',
+      arma: 'rightHand',
       lefthand: 'leftHand',
       left_hand: 'leftHand',
+      weapon2: 'leftHand',
       offhand: 'leftHand',
       off_hand: 'leftHand',
+      off: 'leftHand',
+      hand_l: 'leftHand',
+      lhand: 'leftHand',
       shield: 'leftHand',
+      escudo: 'leftHand',
       armor: 'armor',
+      armour: 'armor',
+      armadura: 'armor',
       body: 'armor',
       chest: 'armor',
+      torso: 'armor',
       garment: 'garment',
       cloak: 'garment',
       mantle: 'garment',
+      manteau: 'garment',
+      manto: 'garment',
       cape: 'garment',
+      capa: 'garment',
       robe: 'garment',
+      back: 'garment',
       shoes: 'shoes',
       boots: 'shoes',
       foot: 'shoes',
+      feet: 'shoes',
       footwear: 'shoes',
+      footgear: 'shoes',
+      bota: 'shoes',
+      botas: 'shoes',
+      sapatos: 'shoes',
       headtop: 'headTop',
       head_top: 'headTop',
+      headgear: 'headTop',
+      head: 'headTop',
       helm: 'headTop',
       helmet: 'headTop',
       hat: 'headTop',
+      upper: 'headTop',
+      top: 'headTop',
+      topo: 'headTop',
+      cabeca_topo: 'headTop',
       headmid: 'headMid',
       head_mid: 'headMid',
       middle: 'headMid',
+      mid: 'headMid',
+      meio: 'headMid',
+      cabeca_meio: 'headMid',
       headlow: 'headLow',
       head_low: 'headLow',
       lower: 'headLow',
+      low: 'headLow',
+      baixo: 'headLow',
+      cabeca_baixo: 'headLow',
       acc1: 'acc1',
       acc_1: 'acc1',
+      acc: 'acc1',
+      accessory: 'acc1',
       accessory1: 'acc1',
       accessory_1: 'acc1',
+      acessorio: 'acc1',
+      acessorio1: 'acc1',
+      ring: 'acc1',
       ring1: 'acc1',
+      anel1: 'acc1',
       acc2: 'acc2',
       acc_2: 'acc2',
       accessory2: 'acc2',
       accessory_2: 'acc2',
+      acessorio2: 'acc2',
       ring2: 'acc2',
+      anel2: 'acc2',
     },
     caps: {
       crit: 100,
@@ -224,13 +275,6 @@
         str: 3.15, agi: 1.80, vit: 0.60, int: 0.80, dex: 2.15, luk: 1.45,
         refinePerLevel: 5.0, cardValue: 24, gemValue: 16,
         zenyBonus: 120, expBonus: 85, dropBonus: 115,
-      },
-      flex: {
-        atk: 1.05, matk: 1.05, def: 0.90, mdef: 0.90, hp: 0.07, sp: 0.07,
-        crit: 1.35, critDmg: 1.45, aspd: 1.40, flee: 0.80, hit: 0.80,
-        str: 1.80, agi: 1.30, vit: 1.50, int: 1.80, dex: 1.55, luk: 1.10,
-        refinePerLevel: 4.8, cardValue: 21, gemValue: 14,
-        zenyBonus: 125, expBonus: 100, dropBonus: 120,
       },
     },
     ascensionWeights: {
@@ -699,7 +743,17 @@
   }
 
   function getRoleLocks() {
-    return isPlainObject(PROFILE_CONFIG.roleLocks) ? PROFILE_CONFIG.roleLocks : {};
+    const raw = isPlainObject(PROFILE_CONFIG.roleLocks) ? PROFILE_CONFIG.roleLocks : {};
+    const clean = {};
+    const keys = Object.keys(raw);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = String(raw[k] || '').trim().toLowerCase();
+      if (v === 'tank' || v === 'support' || v === 'dps') {
+        clean[k] = v;
+      }
+    }
+    return clean;
   }
 
   function setHeroRoleLock(heroId, role) {
@@ -707,7 +761,7 @@
     if (!id) return;
     const next = Object.assign({}, getRoleLocks());
     const r = String(role || '').trim().toLowerCase();
-    if (r === 'tank' || r === 'support' || r === 'dps' || r === 'flex') {
+    if (r === 'tank' || r === 'support' || r === 'dps') {
       next[id] = r;
     } else {
       delete next[id];
@@ -988,24 +1042,69 @@
 
   function extractRawInventoryEntries(save) {
     const out = [];
+    const seen = new Set();
     if (!save || typeof save !== 'object') return out;
+
+    const pushFromCollection = (coll, fallbackTag, prefix) => {
+      if (!coll) return;
+      if (Array.isArray(coll)) {
+        for (let i = 0; i < coll.length; i++) {
+          const item = coll[i];
+          if (!item || typeof item !== 'object') continue;
+          const uid = String(item.uid !== undefined && item.uid !== null
+            ? item.uid
+            : (item.instanceId !== undefined && item.instanceId !== null
+              ? item.instanceId
+              : (item.id !== undefined && item.id !== null ? `${prefix}${item.id}_${i}` : `${prefix}${i}`)));
+          if (!uid || seen.has(uid)) continue;
+          seen.add(uid);
+          const normItem = (fallbackTag && !item.type && !item.kind && !item.category)
+            ? Object.assign({ type: fallbackTag }, item)
+            : item;
+          out.push({ uid, item: normItem });
+        }
+      } else if (isPlainObject(coll)) {
+        const keys = Object.keys(coll);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          const item = coll[k];
+          if (!item || typeof item !== 'object') continue;
+          const uid = String(item.uid !== undefined && item.uid !== null
+            ? item.uid
+            : (item.instanceId !== undefined && item.instanceId !== null ? item.instanceId : `${prefix}${k}`));
+          if (!uid || seen.has(uid)) continue;
+          seen.add(uid);
+          const normItem = (fallbackTag && !item.type && !item.kind && !item.category)
+            ? Object.assign({ type: fallbackTag }, item)
+            : item;
+          out.push({ uid, item: normItem });
+        }
+      }
+    };
+
     const rawInv = save.inventory;
     if (Array.isArray(rawInv)) {
-      for (let i = 0; i < rawInv.length; i++) {
-        const item = rawInv[i];
-        if (!item || typeof item !== 'object') continue;
-        const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : '';
-        if (uid) out.push({ uid, item });
-      }
+      pushFromCollection(rawInv, '', 'inv_');
     } else if (isPlainObject(rawInv)) {
-      const keys = Object.keys(rawInv);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        const item = rawInv[k];
-        if (!item || typeof item !== 'object') continue;
-        const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : String(k);
-        if (uid) out.push({ uid, item });
+      const subBuckets = ['items', 'equip', 'equipment', 'gear', 'bag', 'gems', 'cards'];
+      let foundSub = false;
+      for (let b = 0; b < subBuckets.length; b++) {
+        const bk = subBuckets[b];
+        if (rawInv[bk] && (Array.isArray(rawInv[bk]) || isPlainObject(rawInv[bk]))) {
+          foundSub = true;
+          const tag = bk === 'gems' ? 'gem' : (bk === 'cards' ? 'card' : '');
+          pushFromCollection(rawInv[bk], tag, `inv_${bk}_`);
+        }
       }
+      if (!foundSub) {
+        pushFromCollection(rawInv, '', 'inv_');
+      }
+    }
+
+    if (out.length === 0) {
+      pushFromCollection(save.bag, '', 'bag_');
+      pushFromCollection(save.items, '', 'itm_');
+      pushFromCollection(save.equipment, '', 'eq_');
     }
     return out;
   }
@@ -1206,19 +1305,27 @@
   }
 
   function detectHeroRole(hero) {
-    if (!hero || typeof hero !== 'object') return 'flex';
-    const raw = `${hero.role || ''} ${hero.job || ''} ${hero.classId || ''} ${hero.className || ''}`.toLowerCase();
-    if (/(priest|acolyte|sacerd|suport|support|healer|bishop|cleric|monk)/.test(raw)) return 'support';
-    if (/(knight|crusad|palad|tank|guard|templ|royal|cavaleir)/.test(raw)) return 'tank';
-    if (/(mage|wizard|sorc|warlock|brux|mago|arcan|sage|hunter|archer|assassin|rogue|sinx|dps|ranger|sniper)/.test(raw)) return 'dps';
-    return 'flex';
+    if (!hero || typeof hero !== 'object') return 'dps';
+    const explicitRole = String(hero.role || '').trim().toLowerCase();
+    if (explicitRole === 'tank' || explicitRole === 'support' || explicitRole === 'dps') {
+      return explicitRole;
+    }
+    const clsId = matchHeroClassId(hero);
+    if (clsId) {
+      const cls = RAGNAIDLE_CLASSES.find((c) => c.id === clsId);
+      if (cls) return normalizeRole(cls.defaultRole);
+    }
+    const raw = `${hero.job || ''} ${hero.classId || ''} ${hero.className || ''} ${hero.name || ''}`.toLowerCase();
+    if (/(priest|acolyte|sacerd|suport|support|healer|bishop|cleric|bard|dancer|minstrel|wanderer|sorcerer|sage|professor|soul reaper|espiritualista)/.test(raw)) return 'support';
+    if (/(knight|crusad|palad|tank|guard|templ|royal|cavaleir|sura|shura|monk|champion)/.test(raw)) return 'tank';
+    return 'dps';
   }
 
   function resolveEffectiveHeroRole(hero, idx) {
     const id = getHeroId(hero, idx);
     const locks = getRoleLocks();
-    if (locks[id]) return locks[id];
-    return detectHeroRole(hero);
+    if (locks[id] && VALID_ROLES.indexOf(locks[id]) >= 0) return locks[id];
+    return normalizeRole(detectHeroRole(hero));
   }
 
   function parseAscensionBonus(hero) {
@@ -1306,7 +1413,7 @@
     const unmapped = [];
     if (!item || typeof item !== 'object') return { stats, cardsCount: 0, gemsCount: 0, unmapped };
 
-    const sources = [item.stats, item.bonus, item.bonuses, item.attrs, item.attributes];
+    const sources = [item.stats, item.bonus, item.bonuses, item.attrs, item.attributes, item.enchants, item.mods, item.effects];
     for (let i = 0; i < sources.length; i++) {
       const src = sources[i];
       if (!isPlainObject(src)) continue;
@@ -1323,6 +1430,22 @@
           stats[lk] = (stats[lk] || 0) + v;
         } else {
           unmapped.push(`stat.${k}`);
+        }
+      }
+    }
+
+    const rollArrays = [item.affixes, item.rolls, item.randomOptions, item.options];
+    for (let i = 0; i < rollArrays.length; i++) {
+      const arr = rollArrays[i];
+      if (!Array.isArray(arr)) continue;
+      for (let j = 0; j < arr.length; j++) {
+        const r = arr[j];
+        if (!r || typeof r !== 'object') continue;
+        const rk = String(r.stat || r.key || r.attr || r.name || '').toLowerCase();
+        const rv = Number(r.value !== undefined ? r.value : (r.val !== undefined ? r.val : r.amount));
+        if (rk && Number.isFinite(rv)) {
+          if (KNOWN_STAT_KEYS.has(rk)) stats[rk] = (stats[rk] || 0) + rv;
+          else unmapped.push(`affix.${rk}`);
         }
       }
     }
@@ -1565,7 +1688,7 @@
     return bonus;
   }
 
-  function estimatePartyNetGainPerHour(save, overrides, applyCal) {
+  function estimatePartyNetGainPerHour(save, overrides, applyCal, heroIndexFilter) {
     const eff = getEffectiveBalanceConfig();
     const presetCfg = eff.presets[getPreset()] || eff.presets.balanced;
     const covil = eff.modes.covil;
@@ -1573,6 +1696,9 @@
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const currentMap = extractSaveMeta(save).currentMap;
     const ov = overrides || null;
+    const idxFilter = heroIndexFilter instanceof Set
+      ? heroIndexFilter
+      : (Array.isArray(heroIndexFilter) ? new Set(heroIndexFilter) : null);
 
     let totalScore = 0;
     let zenyPct = 0;
@@ -1580,6 +1706,7 @@
     let dropPct = 0;
 
     for (let h = 0; h < heroes.length; h++) {
+      if (idxFilter && !idxFilter.has(h)) continue;
       const hero = heroes[h];
       if (!isHeroCreated(hero)) continue;
       const accItems = [null, null];
@@ -1624,10 +1751,10 @@
 
   function itemMatchesSlot(item, canonicalSlot) {
     if (!item || typeof item !== 'object') return false;
-    const raw = item.slot || item.equipSlot || item.type || '';
+    const raw = item.slot || item.equipSlot || item.slotType || item.equipType || item.wearSlot || item.part || item.position || item.subType || item.type || item.category || '';
     const norm = normalizeSlotName(raw);
     if (!norm) {
-      return String(raw).toLowerCase() === 'accessory' && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2');
+      return /(accessory|acessorio|ring|anel)/i.test(String(raw)) && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2');
     }
     if (norm === canonicalSlot) return true;
     if ((norm === 'acc1' || norm === 'acc2') && (canonicalSlot === 'acc1' || canonicalSlot === 'acc2')) return true;
@@ -1648,7 +1775,54 @@
   }
 
   // -------------------------------------- 10-Slot Optimizer + acc1/acc2 Pair Eval
-  function analyzeEquipOptimizations(save) {
+  function resolveCurrentActiveParty(save, roster) {
+    const created = (Array.isArray(roster) ? roster : []).filter((h) => h && h.created);
+    if (!created.length) return [];
+    const byId = new Map();
+    const byIdx = new Map();
+    created.forEach((h) => {
+      byId.set(String(h.heroId), h);
+      byIdx.set(h.heroIndex, h);
+    });
+
+    const selected = [];
+    const seen = new Set();
+    const addEntry = (entry) => {
+      if (!entry || selected.length >= PARTY_SIZE || seen.has(entry.heroId)) return;
+      seen.add(entry.heroId);
+      selected.push(entry);
+    };
+
+    const partySources = [save && save.party, save && save.activeParty, save && save.team, save && save.activeTeam, save && save.formation];
+    for (let s = 0; s < partySources.length; s++) {
+      const src = partySources[s];
+      if (!Array.isArray(src) || !src.length) continue;
+      for (let i = 0; i < src.length; i++) {
+        const ref = src[i];
+        if (typeof ref === 'number' && byIdx.has(ref)) addEntry(byIdx.get(ref));
+        else if (typeof ref === 'string' && byId.has(ref)) addEntry(byId.get(ref));
+        else if (ref && typeof ref === 'object') {
+          const id = ref.id !== undefined ? String(ref.id) : (ref.heroId !== undefined ? String(ref.heroId) : '');
+          if (id && byId.has(id)) addEntry(byId.get(id));
+        }
+      }
+      if (selected.length > 0) return selected;
+    }
+
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    for (let i = 0; i < created.length; i++) {
+      const h = heroes[created[i].heroIndex];
+      if (h && (h.inParty === true || h.active === true || h.selected === true)) {
+        addEntry(created[i]);
+      }
+    }
+    if (selected.length > 0) return selected;
+
+    return created.slice(0, PARTY_SIZE);
+  }
+
+  function analyzeEquipOptimizations(save, opts) {
+    const o = opts || {};
     const invMap = flushInventoryIndexSync(save);
     const eff = getEffectiveBalanceConfig();
     const minRefine = getMinRefineProtect();
@@ -1656,9 +1830,14 @@
     const hystAbs = Math.max(0, num(eff.hysteresis && eff.hysteresis.minAbsNetGainPerHour, 250));
     const equippedUids = collectEquippedUids(save);
     const reservedUids = new Set();
-    const baseline = estimatePartyNetGainPerHour(save, null, true);
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const currentMap = extractSaveMeta(save).currentMap;
+
+    const targetIndexSet = Array.isArray(o.heroIndices) && o.heroIndices.length
+      ? new Set(o.heroIndices)
+      : (o.heroIndices instanceof Set && o.heroIndices.size ? o.heroIndices : null);
+
+    const baseline = estimatePartyNetGainPerHour(save, null, true, targetIndexSet);
     const candidates = [];
 
     const allFree = [];
@@ -1669,7 +1848,35 @@
       allFree.push(meta);
     });
 
+    // Also include unlocked/eligible gear parked on benched (non-candidate) heroes
+    if (targetIndexSet) {
+      for (let bh = 0; bh < heroes.length; bh++) {
+        if (targetIndexSet.has(bh)) continue;
+        const bHero = heroes[bh];
+        if (!bHero || !isPlainObject(bHero.equip)) continue;
+        const bName = String(bHero.name || bHero.job || `Hero #${bh + 1}`);
+        for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+          const slot = CANONICAL_EQUIP_SLOTS[s];
+          const bCur = resolveEquipEntry(bHero, slot, invMap);
+          if (!bCur.item || !bCur.uid) continue;
+          if (!classifyItemSafety(bCur.item, minRefine).eligible) continue;
+          allFree.push({
+            uid: bCur.uid,
+            item: bCur.item,
+            refine: getItemRefine(bCur.item),
+            identified: bCur.item.identified !== false,
+            aegis: isItemAegis(bCur.item),
+            matFav: isItemMatFav(bCur.item),
+            slot,
+            fromHeroName: bName,
+            fromHeroIndex: bh,
+          });
+        }
+      }
+    }
+
     for (let h = 0; h < heroes.length; h++) {
+      if (targetIndexSet && !targetIndexSet.has(h)) continue;
       const hero = heroes[h];
       if (!isHeroCreated(hero)) continue;
       const heroId = getHeroId(hero, h);
@@ -1701,14 +1908,16 @@
 
         const ov = {};
         ov[`${h}:${slot}`] = best.meta.item;
-        const proj = estimatePartyNetGainPerHour(save, ov, true);
+        const proj = estimatePartyNetGainPerHour(save, ov, true, targetIndexSet);
         const swapCost = computeSwapCostZeny(cur.item, best.meta.item);
         const deltaH = proj.netPerHour - baseline.netPerHour;
         const deltaPct = (deltaH / Math.max(1, Math.abs(baseline.netPerHour))) * 100;
-        if (deltaH < hystAbs || deltaPct < hystPct) continue;
+        const isEmptyFill = !cur.item && best.sc.score > 0;
+        if (!isEmptyFill && (deltaH < hystAbs || deltaPct < hystPct)) continue;
 
         const conf = computeConfidence(best.sc.unmapped.concat(curRes.unmapped));
         reservedUids.add(best.meta.uid);
+        const fromSourcePrefix = best.meta.fromHeroName ? ` (${best.meta.fromHeroName})` : '';
         candidates.push({
           id: `${h}:${slot}:${cur.uid || 'empty'}:${best.meta.uid}`,
           kind: 'single_slot',
@@ -1718,15 +1927,16 @@
           slotKey: slot,
           nativeSlotKey: cur.nativeKey,
           fromUid: cur.uid || null,
+          fromHeroName: best.meta.fromHeroName || '',
           fromLabel: formatItemLabel(cur.item),
           toUid: best.meta.uid,
-          toLabel: formatItemLabel(best.meta.item),
+          toLabel: `${formatItemLabel(best.meta.item)}${fromSourcePrefix}`,
           costZeny: swapCost,
           costSummary: swapCost > 0 ? `${fmtInt(swapCost)} zeny` : '0 zeny',
           currentNetGainPerHour: baseline.netPerHour,
           projectedNetGainPerHour: proj.netPerHour,
-          netGainDeltaPerHour: deltaH,
-          netGainDeltaPct: deltaPct,
+          netGainDeltaPerHour: Math.max(0, deltaH),
+          netGainDeltaPct: Math.max(0.5, deltaPct),
           confidence: conf.level,
           confidenceScore: conf.score,
           unmappedFields: conf.unmappedFields,
@@ -1756,12 +1966,12 @@
       const pool1 = lock1
         ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }]
         : (cur1.item ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }] : [])
-            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, isCur: false })));
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', isCur: false })));
 
       const pool2 = lock2
         ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }]
         : (cur2.item ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }] : [])
-            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, isCur: false })));
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', isCur: false })));
 
       let bestPair = null;
       for (let i = 0; i < pool1.length; i++) {
@@ -1780,10 +1990,11 @@
         const ov = {};
         ov[`${h}:acc1`] = bestPair.a1.item;
         ov[`${h}:acc2`] = bestPair.a2.item;
-        const proj = estimatePartyNetGainPerHour(save, ov, true);
+        const proj = estimatePartyNetGainPerHour(save, ov, true, targetIndexSet);
         const deltaH = proj.netPerHour - baseline.netPerHour;
         const deltaPct = (deltaH / Math.max(1, Math.abs(baseline.netPerHour))) * 100;
-        if (deltaH >= hystAbs && deltaPct >= hystPct) {
+        const isEmptyFill = (!cur1.item && !bestPair.a1.isCur) || (!cur2.item && !bestPair.a2.isCur);
+        if (isEmptyFill || (deltaH >= hystAbs && deltaPct >= hystPct)) {
           const changed1 = !lock1 && bestPair.a1.uid !== cur1.uid;
           const changed2 = !lock2 && bestPair.a2.uid !== cur2.uid;
           if (changed1 && changed2) {
@@ -1804,13 +2015,13 @@
               fromLabel: `${formatItemLabel(cur1.item)} / ${formatItemLabel(cur2.item)}`,
               toUid: bestPair.a1.uid,
               toUid2: bestPair.a2.uid,
-              toLabel: `${formatItemLabel(bestPair.a1.item)} / ${formatItemLabel(bestPair.a2.item)}`,
+              toLabel: `${formatItemLabel(bestPair.a1.item)}${bestPair.a1.fromHeroName ? ` (${bestPair.a1.fromHeroName})` : ''} / ${formatItemLabel(bestPair.a2.item)}${bestPair.a2.fromHeroName ? ` (${bestPair.a2.fromHeroName})` : ''}`,
               costZeny: cost,
               costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
               currentNetGainPerHour: baseline.netPerHour,
               projectedNetGainPerHour: proj.netPerHour,
-              netGainDeltaPerHour: deltaH,
-              netGainDeltaPct: deltaPct,
+              netGainDeltaPerHour: Math.max(0, deltaH),
+              netGainDeltaPct: Math.max(0.5, deltaPct),
               confidence: conf.level,
               confidenceScore: conf.score,
               unmappedFields: conf.unmappedFields,
@@ -1834,15 +2045,16 @@
               slotKey,
               nativeSlotKey: curE.nativeKey,
               fromUid: curE.uid || null,
+              fromHeroName: nextE.fromHeroName || '',
               fromLabel: formatItemLabel(curE.item),
               toUid: nextE.uid,
-              toLabel: formatItemLabel(nextE.item),
+              toLabel: `${formatItemLabel(nextE.item)}${nextE.fromHeroName ? ` (${nextE.fromHeroName})` : ''}`,
               costZeny: cost,
               costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
               currentNetGainPerHour: baseline.netPerHour,
               projectedNetGainPerHour: proj.netPerHour,
-              netGainDeltaPerHour: deltaH,
-              netGainDeltaPct: deltaPct,
+              netGainDeltaPerHour: Math.max(0, deltaH),
+              netGainDeltaPct: Math.max(0.5, deltaPct),
               confidence: conf.level,
               confidenceScore: conf.score,
               unmappedFields: conf.unmappedFields,
@@ -1929,56 +2141,125 @@
     };
   }
 
-  function scoreQuartet(team, mode, targetNum) {
-    const mCfg = BALANCE_CONFIG.modes[mode] || BALANCE_CONFIG.modes.covil;
-    const hasTank = team.some((h) => h.role === 'tank');
-    const hasSupport = team.some((h) => h.role === 'support');
-    const dpsCount = team.filter((h) => h.role === 'dps').length;
+  function evaluateFormationMetrics(team, mode, targetNum, perHeroBonusPctMap) {
+    const list = Array.isArray(team) ? team.filter(Boolean) : [];
+    const safeMode = BALANCE_CONFIG.modes[mode] ? mode : 'covil';
+    const mCfg = BALANCE_CONFIG.modes[safeMode];
+    const wbCfg = BALANCE_CONFIG.modes.wb;
+    const targetCount = Math.max(1, Math.min(50, Math.round(num(targetNum, 1))));
+    const bonusMap = isPlainObject(perHeroBonusPctMap) ? perHeroBonusPctMap : {};
 
-    let sumBurst = 0;
+    const hasTank = list.some((h) => normalizeRole(h.role) === 'tank');
+    const hasSupport = list.some((h) => normalizeRole(h.role) === 'support');
+    const dpsCount = list.filter((h) => normalizeRole(h.role) === 'dps').length;
+
+    const tankMul = hasTank ? 1.08 : 0.94;
+    const dpsMul = dpsCount >= 1 ? 1.05 : 0.85;
+    const modeSupportMul = hasSupport ? (safeMode === 'wb' ? wbCfg.supportUptimeBonus : 1.18) : 1.0;
+    const wbSupportMul = hasSupport ? wbCfg.supportUptimeBonus : 1.0;
+
+    const synergyMul = tankMul * modeSupportMul * dpsMul;
+    const wbSynergyMul = tankMul * wbSupportMul * dpsMul;
+
+    let modeBonusMul = 1.0;
+    if (safeMode === 'wb') {
+      modeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (1 + Math.max(0, targetCount - 1) * 0.18);
+    } else if (safeMode === 'torre') {
+      modeBonusMul = mCfg.clearSpeedWeight * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.12);
+    } else if (safeMode === 'abismo') {
+      const depthPenalty = Math.max(0.55, 1 - Math.max(0, targetCount - 1) * mCfg.depthPenaltyPerLevel);
+      modeBonusMul = mCfg.sustainedDpsWeight * depthPenalty * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.10);
+    } else {
+      modeBonusMul = 1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.15;
+    }
+    const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85);
+
     let sumSurv = 0;
     let sumFarm = 0;
-    for (let i = 0; i < team.length; i++) {
-      sumBurst += team[i].burst;
-      sumSurv += team[i].survival;
-      sumFarm += team[i].farm;
+    let teamModeDps = 0;
+    let teamWbDps = 0;
+    const heroBreakdown = [];
+
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i];
+      const bonusPct = Math.min(60, Math.max(0, num(bonusMap[h.heroId], 0)));
+      const baseHeroDps = Math.max(0, num(h.burst, 0)) * (1 + bonusPct / 100);
+      const effectiveModeDps = Math.round(baseHeroDps * synergyMul * modeBonusMul);
+      const effectiveWbDps = Math.round(baseHeroDps * wbSynergyMul * wbModeBonusMul);
+      teamModeDps += effectiveModeDps;
+      teamWbDps += effectiveWbDps;
+      sumSurv += num(h.survival, 0) * (1 + bonusPct / 200);
+      sumFarm += num(h.farm, 0) * (1 + bonusPct / 100);
+      heroBreakdown.push({
+        heroId: h.heroId,
+        name: h.name,
+        role: normalizeRole(h.role),
+        bonusPct,
+        effectiveModeDps,
+        effectiveWbDps,
+      });
     }
 
-    if (mode === 'torre') {
-      const threat = mCfg.baseFloorThreat + Math.max(1, targetNum) * mCfg.threatPerFloor;
+    let score = teamModeDps;
+    let wipeRiskPct = 0;
+    let metricLabel = `DPS est.: ${fmtInt(teamModeDps)}`;
+    let threat = 0;
+    let netPerHour = 0;
+
+    if (safeMode === 'torre') {
+      threat = mCfg.baseFloorThreat + targetCount * mCfg.threatPerFloor;
       const survMargin = (sumSurv * (hasTank ? 1.25 : 0.88) * (hasSupport ? 1.22 : 0.90)) / Math.max(1, threat);
-      const wipeRiskPct = Math.max(0, Math.min(99, (1.35 - survMargin) * 65));
-      const clearSpeed = sumBurst * (dpsCount >= 1 ? 1.15 : 0.95);
-      const score = (survMargin * 260 * mCfg.survivalWeight) + (clearSpeed * mCfg.clearSpeedWeight) - (wipeRiskPct * 8 * mCfg.wipePenaltyWeight);
-      return { score, wipeRiskPct, metricLabel: `Wipe: ${wipeRiskPct.toFixed(0)}%` };
-    }
-
-    if (mode === 'wb') {
-      const supportMul = hasSupport ? mCfg.supportUptimeBonus : 1.0;
-      const burst = sumBurst * mCfg.burstWeight * supportMul;
-      const sustained = (sumBurst * 0.85 + sumSurv * 0.25) * mCfg.sustainedWeight;
-      const score = burst + sustained;
-      return { score, wipeRiskPct: 0, metricLabel: `DPS est.: ${fmtInt(score)}` };
-    }
-
-    if (mode === 'abismo') {
-      const abyss = BALANCE_CONFIG.modes.abismo;
-      const threat = abyss.baseDepthThreat + Math.max(1, targetNum) * abyss.threatPerDepth;
-      const depthPenalty = Math.max(0.45, 1 - Math.max(0, targetNum - 1) * abyss.depthPenaltyPerLevel);
+      wipeRiskPct = Math.max(0, Math.min(99, (1.35 - survMargin) * 65));
+      score = (survMargin * 260 * mCfg.survivalWeight) + teamModeDps - (wipeRiskPct * 8 * mCfg.wipePenaltyWeight);
+      metricLabel = `Wipe: ${wipeRiskPct.toFixed(0)}% · ${fmtInt(teamModeDps)} DPS/s`;
+    } else if (safeMode === 'abismo') {
+      threat = mCfg.baseDepthThreat + targetCount * mCfg.threatPerDepth;
       const mitMargin = (sumSurv * (hasTank ? 1.30 : 0.85) * (hasSupport ? 1.25 : 0.88)) / Math.max(1, threat);
-      const wipeRiskPct = Math.max(0, Math.min(99, (1.45 - mitMargin) * 68));
-      const sustainedDps = sumBurst * depthPenalty * (dpsCount >= 1 ? 1.15 : 0.95);
-      const score = (mitMargin * 280 * abyss.mitigationWeight) + (sustainedDps * abyss.sustainedDpsWeight) - (wipeRiskPct * 9 * abyss.wipePenaltyWeight);
-      return { score, wipeRiskPct, metricLabel: `Abismo ${targetNum} · Wipe: ${wipeRiskPct.toFixed(0)}%`, threat };
+      wipeRiskPct = Math.max(0, Math.min(99, (1.45 - mitMargin) * 68));
+      score = (mitMargin * 280 * mCfg.mitigationWeight) + teamModeDps - (wipeRiskPct * 9 * mCfg.wipePenaltyWeight);
+      metricLabel = `Abismo ${targetCount} · Wipe: ${wipeRiskPct.toFixed(0)}%`;
+    } else if (safeMode === 'wb') {
+      score = teamModeDps;
+      metricLabel = `DPS est.: ${fmtInt(teamModeDps)}`;
+    } else {
+      const covil = BALANCE_CONFIG.modes.covil;
+      const presetCfg = (getEffectiveBalanceConfig().presets[getPreset()] || BALANCE_CONFIG.presets.balanced);
+      const gross = (covil.baseKillsPerHour + sumFarm * covil.scoreToKillsFactor) * (covil.zenyPerKill + covil.expValuePerKill + covil.materialValuePerKill) * presetCfg.zenyWeight * (1 + Math.min(8, Math.max(0, targetCount - 1)) * 0.08);
+      const upkeep = (covil.potionCostPerHour + covil.afkCompraCostPerHour) * presetCfg.potionBias;
+      netPerHour = (gross - upkeep) * getCalibrationFactor();
+      score = netPerHour;
+      metricLabel = `${fmtInt(netPerHour)}/h`;
     }
 
-    // Covil: net gain/h (XP + Zeny + non-matFav materials - potions/afkCompra)
-    const covil = BALANCE_CONFIG.modes.covil;
-    const presetCfg = (getEffectiveBalanceConfig().presets[getPreset()] || BALANCE_CONFIG.presets.balanced);
-    const gross = (covil.baseKillsPerHour + sumFarm * covil.scoreToKillsFactor) * (covil.zenyPerKill + covil.expValuePerKill + covil.materialValuePerKill) * presetCfg.zenyWeight;
-    const upkeep = (covil.potionCostPerHour + covil.afkCompraCostPerHour) * presetCfg.potionBias;
-    const netPerHour = (gross - upkeep) * getCalibrationFactor();
-    return { score: netPerHour, wipeRiskPct: 0, metricLabel: `${fmtInt(netPerHour)}/h` };
+    return {
+      mode: safeMode,
+      targetCount,
+      score,
+      wipeRiskPct,
+      metricLabel,
+      threat,
+      netPerHour,
+      teamModeDps,
+      teamWbDps,
+      heroBreakdown,
+      formulaBreakdown: {
+        hasTank,
+        hasSupport,
+        dpsCount,
+        tankMul,
+        dpsMul,
+        supportMul: modeSupportMul,
+        synergyMul,
+        modeBonusMul,
+        wbSynergyMul,
+        wbModeBonusMul,
+        targetCount,
+      },
+    };
+  }
+
+  function scoreQuartet(team, mode, targetNum) {
+    return evaluateFormationMetrics(team, mode, targetNum, null);
   }
 
   function matchHeroClassId(hero) {
@@ -2131,34 +2412,40 @@
 
     const createdHeroes = roster.filter((h) => h.created);
 
-    // Role-based pruning: keep top candidates per role bucket
-    const byRole = { tank: [], support: [], dps: [], flex: [] };
-    createdHeroes.forEach((h) => { (byRole[h.role] || byRole.flex).push(h); });
+    // Strict 3-role pruning: keep top candidates per role bucket (tank, support, dps)
+    const byRole = { tank: [], support: [], dps: [] };
+    createdHeroes.forEach((h) => {
+      const r = normalizeRole(h.role);
+      h.role = r;
+      byRole[r].push(h);
+    });
     Object.keys(byRole).forEach((r) => byRole[r].sort((a, b) => b.power - a.power));
 
     const pruned = []
-      .concat(byRole.tank.slice(0, 3))
-      .concat(byRole.support.slice(0, 3))
-      .concat(byRole.dps.slice(0, 5))
-      .concat(byRole.flex.slice(0, 3));
+      .concat(byRole.tank.slice(0, 4))
+      .concat(byRole.support.slice(0, 4))
+      .concat(byRole.dps.slice(0, 6));
     const seenIds = new Set();
     const pool = pruned.filter((h) => {
       if (seenIds.has(h.heroId)) return false;
       seenIds.add(h.heroId);
       return true;
-    }).slice(0, 10);
+    }).slice(0, 12);
 
     const results = [];
     const needSize = Math.min(PARTY_SIZE, pool.length);
     const cur = [];
     function combine(start) {
       if (cur.length === needSize) {
-        const evalRes = scoreQuartet(cur, mode, targetNum);
+        const evalRes = evaluateFormationMetrics(cur, mode, targetNum, null);
         results.push({
           members: cur.slice(),
           score: evalRes.score,
           wipeRiskPct: evalRes.wipeRiskPct,
           metricLabel: evalRes.metricLabel,
+          teamModeDps: evalRes.teamModeDps,
+          teamWbDps: evalRes.teamWbDps,
+          formulaBreakdown: evalRes.formulaBreakdown,
           uncreatedSlots: Math.max(0, PARTY_SIZE - needSize),
         });
         return;
@@ -2172,15 +2459,23 @@
     if (needSize > 0) combine(0);
     results.sort((a, b) => b.score - a.score);
 
-    const currentParty = createdHeroes.slice(0, PARTY_SIZE);
-    const currentEval = currentParty.length ? scoreQuartet(currentParty, mode, targetNum) : { score: 0, wipeRiskPct: 0, metricLabel: '-' };
+    const currentParty = resolveCurrentActiveParty(save, roster);
+    const currentEval = currentParty.length
+      ? evaluateFormationMetrics(currentParty, mode, targetNum, null)
+      : { score: 0, wipeRiskPct: 0, metricLabel: '-', teamModeDps: 0, teamWbDps: 0, heroBreakdown: [], formulaBreakdown: null };
     const best = results[0] || null;
     const fromTo = {
       fromNames: currentParty.map((m) => m.name),
       toNames: best ? best.members.map((m) => m.name) : [],
+      fromIds: currentParty.map((m) => m.heroId),
+      toIds: best ? best.members.map((m) => m.heroId) : [],
       fromMetric: currentEval.metricLabel,
       toMetric: best ? best.metricLabel : '-',
       scoreDelta: best ? (best.score - currentEval.score) : 0,
+    };
+    const payloadCurrent = {
+      members: currentParty,
+      eval: currentEval,
     };
     const milestoneGap = computeMilestoneGap(best, mode, targetNum);
     const improvementSuggestions = buildImprovementSuggestions(save, best, mode);
@@ -2192,6 +2487,8 @@
       classCatalogCount: RAGNAIDLE_CLASSES.length,
       rosterCount: roster.length,
       roster,
+      currentParty: payloadCurrent.members,
+      currentEval: payloadCurrent.eval,
       uncreatedClasses,
       top: results.slice(0, 3),
       fromTo,
@@ -2547,28 +2844,9 @@
   // ----------------------- Detailed Before -> After Simulation Report (6 Domains)
   const SIM_CATEGORIES = ['equip', 'gems', 'cards', 'skills', 'stats', 'characters'];
 
-  function computeTeamDpsSnapshot(members, mode, targetNum) {
-    const list = Array.isArray(members) ? members.filter(Boolean) : [];
-    if (!list.length) return { modeDps: 0, wbDps: 0 };
-    const wbEval = scoreQuartet(list, 'wb', targetNum);
-    const wbDps = Math.max(0, num(wbEval.score, 0));
-    if (mode === 'wb') {
-      return { modeDps: Math.round(wbDps), wbDps: Math.round(wbDps) };
-    }
-    const hasSupport = list.some((h) => h.role === 'support');
-    const dpsCount = list.filter((h) => h.role === 'dps').length;
-    let sumBurst = 0;
-    for (let i = 0; i < list.length; i++) {
-      sumBurst += Math.max(0, num(list[i].burst, 0));
-    }
-    const synergyMul = (hasSupport ? 1.18 : 1.0) * (dpsCount >= 1 ? 1.12 : 0.95);
-    const depthMul = mode === 'abismo'
-      ? Math.max(0.45, 1 - Math.max(0, targetNum - 1) * BALANCE_CONFIG.modes.abismo.depthPenaltyPerLevel)
-      : 1.0;
-    return {
-      modeDps: Math.round(sumBurst * synergyMul * depthMul),
-      wbDps: Math.round(wbDps),
-    };
+  function computeTeamDpsSnapshot(members, mode, targetNum, perHeroBonusPctMap) {
+    const evalRes = evaluateFormationMetrics(members, mode, targetNum, perHeroBonusPctMap);
+    return { modeDps: evalRes.teamModeDps, wbDps: evalRes.teamWbDps, evalRes };
   }
 
   function computeGapSnapshot(mode, targetNum, scoreValue, wipeRiskPct) {
@@ -2617,27 +2895,38 @@
     const o = opts || {};
     const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
     const target = String(o.target !== undefined ? o.target : getTarget());
-    const targetNum = Math.max(1, num(target, 1));
+    const targetNum = Math.max(1, Math.min(50, Math.round(num(target, 1))));
     const minRefine = getMinRefineProtect();
     const hystPct = Math.max(0, num(getEffectiveBalanceConfig().hysteresis.minDeltaThreshold, 0.025)) * 100;
 
-    const equipPlan = analyzeEquipOptimizations(save);
+    // 1) Simulate full roster FIRST so gear/gems/cards/skills/stats evaluate the best 4-hero formation!
     const quartetSim = simulateQuartets(save, { mode, target, force: !!o.force });
-    const invMap = INVENTORY_INDEX.map;
+    const invMap = flushInventoryIndexSync(save);
     const equippedUids = collectEquippedUids(save);
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const currentMap = extractSaveMeta(save).currentMap;
+    const locks = getRoleLocks();
 
-    const beforeScore = quartetSim.top[0] ? quartetSim.fromTo.fromMetric : `${fmtInt(equipPlan.baseline.netPerHour)}/h`;
-    const beforeWipe = quartetSim.top[0] ? num(quartetSim.top[0].wipeRiskPct, 0) : 0;
-    const beforeNumericScore = quartetSim.top[0]
-      ? Math.max(0, quartetSim.top[0].score - quartetSim.fromTo.scoreDelta)
-      : equipPlan.baseline.netPerHour;
+    const currentParty = Array.isArray(quartetSim.currentParty) && quartetSim.currentParty.length
+      ? quartetSim.currentParty
+      : resolveCurrentActiveParty(save, quartetSim.roster || []);
+    const bestMembers = (quartetSim.top && quartetSim.top[0] && Array.isArray(quartetSim.top[0].members))
+      ? quartetSim.top[0].members
+      : currentParty;
+
+    const candidateIndices = bestMembers.map((m) => m.heroIndex);
+    const equipPlan = analyzeEquipOptimizations(save, { heroIndices: candidateIndices });
+    STATE.lastPlan = equipPlan;
+
+    const evalBeforeRes = evaluateFormationMetrics(currentParty, mode, targetNum, null);
+    const beforeScore = evalBeforeRes.metricLabel || `${fmtInt(equipPlan.baseline.netPerHour)}/h`;
+    const beforeWipe = evalBeforeRes.wipeRiskPct || 0;
+    const beforeNumericScore = mode === 'covil' ? equipPlan.baseline.netPerHour : evalBeforeRes.score;
     const gapBefore = computeGapSnapshot(mode, targetNum, beforeNumericScore, beforeWipe);
 
     const items = [];
 
-    // 1) Equip (10 slots + acc1/acc2 pair)
+    // 2) Equip (10 slots + acc1/acc2 pair) on ALL candidate heroes
     for (let i = 0; i < equipPlan.candidates.length; i++) {
       const c = equipPlan.candidates[i];
       const gd = formatGapDelta(c.netGainDeltaPct, gapBefore, mode);
@@ -2653,40 +2942,69 @@
       }));
     }
 
-    // Collect free gems & cards from save.gems / save.cards / INVENTORY_INDEX
+    // Collect free gems & cards from save.gems, save.cards, save.inventory.{gems,cards}, AND INVENTORY_INDEX
     const freeGems = [];
     const freeCards = [];
-    if (Array.isArray(save && save.gems)) {
-      save.gems.forEach((g, idx) => {
-        if (!g || typeof g !== 'object') return;
-        const safety = classifyItemSafety(g, minRefine);
-        if (!safety.eligible || g.equipped === true) return;
-        freeGems.push({ uid: String(g.uid || `gem_${idx}`), item: g, tier: num(g.tier || g.level, 1) });
-      });
-    }
-    if (Array.isArray(save && save.cards)) {
-      save.cards.forEach((cd, idx) => {
-        if (!cd || typeof cd !== 'object') return;
-        const safety = classifyItemSafety(cd, minRefine);
-        if (!safety.eligible || cd.equipped === true) return;
-        freeCards.push({ uid: String(cd.uid || `card_${idx}`), item: cd });
-      });
+    const seenGemUids = new Set();
+    const seenCardUids = new Set();
+    const pushFreeGem = (uid, item) => {
+      if (!item || typeof item !== 'object' || seenGemUids.has(uid)) return;
+      if (item.equipped === true || equippedUids.has(uid)) return;
+      if (!classifyItemSafety(item, minRefine).eligible) return;
+      seenGemUids.add(uid);
+      freeGems.push({ uid, item, tier: Math.max(1, num(item.tier || item.level || item.rank, 1)) });
+    };
+    const pushFreeCard = (uid, item) => {
+      if (!item || typeof item !== 'object' || seenCardUids.has(uid)) return;
+      if (item.equipped === true || equippedUids.has(uid)) return;
+      if (!classifyItemSafety(item, minRefine).eligible) return;
+      seenCardUids.add(uid);
+      freeCards.push({ uid, item });
+    };
+
+    const scanColl = (coll, fn, prefix) => {
+      if (Array.isArray(coll)) {
+        coll.forEach((x, idx) => {
+          if (x && typeof x === 'object') fn(String(x.uid || x.id || `${prefix}${idx}`), x);
+        });
+      } else if (isPlainObject(coll)) {
+        Object.keys(coll).forEach((k) => {
+          const x = coll[k];
+          if (x && typeof x === 'object') fn(String(x.uid || x.id || `${prefix}${k}`), x);
+        });
+      }
+    };
+
+    scanColl(save && save.gems, pushFreeGem, 'gem_');
+    scanColl(save && save.cards, pushFreeCard, 'card_');
+    if (save && isPlainObject(save.inventory)) {
+      scanColl(save.inventory.gems, pushFreeGem, 'inv_gem_');
+      scanColl(save.inventory.cards, pushFreeCard, 'inv_card_');
     }
     invMap.forEach((meta, uid) => {
       if (equippedUids.has(uid)) return;
-      if (!classifyItemSafety(meta.item, minRefine).eligible) return;
-      const t = String(meta.item.type || meta.item.kind || meta.item.category || '').toLowerCase();
-      if (t === 'gem' || t === 'gema') freeGems.push({ uid, item: meta.item, tier: num(meta.item.tier || meta.item.level, 1) });
-      if (t === 'card' || t === 'carta') freeCards.push({ uid, item: meta.item });
+      const t = String(meta.item.type || meta.item.kind || meta.item.category || meta.item.subType || '').toLowerCase();
+      const nm = String(meta.item.name || '').toLowerCase();
+      if (/(gem|gema|rune|runa|jewel|orb|stone)/.test(t) || /(gem|gema|rune|runa|jewel|orb)/.test(nm)) {
+        pushFreeGem(uid, meta.item);
+      }
+      if (/(card|carta)/.test(t) || /\b(card|carta)\b/.test(nm)) {
+        pushFreeCard(uid, meta.item);
+      }
     });
 
-    // 2) Gems & 3) Cards (socket, swap, or remove off-role per equip slot)
-    for (let h = 0; h < Math.min(heroes.length, PARTY_SIZE); h++) {
+    // 3) Gems, Cards, Skills & Attributes on ALL heroes in the Best Candidate Formation
+    for (let bi = 0; bi < bestMembers.length; bi++) {
+      const cand = bestMembers[bi];
+      const h = cand.heroIndex;
       const hero = heroes[h];
-      if (!isHeroCreated(hero)) continue;
+      if (!hero || !isHeroCreated(hero)) continue;
       const heroId = getHeroId(hero, h);
       const heroName = String(hero.name || hero.job || `Hero #${h + 1}`);
-      const role = resolveEffectiveHeroRole(hero, h);
+      const role = normalizeRole(resolveEffectiveHeroRole(hero, h));
+
+      let addedGemForHero = false;
+      let addedCardForHero = false;
 
       for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
         const slot = CANONICAL_EQUIP_SLOTS[s];
@@ -2694,18 +3012,23 @@
         if (!cur.item) continue;
         if (!classifyItemSafety(cur.item, minRefine).eligible) continue;
 
-        // Gems analysis
+        // Gems analysis (also handles partial v3 items without explicit gemSlots when free gems exist)
         const gemArr = Array.isArray(cur.item.gems) ? cur.item.gems : null;
-        const gemSlots = num(cur.item.gemSlots, gemArr ? gemArr.length : 0);
-        if (gemSlots > 0 || (gemArr && gemArr.length > 0)) {
+        const gemSlots = num(cur.item.gemSlots !== undefined ? cur.item.gemSlots : cur.item.sockets, gemArr ? gemArr.length : 0);
+        const canInferGemSocket = !addedGemForHero && gemSlots === 0 && !gemArr && freeGems.length > 0;
+        if (gemSlots > 0 || (gemArr && gemArr.length > 0) || canInferGemSocket) {
           const curGem = gemArr && gemArr[0] ? gemArr[0] : null;
           const curTier = curGem && typeof curGem === 'object' ? num(curGem.tier || curGem.level, 1) : (curGem ? 1 : 0);
           const bestGem = freeGems.slice().sort((a, b) => b.tier - a.tier)[0] || null;
           if (!curGem && bestGem) {
+            addedGemForHero = true;
             const gainPct = Math.max(hystPct, bestGem.tier * 1.4);
-            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
             const gd = formatGapDelta(gainPct, gapBefore, mode);
-            const conf = computeConfidence(bestGem.item.stats ? [] : ['gem.stats']);
+            const unmapped = [];
+            if (!bestGem.item.stats) unmapped.push('gem.stats');
+            if (canInferGemSocket) unmapped.push('item.gemSlots');
+            const conf = computeConfidence(unmapped);
             items.push({
               id: `gem:${h}:${slot}:add:${bestGem.uid}`,
               category: 'gems',
@@ -2737,8 +3060,9 @@
               autoEquip: false,
             });
           } else if (curGem && bestGem && bestGem.tier > curTier) {
+            addedGemForHero = true;
             const gainPct = Math.max(hystPct, (bestGem.tier - curTier) * 1.3);
-            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
             const gd = formatGapDelta(gainPct, gapBefore, mode);
             const conf = computeConfidence(['gem.swapCost']);
             items.push({
@@ -2774,19 +3098,24 @@
           }
         }
 
-        // Cards analysis
+        // Cards analysis (supports partial v3 items without explicit cardSlots when free cards exist)
         const cardArr = Array.isArray(cur.item.cards) ? cur.item.cards : null;
-        const cardSlots = num(cur.item.cardSlots, cardArr ? cardArr.length : 0);
-        if (cardSlots > 0 || (cardArr && cardArr.length > 0)) {
-          const emptyIdx = cardArr ? cardArr.findIndex((c) => !c) : (cardSlots > 0 ? 0 : -1);
+        const cardSlots = num(cur.item.cardSlots !== undefined ? cur.item.cardSlots : cur.item.slots, cardArr ? cardArr.length : 0);
+        const canInferCardSlot = !addedCardForHero && cardSlots === 0 && !cardArr && freeCards.length > 0;
+        if (cardSlots > 0 || (cardArr && cardArr.length > 0) || canInferCardSlot) {
+          const emptyIdx = cardArr ? cardArr.findIndex((c) => !c) : (cardSlots > 0 || canInferCardSlot ? 0 : -1);
           const bestCard = freeCards.slice().sort((a, b) =>
             scoreItemForHero(hero, h, b.item, slot, currentMap).score - scoreItemForHero(hero, h, a.item, slot, currentMap).score
           )[0] || null;
           if (emptyIdx >= 0 && bestCard) {
-            const gainPct = Math.max(hystPct, 2.2);
-            const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+            addedCardForHero = true;
+            const gainPct = Math.max(hystPct, 2.5);
+            const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
             const gd = formatGapDelta(gainPct, gapBefore, mode);
-            const conf = computeConfidence(bestCard.item.stats ? [] : ['card.stats']);
+            const unmapped = [];
+            if (!bestCard.item.stats) unmapped.push('card.stats');
+            if (canInferCardSlot) unmapped.push('item.cardSlots');
+            const conf = computeConfidence(unmapped);
             items.push({
               id: `card:${h}:${slot}:add:${bestCard.uid}`,
               category: 'cards',
@@ -2821,8 +3150,9 @@
             const curSc = scoreItemForHero(hero, h, cardArr[0], slot, currentMap).score;
             const nextSc = scoreItemForHero(hero, h, bestCard.item, slot, currentMap).score;
             if (nextSc > curSc * (1 + hystPct / 100)) {
+              addedCardForHero = true;
               const gainPct = Math.min(18, ((nextSc - curSc) / Math.max(1, curSc)) * 100 * 0.25);
-              const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+              const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
               const gd = formatGapDelta(gainPct, gapBefore, mode);
               const conf = computeConfidence(['card.removalCost']);
               items.push({
@@ -2860,15 +3190,25 @@
         }
       }
 
-      // 4) Skills (unspent points, rotation/branch aligned to mode + role)
-      const unspentSkillPts = num(hero.skillPoints || (hero.loadout && hero.loadout.unspentPoints), 0);
+      // 4) Skills (unspent points, rotation/branch aligned to strict role + active mode)
+      const unspentSkillPts = num(
+        hero.skillPoints !== undefined ? hero.skillPoints : (hero.unspentSkillPoints !== undefined ? hero.unspentSkillPoints : (hero.loadout && hero.loadout.unspentPoints)),
+        0
+      );
       const curBranch = (hero.loadout && hero.loadout.branch) ? String(hero.loadout.branch) : '';
-      const desiredBranch = role === 'tank' ? 'defense' : (role === 'support' ? 'support' : (mode === 'wb' ? 'burst' : 'farm'));
-      if (unspentSkillPts > 0 || (curBranch && curBranch.toLowerCase() !== desiredBranch)) {
-        const gainPct = unspentSkillPts > 0 ? Math.min(12, unspentSkillPts * 1.1) : 2.6;
-        const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+      const desiredBranch = role === 'tank'
+        ? 'defense'
+        : (role === 'support' ? 'support' : (mode === 'wb' ? 'burst' : (mode === 'covil' ? 'farm' : 'sustained')));
+      const hasPartialLoadout = !!(hero.loadout || hero.skills);
+      if (unspentSkillPts > 0 || (curBranch && curBranch.toLowerCase() !== desiredBranch) || (hasPartialLoadout && !curBranch)) {
+        const gainPct = unspentSkillPts > 0 ? Math.min(12, Math.max(hystPct, unspentSkillPts * 1.1)) : Math.max(hystPct, 2.6);
+        const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
         const gd = formatGapDelta(gainPct, gapBefore, mode);
-        const conf = computeConfidence(hero.loadout ? ['skills.rotationOrder'] : ['hero.loadout']);
+        const unmapped = [];
+        if (!curBranch) unmapped.push('loadout.branch');
+        if (!hero.loadout) unmapped.push('hero.loadout');
+        else unmapped.push('skills.rotationOrder');
+        const conf = computeConfidence(unmapped);
         items.push({
           id: `skill:${h}:${desiredBranch}:${unspentSkillPts}`,
           category: 'skills',
@@ -2901,18 +3241,29 @@
         });
       }
 
-      // 5) Stats (unspent attribute points & cap/overcap hints)
+      // 5) Stats (unspent attribute points, cap/overcap, or role-attribute mismatch)
       const st = isPlainObject(hero.stats) ? hero.stats : {};
-      const freeStatPts = num(hero.statPoints || hero.attributePoints || st.unspent, 0);
+      const freeStatPts = num(
+        hero.statPoints !== undefined ? hero.statPoints : (hero.attributePoints !== undefined ? hero.attributePoints : (hero.freeStats !== undefined ? hero.freeStats : st.unspent)),
+        0
+      );
       const critOver = num(st.crit, 0) > BALANCE_CONFIG.caps.crit;
       const aspdOver = num(st.aspd, 0) > BALANCE_CONFIG.caps.aspd;
-      const targetStat = role === 'tank' ? 'VIT/DEF' : (role === 'support' ? 'INT/VIT' : 'STR/DEX');
-      if (freeStatPts > 0 || critOver || aspdOver) {
-        const gainPct = freeStatPts > 0 ? Math.min(10, freeStatPts * 0.15) : 2.5;
-        const deltaH = equipPlan.baseline.netPerHour * (gainPct / 100);
+      const fleeOver = num(st.flee, 0) > BALANCE_CONFIG.caps.flee;
+      const strVal = num(st.str, 0);
+      const intVal = num(st.int, 0);
+      const dexVal = num(st.dex, 0);
+      const vitVal = num(st.vit, 0);
+      const roleStatMismatch = (role === 'dps' && vitVal > Math.max(strVal, dexVal, intVal) * 1.15 && vitVal >= 40)
+        || (role === 'tank' && strVal > vitVal * 1.25 && strVal >= 40)
+        || (role === 'support' && strVal > Math.max(intVal, vitVal) * 1.25 && strVal >= 40);
+      const targetStat = role === 'tank' ? 'VIT/DEF' : (role === 'support' ? 'INT/VIT' : 'STR/DEX/INT');
+      if (freeStatPts > 0 || critOver || aspdOver || fleeOver || roleStatMismatch) {
+        const gainPct = freeStatPts > 0 ? Math.min(10, Math.max(hystPct, freeStatPts * 0.15)) : Math.max(hystPct, 2.5);
+        const deltaH = Math.max(100, equipPlan.baseline.netPerHour) * (gainPct / 100);
         const gd = formatGapDelta(gainPct, gapBefore, mode);
-        const conf = computeConfidence(isPlainObject(hero.stats) ? [] : ['hero.stats']);
-        const capHint = critOver ? 'CRIT>cap' : (aspdOver ? 'ASPD>cap' : `${freeStatPts} pts`);
+        const conf = computeConfidence(isPlainObject(hero.stats) ? (roleStatMismatch ? ['stats.respecCost'] : []) : ['hero.stats']);
+        const capHint = critOver ? 'CRIT>cap' : (aspdOver ? 'ASPD>cap' : (fleeOver ? 'FLEE>cap' : (roleStatMismatch ? L('desalinhado ao papel', 'off-role stats') : `${freeStatPts} pts`)));
         items.push({
           id: `stat:${h}:${targetStat}:${freeStatPts}`,
           category: 'stats',
@@ -2925,7 +3276,7 @@
           toUid: null,
           toLabel: `${L('Alocar em', 'Allocate to')} ${targetStat}`,
           costZeny: 0,
-          costSummary: freeStatPts > 0 ? `${freeStatPts} stat pts` : L('Revisar cap/overcap', 'Review cap/overcap'),
+          costSummary: freeStatPts > 0 ? `${freeStatPts} stat pts` : L('Revisar cap/alocacao', 'Review cap/allocation'),
           currentNetGainPerHour: equipPlan.baseline.netPerHour,
           projectedNetGainPerHour: equipPlan.baseline.netPerHour + deltaH,
           netGainDeltaPerHour: deltaH,
@@ -2946,22 +3297,24 @@
       }
     }
 
-    // 6) Characters (active 4-hero formation swap among created heroes)
-    if (quartetSim.fromTo && quartetSim.fromTo.scoreDelta > 0 &&
-        quartetSim.fromTo.fromNames.join('|') !== quartetSim.fromTo.toNames.join('|')) {
+    // 6) Characters (active 4-hero formation swap among ALL created classes in roster)
+    const curIdsSig = currentParty.map((m) => m.heroId).slice().sort().join('|');
+    const bestIdsSig = bestMembers.map((m) => m.heroId).slice().sort().join('|');
+    if (bestMembers.length > 0 && curIdsSig !== bestIdsSig && quartetSim.fromTo && quartetSim.fromTo.scoreDelta >= 0) {
       const gainPct = (quartetSim.fromTo.scoreDelta / Math.max(1, Math.abs(beforeNumericScore))) * 100;
       const gd = formatGapDelta(gainPct, gapBefore, mode);
       items.push({
-        id: `char:${mode}:${target}:${quartetSim.fromTo.toNames.join('+')}`,
+        id: `char:${mode}:${targetNum}:${bestMembers.map((m) => m.heroId).join('+')}`,
         category: 'characters',
         heroIndex: 0,
         heroId: 'party_4',
         heroName: L('Grupo (4 herois)', 'Party (4 heroes)'),
         slotKey: 'party4',
         fromUid: null,
-        fromLabel: quartetSim.fromTo.fromNames.join(', ') || '-',
+        fromLabel: currentParty.map((m) => `${m.name} [${m.role}]`).join(', ') || '-',
         toUid: null,
-        toLabel: quartetSim.fromTo.toNames.join(', ') || '-',
+        toPartyNames: bestMembers.map((m) => m.name),
+        toLabel: bestMembers.map((m) => `${m.name} [${m.role}]`).join(', ') || '-',
         costZeny: 0,
         costSummary: L('Troca de formacao (classes criadas)', 'Formation swap (created classes)'),
         currentNetGainPerHour: equipPlan.baseline.netPerHour,
@@ -2986,28 +3339,20 @@
     const totalDeltaH = items.reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPerHour, 0)), 0);
     const countsByCategory = { equip: 0, gems: 0, cards: 0, skills: 0, stats: 0, characters: 0 };
     const groupedByCategory = { equip: [], gems: [], cards: [], skills: [], stats: [], characters: [] };
+    const perHeroBonusPctMap = {};
     items.forEach((it) => {
       countsByCategory[it.category] = (countsByCategory[it.category] || 0) + 1;
       if (!groupedByCategory[it.category]) groupedByCategory[it.category] = [];
       groupedByCategory[it.category].push(it);
+      if (it.category !== 'characters' && it.heroId) {
+        perHeroBonusPctMap[it.heroId] = (perHeroBonusPctMap[it.heroId] || 0) + Math.max(0, num(it.netGainDeltaPct, 0));
+      }
     });
 
-    const locks = getRoleLocks();
-    const currentParty = (quartetSim.roster || []).filter((h) => h.created).slice(0, PARTY_SIZE);
-    const bestMembers = (quartetSim.top && quartetSim.top[0] && Array.isArray(quartetSim.top[0].members))
-      ? quartetSim.top[0].members
-      : currentParty;
-
-    const dpsBefore = computeTeamDpsSnapshot(currentParty, mode, targetNum);
-    const baseDpsAfter = computeTeamDpsSnapshot(bestMembers, mode, targetNum);
-    const itemGainPct = Math.min(
-      85,
-      items.filter((x) => x.category !== 'characters').reduce((acc, it) => acc + Math.max(0, num(it.netGainDeltaPct, 0)), 0)
-    );
-    const dpsAfter = {
-      modeDps: Math.round(baseDpsAfter.modeDps * (1 + itemGainPct / 100)),
-      wbDps: Math.round(baseDpsAfter.wbDps * (1 + itemGainPct / 100)),
-    };
+    // Mathematically consistent Before/After using the single evaluateFormationMetrics engine!
+    const afterEvalRes = evaluateFormationMetrics(bestMembers, mode, targetNum, perHeroBonusPctMap);
+    const dpsBefore = { modeDps: evalBeforeRes.teamModeDps, wbDps: evalBeforeRes.teamWbDps };
+    const dpsAfter = { modeDps: afterEvalRes.teamModeDps, wbDps: afterEvalRes.teamWbDps };
     const dpsDeltaAbs = dpsAfter.modeDps - dpsBefore.modeDps;
     const dpsDeltaPct = dpsBefore.modeDps > 0
       ? (dpsDeltaAbs / dpsBefore.modeDps) * 100
@@ -3024,23 +3369,44 @@
       it.estimatedDpsDelta = Math.round(dpsBefore.modeDps * (Math.max(0, num(it.netGainDeltaPct, 0)) / 100));
     }
 
-    // Build compact 4-slot proposed team roster (explicitly marking uncreated classes unavailable)
+    // Current active formation slots (strict 3-role taxonomy)
+    const currentTeamSlots = [];
+    for (let i = 0; i < currentParty.length && currentTeamSlots.length < PARTY_SIZE; i++) {
+      const m = currentParty[i];
+      const hb = evalBeforeRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0 };
+      currentTeamSlots.push({
+        slotNum: currentTeamSlots.length + 1,
+        created: true,
+        eligibleForImmediateSwap: true,
+        heroId: m.heroId,
+        name: m.name,
+        role: normalizeRole(m.role),
+        roleLocked: !!locks[m.heroId],
+        classId: m.classId || '',
+        dpsEst: hb.effectiveModeDps,
+        wbDpsEst: hb.effectiveWbDps,
+      });
+    }
+
+    // Proposed best formation slots (strict 3-role taxonomy, padded with uncreated classes marked unavailable)
     const proposedTeamSlots = [];
     for (let i = 0; i < bestMembers.length && proposedTeamSlots.length < PARTY_SIZE; i++) {
       const m = bestMembers[i];
+      const hb = afterEvalRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0 };
       proposedTeamSlots.push({
         slotNum: proposedTeamSlots.length + 1,
         created: true,
         eligibleForImmediateSwap: true,
         heroId: m.heroId,
         name: m.name,
-        role: m.role,
+        role: normalizeRole(m.role),
         roleLocked: !!locks[m.heroId],
         classId: m.classId || '',
-        dpsEst: Math.round(num(m.burst, 0)),
+        dpsEst: hb.effectiveModeDps,
+        wbDpsEst: hb.effectiveWbDps,
       });
     }
-    const uncreatedList = quartetSim.uncreatedClasses || [];
+    const uncreatedList = (quartetSim.uncreatedClasses || []).map((u) => Object.assign({}, u, { defaultRole: normalizeRole(u.defaultRole) }));
     for (let i = 0; i < uncreatedList.length && proposedTeamSlots.length < PARTY_SIZE; i++) {
       const u = uncreatedList[i];
       proposedTeamSlots.push({
@@ -3049,10 +3415,11 @@
         eligibleForImmediateSwap: false,
         heroId: '',
         name: u.name,
-        role: u.defaultRole || 'flex',
+        role: normalizeRole(u.defaultRole),
         roleLocked: false,
         classId: u.classId || '',
         dpsEst: 0,
+        wbDpsEst: 0,
       });
     }
 
@@ -3068,7 +3435,8 @@
 
     const report = {
       mode,
-      target,
+      target: String(targetNum),
+      targetCount: targetNum,
       preset: getPreset(),
       partySize: PARTY_SIZE,
       before: {
@@ -3078,7 +3446,7 @@
         milestoneGapLabel: gapBefore.label,
       },
       after: {
-        metricLabel: quartetSim.fromTo ? quartetSim.fromTo.toMetric : beforeScore,
+        metricLabel: afterEvalRes.metricLabel,
         netPerHour: equipPlan.baseline.netPerHour + totalDeltaH,
         totalDeltaPerHour: totalDeltaH,
         milestoneGapLabel: quartetSim.milestoneGap ? (getLang() === 'en' ? quartetSim.milestoneGap.gapTextEn : quartetSim.milestoneGap.gapTextPt) : '-',
@@ -3092,10 +3460,13 @@
         wbDeltaPct: wbDpsDeltaPct,
         wbMilestoneGap,
       },
+      mathBreakdown: {
+        before: evalBeforeRes.formulaBreakdown,
+        after: afterEvalRes.formulaBreakdown,
+      },
+      currentTeamSlots,
       proposedTeamSlots,
-      rosterCreatedCount: currentParty.length < (quartetSim.roster || []).filter((h) => h.created).length
-        ? (quartetSim.roster || []).filter((h) => h.created).length
-        : currentParty.length,
+      rosterCreatedCount: (quartetSim.roster || []).filter((h) => h.created).length,
       classCatalogCount: RAGNAIDLE_CLASSES.length,
       countsByCategory,
       groupedByCategory,
@@ -3830,6 +4201,31 @@
     const uncreatedCount = (sim.uncreatedClasses || []).length;
     const createdCount = Math.max(0, sim.classCatalogCount - uncreatedCount);
 
+    const curTeamInline = (sim.currentTeamSlots || []).map((sl) =>
+      `${esc(sl.name)} <span class="rio-badge">${esc(sl.role)}</span>`
+    ).join(' · ');
+
+    const mb = sim.mathBreakdown && sim.mathBreakdown.after;
+    const mathLineHtml = mb
+      ? `<div class="rio-sub" style="margin-bottom:5px;">${L(
+          `Formula: soma 4 herois (sinergia x${mb.synergyMul.toFixed(2)} · modo x${mb.modeBonusMul.toFixed(2)} · ${mb.targetCount} alvo(s)) = ${fmtInt(dps.after.modeDps)} DPS/s`,
+          `Formula: sum 4 heroes (synergy x${mb.synergyMul.toFixed(2)} · mode x${mb.modeBonusMul.toFixed(2)} · ${mb.targetCount} target(s)) = ${fmtInt(dps.after.modeDps)} DPS/s`
+        )}</div>`
+      : '';
+
+    const targetNumUi = Math.max(1, Math.min(50, Math.round(num(target, 1))));
+    const targetTooltip = L(
+      'Quantidade de alvos simultaneos (ex.: 1 = Boss solo / WB, 3 = grupo elite, 5 = farm em area no Covil)',
+      'Simultaneous target count (e.g., 1 = solo Boss / WB, 3 = elite pack, 5 = AoE farm in Lair)'
+    );
+    const targetPresetChips = [
+      { val: '1', label: '1 (Boss)' },
+      { val: '3', label: '3' },
+      { val: '5', label: '5 (Farm)' },
+    ].map((tp) =>
+      `<button class="rio-btn ${String(targetNumUi) === tp.val ? 'pri' : ''}" style="padding:2px 6px;font-size:10px;" data-act="target-preset" data-val="${tp.val}" title="${esc(targetTooltip)}">${tp.label}</button>`
+    ).join(' ');
+
     return `
       <div class="rio-hero-card">
         <div class="rio-row" style="margin-bottom:5px;">
@@ -3838,16 +4234,19 @@
         </div>
         <div class="rio-mode-pills">${modePillsHtml}</div>
         <div class="rio-row" style="margin-bottom:5px;">
-          <div style="display:flex;align-items:center;gap:5px;">
-            <span class="rio-sub">${L('Alvo:', 'Target:')}</span>
-            <input class="rio-input" style="width:58px;" data-act="target" value="${esc(target)}" placeholder="${L('Alvo', 'Target')}" />
+          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" title="${esc(targetTooltip)}">
+            <span class="rio-sub">${L('Alvos (qtd.):', 'Targets (qty):')}</span>
+            <input class="rio-input" style="width:46px;" type="number" min="1" max="50" data-act="target" value="${esc(String(targetNumUi))}" title="${esc(targetTooltip)}" />
+            ${targetPresetChips}
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;">
             <select class="rio-select" data-act="preset">
               <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Balanceado', 'Balanced')}</option>
               <option value="dps" ${preset === 'dps' ? 'selected' : ''}>DPS</option>
               <option value="farm" ${preset === 'farm' ? 'selected' : ''}>Farm</option>
             </select>
+            <button class="rio-btn" data-act="refresh">${L('Recalcular', 'Recalculate')}</button>
           </div>
-          <button class="rio-btn" data-act="refresh">${L('Recalcular', 'Recalculate')}</button>
         </div>
         <div class="rio-dps-grid">
           <div class="rio-dps-box">
@@ -3861,18 +4260,21 @@
             <div class="rio-delta" style="font-size:10px;">${fmtSigned(dps.deltaAbs, 0)} DPS/s (${fmtSigned(dps.deltaPct, 1)}%)</div>
           </div>
         </div>
+        ${mathLineHtml}
         <div class="rio-wb-strip">
           <div class="rio-row">
-            <strong>${L('WB / Boss de Cla:', 'WB / Guild Boss:')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
+            <strong>${L('WB / Boss de Cla (1 alvo):', 'WB / Guild Boss (1 target):')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
             <span class="rio-delta">${fmtSigned(dps.wbDeltaAbs, 0)} (${fmtSigned(dps.wbDeltaPct, 1)}%)</span>
           </div>
           <div class="rio-sub" style="margin-top:2px;color:#ffe7ad;">${esc(wbGapText)}</div>
         </div>
         <div class="rio-sub" style="margin-bottom:3px;">${L(`Marco (${modeLabels[mode]}):`, `Milestone (${modeLabels[mode]}):`)} ${esc(sim.after.milestoneGapLabel)}</div>
+        <div class="rio-sub" style="margin-bottom:3px;"><strong>${L('Formacao Atual:', 'Current Party:')}</strong> ${curTeamInline || '-'}</div>
+        <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Melhor Formacao Candidata (4 herois):', 'Best Candidate Formation (4 heroes):')}</strong></div>
         <div class="rio-team-grid">${teamSlotsHtml}</div>
         <div class="rio-sub" style="margin-bottom:6px;">${L(`Classes criadas: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} indisponivel(is) p/ swap imediato)`, `Created classes: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} unavailable for immediate swap)`)}</div>
         <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
-          ${L(`Aprovar e Trocar Time Completo (${pkgCount})`, `Approve & Swap Full Team (${pkgCount})`)}
+          ${L(`Aprovar e Trocar Time Completo (${pkgCount} acoes)`, `Approve & Swap Full Team (${pkgCount} actions)`)}
         </button>
         <div class="rio-sub" style="margin-top:4px;text-align:center;">
           ${L('Envia o pacote para a Fila de Aprovacao (sem mutacao automatica no load).', 'Sends the package to the Approval Queue (no automatic mutation on load).')}
@@ -3915,10 +4317,9 @@
         <span>${esc(h.name)} ${h.created ? '' : `<span class="rio-badge warn">${L('bloqueado', 'locked')}</span>`}</span>
         <select class="rio-select" data-act="role-lock" data-hero-id="${esc(h.heroId)}" ${h.created ? '' : 'disabled'}>
           <option value="" ${!locks[h.heroId] ? 'selected' : ''}>auto (${esc(h.role)})</option>
+          <option value="dps" ${locks[h.heroId] === 'dps' ? 'selected' : ''}>DPS</option>
           <option value="tank" ${locks[h.heroId] === 'tank' ? 'selected' : ''}>Tank</option>
           <option value="support" ${locks[h.heroId] === 'support' ? 'selected' : ''}>${L('Suporte', 'Support')}</option>
-          <option value="dps" ${locks[h.heroId] === 'dps' ? 'selected' : ''}>DPS</option>
-          <option value="flex" ${locks[h.heroId] === 'flex' ? 'selected' : ''}>Flex</option>
         </select>
       </div>
     `).join('');
@@ -4234,6 +4635,8 @@
           scheduleRender();
         } else if (act === 'mode-pill') {
           setMode(String(t.getAttribute('data-mode') || 'covil'));
+        } else if (act === 'target-preset') {
+          setTarget(String(t.getAttribute('data-val') || '1'));
         } else if (act === 'queue-full-team') {
           queueFullTeamSwapPackage();
         } else if (act === 'clear-exec-log') {

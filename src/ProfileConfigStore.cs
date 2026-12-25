@@ -46,8 +46,7 @@ namespace RagnaIdleDesktop
         {
             "tank",
             "support",
-            "dps",
-            "flex"
+            "dps"
         };
 
         public static string GetConfigFilePath(string profile)

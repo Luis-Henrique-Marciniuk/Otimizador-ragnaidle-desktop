@@ -24,11 +24,12 @@ Combina shell nativo **C# (.NET Framework 4.8 + Microsoft WebView2)** gerando **
 
 ## Card Hero "Melhor Time", Simulações Detalhadas (Antes → Depois) e Fila de Aprovação
 
+- **Taxonomia estrita de 3 papéis:** **`dps`**, **`tank`** e **`support`** (sem categoria `flex`). Respeita mapeamentos/overrides explícitos de classe e herói (`roleLocks`, ex.: Genetic/Bioquímico classificado como `dps`), preservando `partySize = 4` e o catálogo de 16 classes do RagnaIdle.
 - **Card Hero "Melhor Time" + Simulador de Dano (no topo da aba Otimizar):**
-  - Seletor rápido dos 4 modos obrigatórios (**Torre**, **WB / Boss de Clã**, **Covil**, **Abismo**).
-  - Comparativo explícito de dano estimado **Atual (Antes)** vs. **Proposto (Depois)** em **DPS/s** (delta absoluto e percentual) + gap para o próximo marco (`milestoneGap`), com destaque dedicado para **WB / Boss de Clã**.
-  - Grade compacta dos **4 heróis propostos** (entre as 16 classes do RagnaIdle), respeitando `roleLocks` por `hero.id` e marcando classes ainda não criadas como indisponíveis para troca imediata.
-  - Botão principal **"Aprovar e Trocar Time Completo"**: agrupa o pacote de troca do time (formação de 4 + slots/loadout) na **Fila de Aprovação** e exige confirmação explícita do usuário antes de executar.
+  - Seletor rápido dos 4 modos obrigatórios (**Torre**, **WB / Boss de Clã**, **Covil**, **Abismo**) e campo autoexplicativo **Alvos (qtd.)** com tooltip e presets rápidos (**`1 (Boss)`**, **`3`**, **`5 (Farm)`**).
+  - Comparativo matematicamente consistente de dano estimado **Atual (Antes)** vs. **Proposto (Depois)** em **DPS/s** (delta absoluto, `%` e fórmula explícita `soma 4 heróis × sinergia × bônus de modo`), com faixa destacada para **WB / Boss de Clã (1 alvo)** e `milestoneGap`.
+  - **Formação Atual vs. Melhor Formação Candidata:** avalia todas as classes criadas no save v3 (não apenas os 4 ativos), respeita `roleLocks` por `hero.id` e marca classes ainda não criadas como indisponíveis para troca imediata.
+  - Botão principal **"Aprovar e Trocar Time Completo (N ações)"**: reflete o total real de ações (troca de quarteto + equipamentos/gemas/cartas/skills/atributos) e envia para a **Fila de Aprovação** com confirmação explícita.
 - **Resumo expansível por categoria (6 domínios, Antes → Depois):**
   - **Equipamentos** (10 slots `rightHand`..`acc2` + par `acc1`/`acc2`, refino/ascension)
   - **Gemas** (encaixe, remoção, troca, tier/nível)
