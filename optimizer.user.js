@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.6
+// @version      1.0.7
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.6';
+  const VERSION = '1.0.7';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -58,6 +58,7 @@
     guildBossOverridePrefix: 'rio.guildBossOverride::',
     lastExecLogPrefix: 'rio.lastExecLog::',
     saveBackupPrefix: 'rio.lastSaveBackup::',
+    pendingReloadVerifyPrefix: 'rio.pendingReloadVerify::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
 
@@ -1911,16 +1912,35 @@
         }
       }
       if (!pickedIndices.length) return { executed: false, reason: 'party_heroes_not_found' };
-      if (Array.isArray(saveClone.party) && saveClone.party.length > 0 && typeof saveClone.party[0] === 'number') {
-        saveClone.party = pickedIndices;
+      const existingParty = Array.isArray(saveClone.party) ? saveClone.party : [];
+      const firstRef = existingParty.length > 0 ? existingParty[0] : null;
+      let formattedParty;
+      if (typeof firstRef === 'number') {
+        formattedParty = pickedIndices;
+      } else if (firstRef && typeof firstRef === 'object') {
+        formattedParty = pickedIds.map((id, pi) => ({ id, heroId: id, index: pickedIndices[pi] }));
       } else {
-        saveClone.party = pickedIds;
+        formattedParty = pickedIds;
+      }
+      saveClone.party = formattedParty;
+      const partyAliasKeys = ['activeParty', 'team', 'activeTeam', 'formation'];
+      for (let ak = 0; ak < partyAliasKeys.length; ak++) {
+        const key = partyAliasKeys[ak];
+        if (!Array.isArray(saveClone[key])) continue;
+        const aFirst = saveClone[key].length > 0 ? saveClone[key][0] : null;
+        if (typeof aFirst === 'number') saveClone[key] = pickedIndices.slice();
+        else if (aFirst && typeof aFirst === 'object') saveClone[key] = pickedIds.map((id, pi) => ({ id, heroId: id, index: pickedIndices[pi] }));
+        else saveClone[key] = pickedIds.slice();
+      }
+      if (typeof saveClone.leaderId === 'string' && pickedIds.length > 0 && pickedIds.indexOf(saveClone.leaderId) < 0) {
+        saveClone.leaderId = String(pickedIds[0]);
       }
       for (let hi = 0; hi < heroes.length; hi++) {
         if (!heroes[hi] || typeof heroes[hi] !== 'object') continue;
         const active = pickedIndices.indexOf(hi) >= 0;
         if (Object.prototype.hasOwnProperty.call(heroes[hi], 'inParty')) heroes[hi].inParty = active;
         if (Object.prototype.hasOwnProperty.call(heroes[hi], 'active')) heroes[hi].active = active;
+        if (Object.prototype.hasOwnProperty.call(heroes[hi], 'selected')) heroes[hi].selected = active;
       }
       return { executed: true, reason: 'save_v3_party_ok', channel: 'save_v3' };
     }
@@ -2232,12 +2252,148 @@
     return { clicked: false, label: '', selector: '' };
   }
 
+  const NATIVE_LS_SET = (typeof Storage === 'function' && Storage.prototype && typeof Storage.prototype.setItem === 'function')
+    ? Storage.prototype.setItem
+    : null;
+  const NATIVE_LS_GET = (typeof Storage === 'function' && Storage.prototype && typeof Storage.prototype.getItem === 'function')
+    ? Storage.prototype.getItem
+    : null;
+
+  function nativeLocalStorageSet(key, val) {
+    if (NATIVE_LS_SET) {
+      try { NATIVE_LS_SET.call(window.localStorage, key, val); return; } catch (_) { /* fall back */ }
+    }
+    window.localStorage.setItem(key, val);
+  }
+
+  function nativeLocalStorageGet(key) {
+    if (NATIVE_LS_GET) {
+      try { return NATIVE_LS_GET.call(window.localStorage, key); } catch (_) { /* fall back */ }
+    }
+    return window.localStorage.getItem(key);
+  }
+
+  function unwrapSaveContainer(val) {
+    if (!val || typeof val !== 'object') return null;
+    if (isSaveLikeObject(val)) return val;
+    if (val.current && typeof val.current === 'object') {
+      const fromRef = isSaveLikeObject(val.current) ? val.current : (val.current.save || val.current.state || val.current.game || val.current.data);
+      if (isSaveLikeObject(fromRef)) return fromRef;
+    }
+    if (isSaveLikeObject(val.save)) return val.save;
+    if (isSaveLikeObject(val.state)) return val.state;
+    if (isSaveLikeObject(val.game)) return val.game;
+    if (isSaveLikeObject(val.data)) return val.data;
+    return null;
+  }
+
+  function collectFiberProbeRoots() {
+    const out = [];
+    const seen = new Set();
+    const pushEl = (el) => {
+      if (!el || typeof el !== 'object' || el.id === ROOT_ID || seen.has(el)) return;
+      seen.add(el);
+      out.push(el);
+    };
+    try {
+      if (typeof document !== 'undefined') {
+        if (typeof document.querySelector === 'function') {
+          ['#root', '#app', '#game'].forEach((sel) => {
+            const el = document.querySelector(sel);
+            pushEl(el);
+            if (el && el.firstElementChild) pushEl(el.firstElementChild);
+          });
+        }
+        if (document.body && document.body.children) {
+          const kids = document.body.children;
+          const lim = Math.min(kids.length || 0, 12);
+          for (let i = 0; i < lim; i++) {
+            const k = kids[i];
+            pushEl(k);
+            if (k && k.firstElementChild) pushEl(k.firstElementChild);
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return out;
+  }
+
+  function maskStorageKeyName(key) {
+    const s = String(key || '');
+    if (s.startsWith(SAVE_PREFIX)) {
+      const uuid = s.slice(SAVE_PREFIX.length);
+      return `${SAVE_PREFIX}${uuid.length > 10 ? uuid.slice(0, 4) + '...' + uuid.slice(-4) : uuid}`;
+    }
+    return s;
+  }
+
+  function auditGameStorageKeys(activeSaveKey) {
+    const denyRe = /^(sb-|rio\.)|auth|token|cookie|session|jwt|secret/i;
+    const gameMatchRe = /idle-ragnarok|ragnaidle|save|party|deck/i;
+    const localKeys = [];
+    const sessionKeys = [];
+    let activeSummary = null;
+
+    try {
+      const len = window.localStorage.length;
+      for (let i = 0; i < len; i++) {
+        const k = window.localStorage.key(i);
+        if (!k || denyRe.test(k)) continue;
+        if (gameMatchRe.test(k)) localKeys.push(maskStorageKeyName(k));
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (typeof window.sessionStorage === 'object' && window.sessionStorage) {
+        const slen = window.sessionStorage.length;
+        for (let i = 0; i < slen; i++) {
+          const k = window.sessionStorage.key(i);
+          if (!k || denyRe.test(k)) continue;
+          if (gameMatchRe.test(k)) sessionKeys.push(maskStorageKeyName(k));
+        }
+      }
+    } catch (_) { /* ignore */ }
+    if (activeSaveKey) {
+      try {
+        const raw = nativeLocalStorageGet(activeSaveKey);
+        if (raw) {
+          const p = JSON.parse(raw);
+          activeSummary = {
+            saveKeyMasked: maskStorageKeyName(activeSaveKey),
+            rawLength: raw.length,
+            saveSeq: p.saveSeq !== undefined ? p.saveSeq : null,
+            worldEpoch: p.worldEpoch !== undefined ? String(p.worldEpoch) : null,
+            lastTick: p.lastTick !== undefined ? p.lastTick : null,
+            leaderId: p.leaderId !== undefined ? String(p.leaderId) : null,
+            party: Array.isArray(p.party) ? p.party.slice(0, PARTY_SIZE) : [],
+          };
+        }
+      } catch (_) { /* ignore */ }
+    }
+    const audit = {
+      auditedAt: new Date().toISOString(),
+      localGameKeys: localKeys.slice(0, 24),
+      sessionGameKeys: sessionKeys.slice(0, 16),
+      indexedDbNames: (STATE.lastStorageAudit && Array.isArray(STATE.lastStorageAudit.indexedDbNames))
+        ? STATE.lastStorageAudit.indexedDbNames
+        : [],
+      activeSummary,
+    };
+    STATE.lastStorageAudit = audit;
+    try {
+      if (typeof indexedDB !== 'undefined' && indexedDB && typeof indexedDB.databases === 'function') {
+        indexedDB.databases().then((dbs) => {
+          if (STATE.disposed || !Array.isArray(dbs)) return;
+          const names = dbs.map((d) => d && d.name ? String(d.name) : '').filter((n) => n && !denyRe.test(n)).slice(0, 16);
+          if (STATE.lastStorageAudit) STATE.lastStorageAudit.indexedDbNames = names;
+        }).catch(() => {});
+      }
+    } catch (_) { /* ignore */ }
+    return audit;
+  }
+
   function readLiveHostStateProbe(targetSeq, targetParty) {
     const checkCandidate = (obj, source) => {
-      if (!obj || typeof obj !== 'object') return null;
-      const saveObj = isSaveLikeObject(obj)
-        ? obj
-        : (isSaveLikeObject(obj.save) ? obj.save : (isSaveLikeObject(obj.game) ? obj.game : (isSaveLikeObject(obj.data) ? obj.data : null)));
+      const saveObj = unwrapSaveContainer(obj);
       if (!saveObj) return null;
       const liveSeq = saveObj.saveSeq !== undefined && Number.isFinite(Number(saveObj.saveSeq))
         ? Number(saveObj.saveSeq)
@@ -2284,37 +2440,34 @@
     } catch (_) { /* ignore */ }
 
     try {
-      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-        const roots = ['#root', '#app', '#game'];
-        for (let r = 0; r < roots.length; r++) {
-          const el = document.querySelector(roots[r]);
-          if (!el || el.id === ROOT_ID) continue;
-          const keys = Object.keys(el);
-          const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
-          if (!fiberKey) continue;
-          const queue = [el[fiberKey]];
-          let visited = 0;
-          while (queue.length > 0 && visited < 160) {
-            const node = queue.shift();
-            if (!node || typeof node !== 'object') continue;
-            visited++;
-            if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
-            let ms = node.memoizedState;
-            let chainGuard = 0;
-            while (ms && typeof ms === 'object' && chainGuard < 16) {
-              chainGuard++;
-              const checked = checkCandidate(ms.memoizedState || ms.value || ms, 'react_fiber');
-              if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
-              ms = ms.next;
-            }
-            const pp = node.pendingProps || node.memoizedProps;
-            if (pp && typeof pp === 'object') {
-              const checked = checkCandidate(pp.save || pp.gameState || pp.state || pp.value, 'react_fiber');
-              if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
-            }
-            if (node.child) queue.push(node.child);
-            if (node.sibling) queue.push(node.sibling);
+      const roots = collectFiberProbeRoots();
+      for (let r = 0; r < roots.length; r++) {
+        const el = roots[r];
+        const keys = Object.keys(el);
+        const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
+        if (!fiberKey) continue;
+        const queue = [el[fiberKey]];
+        let visited = 0;
+        while (queue.length > 0 && visited < 400) {
+          const node = queue.shift();
+          if (!node || typeof node !== 'object') continue;
+          visited++;
+          if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
+          let ms = node.memoizedState;
+          let chainGuard = 0;
+          while (ms && typeof ms === 'object' && chainGuard < 20) {
+            chainGuard++;
+            const checked = checkCandidate(ms.memoizedState, 'react_fiber');
+            if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+            ms = ms.next;
           }
+          const pp = node.pendingProps || node.memoizedProps;
+          if (pp && typeof pp === 'object') {
+            const checked = checkCandidate(pp.value || pp.save || pp.gameState || pp.state, 'react_fiber');
+            if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+          }
+          if (node.child) queue.push(node.child);
+          if (node.sibling) queue.push(node.sibling);
         }
       }
     } catch (_) { /* ignore */ }
@@ -2463,64 +2616,66 @@
       }
     } catch (_) { /* ignore */ }
 
-    // 3. Bounded React Fiber probe (<= 160 nodes, excluding #rio-root)
+    // 3. Bounded React Fiber probe (<= 400 nodes across #root/#app/#game/body children, excluding #rio-root)
     try {
-      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-        const roots = ['#root', '#app', '#game'];
-        for (let r = 0; r < roots.length; r++) {
-          const el = document.querySelector(roots[r]);
-          if (!el || el.id === ROOT_ID) continue;
-          const keys = Object.keys(el);
-          const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
-          if (!fiberKey) continue;
-          const queue = [el[fiberKey]];
-          let visited = 0;
-          let patchedFiber = false;
-          while (queue.length > 0 && visited < 160) {
-            const node = queue.shift();
-            if (!node || typeof node !== 'object') continue;
-            visited++;
-            if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
-            let ms = node.memoizedState;
-            let chainGuard = 0;
-            while (ms && typeof ms === 'object' && chainGuard < 16) {
-              chainGuard++;
-              const val = ms.memoizedState;
-              if (isSaveLikeObject(val)) {
-                if (applyMutatedSaveFields(val, mutatedSave)) {
-                  attemptedHook = true;
-                  patchedFiber = true;
-                  if (!primaryChannel) primaryChannel = 'react_fiber';
-                  pushHook('react_fiber', 'react_fiber', true, `patched_at_node_${visited}`);
-                }
-                if (ms.queue && typeof ms.queue.dispatch === 'function') {
-                  try { ms.queue.dispatch(mutatedSave); } catch (_) { /* ignore */ }
-                }
+      const roots = collectFiberProbeRoots();
+      for (let r = 0; r < roots.length; r++) {
+        const el = roots[r];
+        const keys = Object.keys(el);
+        const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
+        if (!fiberKey) continue;
+        const queue = [el[fiberKey]];
+        let visited = 0;
+        let patchedFiber = false;
+        while (queue.length > 0 && visited < 400) {
+          const node = queue.shift();
+          if (!node || typeof node !== 'object') continue;
+          visited++;
+          if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
+          let ms = node.memoizedState;
+          let chainGuard = 0;
+          while (ms && typeof ms === 'object' && chainGuard < 20) {
+            chainGuard++;
+            const val = unwrapSaveContainer(ms.memoizedState);
+            if (val) {
+              if (applyMutatedSaveFields(val, mutatedSave)) {
+                attemptedHook = true;
+                patchedFiber = true;
+                if (!primaryChannel) primaryChannel = 'react_fiber';
+                pushHook('react_fiber', 'react_fiber', true, `patched_at_node_${visited}`);
               }
-              ms = ms.next;
-            }
-            if (!patchedFiber && node.stateNode && node.stateNode !== el && node.stateNode.id !== ROOT_ID) {
-              if (typeof node.stateNode.setState === 'function' && isSaveLikeObject(node.stateNode.state)) {
+              if (ms.queue && typeof ms.queue.dispatch === 'function') {
+                // Pass a fresh shallow clone so React Object.is inequality forces a live re-render
                 try {
-                  node.stateNode.setState((prev) => (Object.assign({}, prev, mutatedSave)));
-                  attemptedHook = true;
-                  patchedFiber = true;
-                  if (!primaryChannel) primaryChannel = 'react_fiber';
-                  pushHook('react_fiber:class_setState', 'react_fiber', true, `setState_node_${visited}`);
+                  const nextRef = Object.assign({}, val, mutatedSave);
+                  ms.queue.dispatch(nextRef);
+                  pushHook('react_fiber:dispatch', 'react_fiber', true, `fresh_ref_node_${visited}`);
                 } catch (_) { /* ignore */ }
               }
             }
-            if (patchedFiber) {
-              if (node.stateNode && node.stateNode !== el && node.stateNode.id !== ROOT_ID && typeof node.stateNode.forceUpdate === 'function') {
-                try { node.stateNode.forceUpdate(); } catch (_) { /* ignore */ }
-              }
-              break;
-            }
-            if (node.child) queue.push(node.child);
-            if (node.sibling) queue.push(node.sibling);
+            ms = ms.next;
           }
-          if (patchedFiber) break;
+          if (!patchedFiber && node.stateNode && node.stateNode !== el && node.stateNode.id !== ROOT_ID) {
+            if (typeof node.stateNode.setState === 'function' && isSaveLikeObject(node.stateNode.state)) {
+              try {
+                node.stateNode.setState((prev) => (Object.assign({}, prev, mutatedSave)));
+                attemptedHook = true;
+                patchedFiber = true;
+                if (!primaryChannel) primaryChannel = 'react_fiber';
+                pushHook('react_fiber:class_setState', 'react_fiber', true, `setState_node_${visited}`);
+              } catch (_) { /* ignore */ }
+            }
+          }
+          if (patchedFiber) {
+            if (node.stateNode && node.stateNode !== el && node.stateNode.id !== ROOT_ID && typeof node.stateNode.forceUpdate === 'function') {
+              try { node.stateNode.forceUpdate(); } catch (_) { /* ignore */ }
+            }
+            break;
+          }
+          if (node.child) queue.push(node.child);
+          if (node.sibling) queue.push(node.sibling);
         }
+        if (patchedFiber) break;
       }
     } catch (_) { /* ignore */ }
 
@@ -2627,26 +2782,265 @@
     return result;
   }
 
+  function getPendingReloadVerifyKey() {
+    return `${STORAGE_KEYS.pendingReloadVerifyPrefix}${getProfileId()}`;
+  }
+
+  function partyListSummary(party) {
+    if (!Array.isArray(party)) return [];
+    return party.slice(0, PARTY_SIZE).map((ref) => {
+      if (ref && typeof ref === 'object') return String(ref.id !== undefined ? ref.id : (ref.heroId !== undefined ? ref.heroId : JSON.stringify(ref)));
+      return String(ref);
+    });
+  }
+
+  function verifyCommittedSaveReadback(payload) {
+    const p = payload || STATE.lastCommittedPayload;
+    if (!p || !p.saveKey) {
+      return { ok: false, reverted: false, reason: 'no_committed_payload' };
+    }
+    try {
+      const raw = nativeLocalStorageGet(p.saveKey);
+      if (!raw) {
+        return {
+          ok: false,
+          reverted: true,
+          reason: 'save_key_missing_after_commit',
+          saveKeyMasked: maskStorageKeyName(p.saveKey),
+          expectedSaveSeq: p.expectedSaveSeq,
+          actualSaveSeq: null,
+          prevParty: p.prevParty || [],
+          expectedParty: p.expectedParty || [],
+          actualParty: [],
+        };
+      }
+      const parsed = JSON.parse(raw);
+      const actualSaveSeq = parsed.saveSeq !== undefined && Number.isFinite(Number(parsed.saveSeq)) ? Number(parsed.saveSeq) : null;
+      const actualParty = partyListSummary(parsed.party);
+      const expectedParty = Array.isArray(p.expectedParty) ? p.expectedParty : [];
+      const partyMatches = expectedParty.length === 0 || (
+        actualParty.length === expectedParty.length && actualParty.every((v, idx) => String(v) === String(expectedParty[idx]))
+      );
+      const seqOk = p.expectedSaveSeq === null || actualSaveSeq === null || actualSaveSeq >= Number(p.expectedSaveSeq);
+      const reverted = !partyMatches || !seqOk;
+      return {
+        ok: !reverted,
+        reverted,
+        reason: !partyMatches ? 'party_reverted' : (!seqOk ? 'saveSeq_reverted' : 'readback_ok'),
+        saveKeyMasked: maskStorageKeyName(p.saveKey),
+        expectedSaveSeq: p.expectedSaveSeq,
+        actualSaveSeq,
+        prevSaveSeq: p.prevSaveSeq !== undefined ? p.prevSaveSeq : null,
+        prevParty: p.prevParty || [],
+        expectedParty,
+        actualParty,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch (_) {
+      return { ok: false, reverted: true, reason: 'readback_parse_error', saveKeyMasked: maskStorageKeyName(p.saveKey) };
+    }
+  }
+
+  function markExecutionLogHostReverted(readbackInfo, reasonCode) {
+    const log = STATE.lastExecutionLog;
+    if (!log) return null;
+    if (log.liveSyncStatus === 'REVERTIDO_PELO_HOST' && log.hostReverted === true) return log;
+    const prevOk = num(log.okCount, 0);
+    const rb = readbackInfo || {};
+    const detailPt = `Host reverteu ${rb.saveKeyMasked || 'save v3'} (${rb.reason || reasonCode}): esperado party=[${(rb.expectedParty || []).join(',')}] seq>=${rb.expectedSaveSeq}, lido party=[${(rb.actualParty || []).join(',')}] seq=${rb.actualSaveSeq}.`;
+    const detailEn = `Host reverted ${rb.saveKeyMasked || 'save v3'} (${rb.reason || reasonCode}): expected party=[${(rb.expectedParty || []).join(',')}] seq>=${rb.expectedSaveSeq}, read party=[${(rb.actualParty || []).join(',')}] seq=${rb.actualSaveSeq}.`;
+    log.liveSyncStatus = 'REVERTIDO_PELO_HOST';
+    log.liveSyncOk = false;
+    log.hostReverted = true;
+    log.needsReload = true;
+    log.revertedCount = num(log.revertedCount, 0) + prevOk;
+    log.okCount = 0;
+    log.failedCount = num(log.failedCount, 0) + prevOk;
+    log.liveSyncDetailPt = detailPt;
+    log.liveSyncDetailEn = detailEn;
+    log.readbackEvidence = Object.assign({ reasonCode: reasonCode || 'host_overwrote_storage' }, rb);
+    if (Array.isArray(log.steps)) {
+      log.steps.forEach((st) => {
+        if (st && (st.status === 'ok' || st.statusCode === 'APLICADO')) {
+          st.status = 'failed';
+          st.statusCode = 'REVERTIDO_PELO_HOST';
+          st.reasonCode = reasonCode || 'host_overwrote_storage';
+          st.detailPt = detailPt;
+          st.detailEn = detailEn;
+        }
+      });
+    }
+    STATE.needsGameReloadHint = true;
+    if (STATE.lastLiveSyncDiagnostics) {
+      STATE.lastLiveSyncDiagnostics.status = 'REVERTIDO_PELO_HOST';
+      STATE.lastLiveSyncDiagnostics.liveSyncOk = false;
+      STATE.lastLiveSyncDiagnostics.detailPt = detailPt;
+      STATE.lastLiveSyncDiagnostics.detailEn = detailEn;
+      STATE.lastLiveSyncDiagnostics.readbackEvidence = log.readbackEvidence;
+    }
+    recordExecutionLog(log);
+    pushHistory({ kind: 'host_revert', status: 'failed', detail: `${rb.saveKeyMasked || 'save_v3'}: ${rb.reason || reasonCode}` });
+    showToast(L('Atencao: o jogo reverteu o save escrito! Veja Log de Execucao.', 'Warning: game reverted the written save! See Execution Log.'), 'err');
+    scheduleRender();
+    return log;
+  }
+
+  let readbackTimers = [];
+  function clearReadbackTimers() {
+    while (readbackTimers.length) {
+      const tid = readbackTimers.pop();
+      ACTIVE_TIMEOUTS.delete(tid);
+      try { clearTimeout(tid); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function schedulePostCommitReadbackCheck(payload) {
+    clearReadbackTimers();
+    if (!payload || !payload.saveKey) return;
+    [350, 1200].forEach((ms) => {
+      const tid = setTimeout(() => {
+        ACTIVE_TIMEOUTS.delete(tid);
+        if (STATE.disposed) return;
+        const rb = verifyCommittedSaveReadback(payload);
+        if (rb && rb.reverted) {
+          markExecutionLogHostReverted(rb, 'host_overwrote_storage');
+        }
+      }, ms);
+      ACTIVE_TIMEOUTS.add(tid);
+      readbackTimers.push(tid);
+    });
+  }
+
+  function reloadGameWithCommittedSave() {
+    const payload = STATE.lastCommittedPayload;
+    if (payload && payload.saveKey && typeof payload.raw === 'string') {
+      try { nativeLocalStorageSet(payload.saveKey, payload.raw); } catch (_) { /* ignore */ }
+      try {
+        if (typeof window.sessionStorage === 'object' && window.sessionStorage) {
+          window.sessionStorage.setItem(getPendingReloadVerifyKey(), JSON.stringify({
+            saveKey: payload.saveKey,
+            expectedSaveSeq: payload.expectedSaveSeq,
+            expectedParty: payload.expectedParty,
+            prevParty: payload.prevParty,
+            prevSaveSeq: payload.prevSaveSeq,
+            committedAt: payload.committedAt,
+          }));
+        }
+      } catch (_) { /* ignore */ }
+      try {
+        // Block stale in-memory beforeunload auto-save from overwriting ONLY this saveKey during reload transition
+        const targetKey = payload.saveKey;
+        const origSetItem = window.localStorage.setItem;
+        window.localStorage.setItem = function guardedReloadSetItem(k, v) {
+          if (k === targetKey) {
+            return;
+          }
+          return origSetItem.call(window.localStorage, k, v);
+        };
+        const finalize = () => {
+          try { nativeLocalStorageSet(targetKey, payload.raw); } catch (_) { /* ignore */ }
+        };
+        if (typeof window.addEventListener === 'function') {
+          window.addEventListener('beforeunload', finalize, true);
+          window.addEventListener('pagehide', finalize, true);
+        }
+      } catch (_) { /* ignore */ }
+    }
+    STATE.needsGameReloadHint = false;
+    try { window.location.reload(); } catch (_) { /* ignore */ }
+    return { reloaded: true, guarded: Boolean(payload && payload.saveKey) };
+  }
+
+  function verifyPendingReloadReadback() {
+    let pending = null;
+    try {
+      if (typeof window.sessionStorage !== 'object' || !window.sessionStorage) return null;
+      const raw = window.sessionStorage.getItem(getPendingReloadVerifyKey());
+      if (!raw) return null;
+      window.sessionStorage.removeItem(getPendingReloadVerifyKey());
+      pending = JSON.parse(raw);
+    } catch (_) {
+      return null;
+    }
+    if (!pending || !pending.saveKey) return null;
+    const rb = verifyCommittedSaveReadback(pending);
+    if (rb.reverted) {
+      markExecutionLogHostReverted(rb, 'reverted_after_reload');
+      return { status: 'REVERTIDO_PELO_HOST', readback: rb };
+    }
+    const log = STATE.lastExecutionLog;
+    if (log) {
+      log.liveSyncStatus = 'RELOAD_PERSISTED_OK';
+      log.liveSyncOk = true;
+      log.hostReverted = false;
+      log.needsReload = false;
+      log.readbackEvidence = Object.assign({ reasonCode: 'reload_persisted_ok' }, rb);
+      log.liveSyncDetailPt = `Persistencia confirmada apos reload (${rb.saveKeyMasked}, saveSeq=${rb.actualSaveSeq}).`;
+      log.liveSyncDetailEn = `Persistence confirmed after reload (${rb.saveKeyMasked}, saveSeq=${rb.actualSaveSeq}).`;
+      recordExecutionLog(log);
+    }
+    STATE.needsGameReloadHint = false;
+    scheduleRender();
+    return { status: 'RELOAD_PERSISTED_OK', readback: rb };
+  }
+
   // Strictly isolated save v3 commit — ONLY called on explicit user action inside executeApprovalBatchAtomic.
   function commitApprovedSaveV3(saveKey, mutatedSave) {
     if (!saveKey || !String(saveKey).startsWith(SAVE_PREFIX) || String(saveKey).endsWith('::guest')) {
       return { ok: false, reason: 'invalid_save_key' };
     }
     try {
-      const prevRaw = window.localStorage.getItem(saveKey);
+      const prevRaw = nativeLocalStorageGet(saveKey);
+      let prevSaveSeq = null;
+      let prevParty = [];
       if (prevRaw) {
-        try { window.localStorage.setItem(getSaveBackupStorageKey(), prevRaw); } catch (_) { /* best-effort backup */ }
+        try { nativeLocalStorageSet(getSaveBackupStorageKey(), prevRaw); } catch (_) { /* best-effort backup */ }
+        try {
+          const prevObj = JSON.parse(prevRaw);
+          prevSaveSeq = prevObj.saveSeq !== undefined && Number.isFinite(Number(prevObj.saveSeq)) ? Number(prevObj.saveSeq) : null;
+          prevParty = partyListSummary(prevObj.party);
+        } catch (_) { /* ignore */ }
       }
+      const nowMs = Date.now();
       if (mutatedSave.saveSeq !== undefined && Number.isFinite(Number(mutatedSave.saveSeq))) {
         mutatedSave.saveSeq = Number(mutatedSave.saveSeq) + 1;
       } else {
-        mutatedSave.saveSeq = Date.now();
+        mutatedSave.saveSeq = nowMs;
       }
+      if (typeof mutatedSave.lastTick === 'number') {
+        mutatedSave.lastTick = Math.max(nowMs, mutatedSave.lastTick + 1);
+      }
+      if (Object.prototype.hasOwnProperty.call(mutatedSave, 'updatedAt')) {
+        mutatedSave.updatedAt = typeof mutatedSave.updatedAt === 'number' ? Math.max(nowMs, mutatedSave.updatedAt + 1) : new Date(nowMs).toISOString();
+      }
+      if (Object.prototype.hasOwnProperty.call(mutatedSave, 'savedAt')) {
+        mutatedSave.savedAt = typeof mutatedSave.savedAt === 'number' ? Math.max(nowMs, mutatedSave.savedAt + 1) : new Date(nowMs).toISOString();
+      }
+      const expectedParty = partyListSummary(mutatedSave.party);
       const nextRaw = JSON.stringify(mutatedSave);
       const backupKey = getSaveBackupStorageKey();
-      window.localStorage.setItem(saveKey, nextRaw);
+      nativeLocalStorageSet(saveKey, nextRaw);
+
+      const payload = {
+        saveKey,
+        raw: nextRaw,
+        expectedSaveSeq: Number(mutatedSave.saveSeq),
+        expectedParty,
+        prevSaveSeq,
+        prevParty,
+        committedAt: nowMs,
+      };
+      const readback = verifyCommittedSaveReadback(payload);
+      if (readback.reverted) {
+        return { ok: false, reason: 'storage_readback_mismatch', readback };
+      }
+      STATE.lastCommittedPayload = payload;
+      const storageAudit = auditGameStorageKeys(saveKey);
       const liveSync = syncSaveToLiveGameHost(mutatedSave, saveKey, prevRaw, nextRaw);
-      return { ok: true, newSaveSeq: mutatedSave.saveSeq, backupKey, liveSync };
+      if (!liveSync.liveSyncOk) {
+        schedulePostCommitReadbackCheck(payload);
+      }
+      return { ok: true, newSaveSeq: mutatedSave.saveSeq, backupKey, liveSync, readback, storageAudit };
     } catch (_) {
       return { ok: false, reason: 'storage_write_failed' };
     }
@@ -3040,6 +3434,8 @@
     lastProgressTrace: [],
     lastExecutionLog: lsGet(`${STORAGE_KEYS.lastExecLogPrefix}${getProfileId()}`, null),
     lastLiveSyncDiagnostics: null,
+    lastCommittedPayload: null,
+    lastStorageAudit: null,
     needsGameReloadHint: false,
     updateDiagnostics: {
       lastUpdateCheck: '',
@@ -6005,7 +6401,7 @@
     const fp = buildSchemaFingerprint(STATE.save);
     patchProfileConfig({ schemaFingerprint: fp });
     detectSchemaDrift(STATE.save, { dryRun: true });
-    showToast(L('Novo schema fingerprint salvo no perfil.', 'New schema fingerprint saved to profile.'), 'ok');
+    showToast(L('Formato do save atualizado.', 'Save format updated.'), 'ok');
     scheduleRender();
   }
 
@@ -6034,6 +6430,7 @@
       executionMode: STATE.executionMode,
       lastExecutionLog: STATE.lastExecutionLog,
       lastLiveSyncDiagnostics: STATE.lastLiveSyncDiagnostics,
+      storageAudit: STATE.lastStorageAudit,
       modulesAffected: report.modulesAffected,
       missingFields: report.missingFields,
       invalidValues: report.invalidValues,
@@ -6126,7 +6523,7 @@
     showToast(
       added > 0
         ? L(`${added} acao(oes) calculada(s) e enviada(s) para a Fila.`, `${added} action(s) calculated and queued.`)
-        : L('Nenhum upgrade acima da histerese encontrado.', 'No upgrade above hysteresis threshold.'),
+        : L('Nenhuma melhoria relevante encontrada agora.', 'No significant upgrade found right now.'),
       added > 0 ? 'ok' : 'warn'
     );
     scheduleRender();
@@ -7844,13 +8241,24 @@
         if (!ts) return '';
         const kind = String(ts.kind || 'inventory');
         const owner = String(ts.ownerHeroId || ts.ownerHeroName || 'bank');
-        const sk = String(ts.slotKey || '');
         const idPart = String(ts.uid || ts.itemId || '');
-        return idPart ? `${kind}:${owner}:${sk}:${idPart}` : '';
+        if (!idPart) return '';
+        // For inventory/bank items, omit destination slotKey so two slots claiming the same item collide!
+        if (kind === 'inventory' || owner === 'bank') {
+          return `inventory:bank:${idPart}`;
+        }
+        const sk = String(ts.slotKey || '');
+        return `${kind}:${owner}:${sk}:${idPart}`;
       };
 
+      const syntheticUidRe = /^(inv_)?(gem|card)_\d+$/i;
       const isExclusiveValidated = (ts) => Boolean(
-        ts && ts.exclusive === true && ts.validated === true && ts.uid && String(ts.uid).trim() !== ''
+        ts
+        && ts.exclusive === true
+        && ts.validated === true
+        && ts.uid
+        && String(ts.uid).trim() !== ''
+        && !syntheticUidRe.test(String(ts.uid).trim())
       );
 
       let conflict = null;
@@ -8304,8 +8712,8 @@
     if (queued === 0 && STATE.queue.length === 0) {
       showToast(
         L(
-          'Time atual ja esta otimo acima da histerese (minDeltaThreshold).',
-          'Current team is already optimal above hysteresis (minDeltaThreshold).'
+          'Seu time atual ja esta otimizado.',
+          'Your current team is already optimized.'
         ),
         'warn'
       );
@@ -8364,7 +8772,7 @@
     showToast(
       added > 0
         ? L(`${added} simulacao(oes) enviada(s) para a Fila.`, `${added} simulation(s) added to Queue.`)
-        : L('Nenhuma nova acao acima da histerese.', 'No new action above hysteresis.'),
+        : L('Nenhuma melhoria relevante encontrada agora.', 'No significant upgrade found right now.'),
       added > 0 ? 'ok' : 'warn'
     );
     scheduleRender();
@@ -8573,10 +8981,36 @@
         || r === 'manual_respec_required' || r === 'manual_skill_tree_required'
       );
 
-      for (let i = 0; i < batch.length; i++) {
-        const act = batch[i];
+      // Enforce strict card/UID deduplication right before mutating saveClone
+      const batchDedup = deduplicateAndAnnotateSimItems(batch);
+      const catRank = { characters: 0, equip: 1, gems: 2, cards: 3, skills: 4, stats: 5 };
+      const executableBatch = batchDedup.dedupedItems.slice().sort((a, b) => (
+        (catRank[a.category] !== undefined ? catRank[a.category] : 9) - (catRank[b.category] !== undefined ? catRank[b.category] : 9)
+      ));
+      for (let cfIdx = 0; cfIdx < batchDedup.skippedConflicts.length; cfIdx++) {
+        const cf = batchDedup.skippedConflicts[cfIdx];
+        vetoedCount++;
+        steps.push({
+          id: cf.id || `conflict:${cfIdx}`,
+          category: cf.category || 'cards',
+          heroName: cf.heroName || '-',
+          slotKey: cf.slotKey || '-',
+          fromLabel: '-',
+          toLabel: cf.itemId || cf.uid || '-',
+          transferLabel: cf.transferPt || '-',
+          status: 'vetoed',
+          statusCode: 'VETADO',
+          reasonCode: 'duplicate_card_or_uid_conflict',
+          detailPt: cf.reasonPt,
+          detailEn: cf.reasonEn,
+        });
+        pushHistory({ kind: 'batch_dedup_veto', status: 'vetoed', detail: cf.reasonPt });
+      }
+
+      for (let i = 0; i < executableBatch.length; i++) {
+        const act = executableBatch[i];
         const cat = String(act.category || 'equip');
-        const stepPct = Math.min(92, 18 + Math.round(((i + 1) / Math.max(1, batch.length)) * 72));
+        const stepPct = Math.min(92, 18 + Math.round(((i + 1) / Math.max(1, executableBatch.length)) * 72));
         if (cat === 'characters') {
           updateExecutionProgress(1, 4, Math.max(20, stepPct), 'Etapa 1/4: Trocando formacao (4 herois)...', 'Stage 1/4: Swapping party (4 heroes)...', i + 1, batch.length, 'running');
         } else if (cat === 'equip') {
@@ -8691,6 +9125,7 @@
       }
 
       let liveSyncResult = null;
+      let commitReadback = null;
       if (saveMutatedCount > 0) {
         updateExecutionProgress(4, 4, 95, 'Etapa 4/4: Gravando backup, commit e live-sync...', 'Stage 4/4: Saving backup, commit and live-sync...', batch.length, batch.length, 'running');
         const commitRes = commitApprovedSaveV3(STATE.saveKey, saveClone);
@@ -8700,6 +9135,7 @@
           scheduleClearExecutionProgress(3500);
           return { ok: false, reason: commitRes.reason, executionLog: STATE.lastExecutionLog };
         }
+        commitReadback = commitRes.readback || null;
         liveSyncResult = commitRes.liveSync || null;
         STATE.needsGameReloadHint = Boolean(!liveSyncResult || !liveSyncResult.liveSyncOk);
         invalidateSimCaches();
@@ -8726,6 +9162,9 @@
         saveMutatedCount,
         liveSyncStatus: liveSyncResult ? liveSyncResult.status : (saveMutatedCount > 0 ? 'FALLBACK_RELOAD' : null),
         liveSyncOk: liveSyncResult ? Boolean(liveSyncResult.liveSyncOk) : (saveMutatedCount === 0),
+        hostReverted: false,
+        revertedCount: 0,
+        readbackEvidence: commitReadback,
         liveSyncChannel: liveSyncResult ? liveSyncResult.channel : null,
         liveSyncDetailPt: liveSyncResult ? liveSyncResult.detailPt : null,
         liveSyncDetailEn: liveSyncResult ? liveSyncResult.detailEn : null,
@@ -9107,6 +9546,27 @@
     return v;
   }
 
+  function humanLiveSyncBadge(status) {
+    const s = String(status || '');
+    if (s === 'LIVE_SYNC_OK' || s === 'RELOAD_PERSISTED_OK') return L('Atualizado no jogo', 'Updated in game');
+    if (s === 'REVERTIDO_PELO_HOST') return L('Jogo desfez a troca', 'Game reverted change');
+    if (s === 'COMBAT_LOCKED') return L('Bloqueado em luta', 'Locked in combat');
+    if (s === 'LIVE_SYNC_PENDING') return L('Aguardando o jogo', 'Waiting for game');
+    if (s === 'FALLBACK_RELOAD') return L('Precisa recarregar', 'Reload needed');
+    return s;
+  }
+
+  function humanLiveSyncSummary(status) {
+    const s = String(status || '');
+    if (s === 'LIVE_SYNC_OK') return L('Alteracoes aplicadas na tela do jogo.', 'Changes applied on the game screen.');
+    if (s === 'RELOAD_PERSISTED_OK') return L('Alteracoes salvas e mantidas apos recarregar o jogo.', 'Changes saved and kept after reloading the game.');
+    if (s === 'REVERTIDO_PELO_HOST') return L('O jogo desfez a alteracao e voltou para o estado anterior.', 'The game undid the change and reverted to the previous state.');
+    if (s === 'COMBAT_LOCKED') return L('O jogo nao permitiu trocar agora porque ha luta ou instancia ativa.', 'The game did not allow swapping now due to an active fight or instance.');
+    if (s === 'LIVE_SYNC_PENDING') return L('Salvou no arquivo, mas o jogo ainda nao confirmou na tela.', 'Saved to file, but the game has not confirmed on screen yet.');
+    if (s === 'FALLBACK_RELOAD') return L('Salvou no arquivo, mas o jogo nao atualizou na tela sozinho.', 'Saved to file, but the game did not refresh on screen automatically.');
+    return L('Pronto para aplicar alteracoes no jogo.', 'Ready to apply changes in game.');
+  }
+
   function renderLastExecutionLogCard() {
     const log = STATE.lastExecutionLog;
     if (!log) return '';
@@ -9129,10 +9589,13 @@
       </div>`;
     }).join('');
     const liveSyncStatus = log.liveSyncStatus || (num(log.saveMutatedCount, 0) > 0 ? (log.liveSyncOk ? 'LIVE_SYNC_OK' : 'FALLBACK_RELOAD') : null);
-    const liveSyncBadgeCls = liveSyncStatus === 'LIVE_SYNC_OK' ? 'ok' : (liveSyncStatus === 'COMBAT_LOCKED' ? 'err' : 'warn');
+    const liveSyncBadgeCls = (liveSyncStatus === 'LIVE_SYNC_OK' || liveSyncStatus === 'RELOAD_PERSISTED_OK')
+      ? 'ok'
+      : ((liveSyncStatus === 'COMBAT_LOCKED' || liveSyncStatus === 'REVERTIDO_PELO_HOST') ? 'err' : 'warn');
     const liveSyncBadgeHtml = liveSyncStatus
-      ? `<span class="rio-badge ${liveSyncBadgeCls}">${esc(liveSyncStatus)}</span>`
+      ? `<span class="rio-badge ${liveSyncBadgeCls}" title="${esc(liveSyncStatus)}">${esc(humanLiveSyncBadge(liveSyncStatus))}</span>`
       : '';
+    const liveSyncHumanText = liveSyncStatus ? humanLiveSyncSummary(liveSyncStatus) : '';
     const liveSyncDetail = liveSyncStatus
       ? (getLang() === 'en' ? (log.liveSyncDetailEn || '') : (log.liveSyncDetailPt || ''))
       : '';
@@ -9140,25 +9603,34 @@
     const hooksLineHtml = liveSyncStatus
       ? `<div class="rio-mono" style="margin-bottom:3px;color:#b8c7ef;">Hooks: ${esc(respondedHooks.length ? respondedHooks.join(', ') : L('(nenhum)', '(none)'))}</div>`
       : '';
+    const rbEv = log.readbackEvidence || null;
+    const revertedBoxHtml = liveSyncStatus === 'REVERTIDO_PELO_HOST'
+      ? `<div style="margin:5px 0;padding:6px 7px;border-radius:6px;border:1px solid rgba(235,87,87,0.75);background:rgba(78,24,28,0.58);">
+          <div class="rio-row" style="gap:6px;">
+            <span class="rio-sub" style="color:#ffb3ba;font-weight:700;">${esc(liveSyncHumanText)}</span>
+            ${STATE.lastCommittedPayload ? `<button class="rio-btn pri" style="padding:2px 7px;font-size:10px;" data-act="reload-game">${L('Recarregar jogo', 'Reload game')}</button>` : ''}
+          </div>
+          <div class="rio-sub" style="margin-top:2px;color:#ffd6da;">${L('Tente sair da luta/instancia e aplicar novamente.', 'Try leaving the fight/instance and applying again.')}</div>
+        </div>`
+      : '';
     const combatLockHtml = (log.combatLock && log.combatLock.locked)
       ? `<div style="margin:5px 0;padding:5px 7px;border-radius:6px;border:1px solid rgba(235,87,87,0.65);background:rgba(78,24,28,0.52);">
           <div class="rio-sub" style="color:#ffb3ba;font-weight:700;">${esc(getLang() === 'en' ? (log.combatLock.detailEn || 'Swap locked by active combat/instance.') : (log.combatLock.detailPt || 'Troca bloqueada por combate/instancia ativa.'))}</div>
-          <div class="rio-mono" style="color:#ffd6da;">reason: ${esc(log.combatLock.reasonCode || '-')} (${esc(log.combatLock.source || '-')})</div>
         </div>`
       : '';
     const showReloadBox = Boolean(
-      log.liveSyncOk === false
+      liveSyncStatus !== 'REVERTIDO_PELO_HOST'
+      && log.liveSyncOk === false
       && (log.needsReload || STATE.needsGameReloadHint)
       && num(log.okCount, 0) > 0
     );
     const liveOkBox = Boolean(
       log.liveSyncOk === true
-      && num(log.saveMutatedCount, 0) > 0
+      && (liveSyncStatus === 'LIVE_SYNC_OK' || liveSyncStatus === 'RELOAD_PERSISTED_OK')
       && num(log.okCount, 0) > 0
     )
       ? `<div style="margin:5px 0;padding:6px 7px;border-radius:6px;border:1px solid rgba(60,208,112,0.55);background:rgba(20,56,40,0.48);">
-          <div class="rio-sub" style="color:#9df5ca;font-weight:700;">${L('Sincronizado ao vivo no jogo — sem necessidade de recarregar.', 'Live-synced in game — no reload required.')}</div>
-          ${liveSyncDetail ? `<div class="rio-mono" style="margin-top:2px;color:#c9fae0;">${esc(liveSyncDetail)}</div>` : ''}
+          <div class="rio-sub" style="color:#9df5ca;font-weight:700;">${esc(liveSyncHumanText)}</div>
           ${Array.isArray(log.appliedSummary) && log.appliedSummary.length
             ? `<div class="rio-mono" style="margin-top:3px;color:#e6ffef;">${log.appliedSummary.slice(0, 6).map((line) => `• ${esc(line)}`).join('<br/>')}</div>`
             : ''}
@@ -9167,10 +9639,9 @@
     const reloadBox = showReloadBox
       ? `<div style="margin:5px 0;padding:6px 7px;border-radius:6px;border:1px solid rgba(240,168,60,0.65);background:rgba(68,42,18,0.45);">
           <div class="rio-row" style="gap:6px;">
-            <span class="rio-sub" style="color:#ffd486;font-weight:700;">${L('Save v3 atualizado! Recarregue o jogo para refletir na tela.', 'Save v3 updated! Reload game to reflect changes.')}</span>
+            <span class="rio-sub" style="color:#ffd486;font-weight:700;">${esc(liveSyncHumanText)}</span>
             <button class="rio-btn pri" style="padding:2px 7px;font-size:10px;" data-act="reload-game">${L('Recarregar jogo', 'Reload game')}</button>
           </div>
-          ${liveSyncDetail ? `<div class="rio-mono" style="margin-top:2px;color:#ffe6b8;">${esc(liveSyncDetail)}</div>` : ''}
           ${Array.isArray(log.appliedSummary) && log.appliedSummary.length
             ? `<div class="rio-mono" style="margin-top:3px;color:#fff4db;">${log.appliedSummary.slice(0, 6).map((line) => `• ${esc(line)}`).join('<br/>')}</div>`
             : ''}
@@ -9189,17 +9660,19 @@
         <span class="rio-badge err">FALHOU: ${num(log.failedCount, 0)}</span>
         ${liveSyncBadgeHtml}
       </div>
-      ${combatLockHtml}${liveOkBox}${reloadBox}
+      ${revertedBoxHtml}${combatLockHtml}${liveOkBox}${reloadBox}
       <div class="rio-divider"></div>
       <div class="rio-list" style="max-height:175px;">${stepRows}</div>
       <details class="rio-details" style="margin-top:6px;">
         <summary>
-          <span>${L('Detalhes tecnicos', 'Technical details')}</span>
+          <span>${L('Ver detalhes tecnicos', 'View technical details')}</span>
           <span class="rio-sub">${esc(liveSyncStatus || '-')}</span>
         </summary>
         <div class="rio-details-body" style="padding:4px 6px;">
-          <div class="rio-mono" style="opacity:0.92;">${esc(seqMeta)}${esc(backupTxt)}</div>
+          <div class="rio-mono" style="opacity:0.92;">${esc(seqMeta)} · rawHash: ${esc(STATE.rawHash || '-')}${esc(backupTxt)}</div>
+          ${liveSyncDetail ? `<div class="rio-mono" style="color:#c9d6f8;">${esc(liveSyncDetail)}</div>` : ''}
           ${hooksLineHtml}
+          ${rbEv ? `<div class="rio-mono" style="color:#d8e2fc;">readback: ${esc(rbEv.saveKeyMasked || '-')} | seq ${esc(rbEv.expectedSaveSeq)}→${esc(rbEv.actualSaveSeq)} | party ${esc((rbEv.expectedParty || []).join(','))} vs ${esc((rbEv.actualParty || []).join(','))} (${esc(rbEv.reason || '-')})</div>` : ''}
           ${(log.combatLock && log.combatLock.locked) ? `<div class="rio-mono" style="color:#ffd6da;">combatLock: ${esc(log.combatLock.reasonCode || '-')} (${esc(log.combatLock.source || '-')})</div>` : ''}
         </div>
       </details>
@@ -9806,7 +10279,7 @@
 
     const conflictBox = conflicts.length
       ? `<div class="rio-card" style="border-color:rgba(240,168,60,0.65);background:rgba(68,42,18,0.42);">
-          <strong style="color:#ffd486;">${L(`Conflitos evitados (${conflicts.length})`, `Skipped UID conflicts (${conflicts.length})`)}</strong>
+          <strong style="color:#ffd486;">${L(`Trocas repetidas evitadas (${conflicts.length})`, `Duplicate swaps skipped (${conflicts.length})`)}</strong>
           ${conflicts.slice(0, 5).map((cf) => `<div class="rio-mono" style="margin-top:2px;">• ${esc(getLang() === 'en' ? cf.reasonEn : cf.reasonPt)}</div>`).join('')}
         </div>`
       : '';
@@ -9819,7 +10292,7 @@
           <span class="rio-badge ok">${totalScope}</span>
         </div>
         <div class="rio-sub" style="margin-bottom:6px;">
-          ${L('10 slots canonicos (incl. Mao Esq./Escudo), gemas e cartas com reserva de UID por maior ganho.', '10 canonical slots (incl. Off-hand/Shield), gems and cards with gain-first UID reservation.')}
+          ${L('Equipamentos, gemas e cartas prontos para melhorar seu time sem repetir a mesma peca.', 'Equipment, gems and cards ready to upgrade your team without reusing the same item.')}
         </div>
         <button class="rio-btn hero-cta" data-act="apply-equip-scope" ${STATE.approvalRunning ? 'disabled' : ''}>
           ${L(`Melhorar / Equipar (${totalScope})`, `Upgrade / Equip (${totalScope})`)}
@@ -9871,7 +10344,7 @@
           <span class="rio-badge ok">${totalScope}</span>
         </div>
         <div class="rio-sub" style="margin-bottom:6px;">
-          ${L('Aplica apenas branch/pontos livres de skills e atributos (respeitando piso 40 de arquetipo).', 'Applies only branch/unspent skill and stat points (respecting archetype floor 40).')}
+          ${L('Usa apenas pontos livres e estilo de combate sem resetar sua ficha.', 'Uses only unspent points and combat style without resetting your sheet.')}
         </div>
         <button class="rio-btn hero-cta" data-act="apply-skills-stats-scope" ${STATE.approvalRunning ? 'disabled' : ''}>
           ${L(`Aplicar Skills & Atributos (${totalScope})`, `Apply Skills & Stats (${totalScope})`)}
@@ -10053,11 +10526,11 @@
           <input id="rio-min-ref" class="rio-input" type="number" min="0" max="20" style="width:68px;" data-act="min-refine" value="${minRefine}" />
         </div>
         <div class="rio-sub" style="margin-top:4px;">${L(
-          'Ordem de protecao: 1) Favorito (matFav) > 2) Protegido por refino / Aegis > 3) Nao identificado.',
-          'Protection order: 1) Favorite (matFav) > 2) Refine / Aegis protected > 3) Unidentified.'
+          'Ordem de protecao: 1) Favoritos > 2) Protegido por refino / Aegis > 3) Nao identificado.',
+          'Protection order: 1) Favorites > 2) Refine / Aegis protected > 3) Unidentified.'
         )}</div>
         <div class="rio-row" style="margin-top:6px;">
-          <span class="rio-badge err">${L('Favorito (matFav):', 'Favorite (matFav):')} ${invSummary.matFavCount}</span>
+          <span class="rio-badge err">${L('Favoritos:', 'Favorites:')} ${invSummary.matFavCount}</span>
           <span class="rio-badge warn">${L(`Protegido +${minRefine}:`, `Protected +${minRefine}:`)} ${invSummary.refineProtectedCount}</span>
           <span class="rio-badge warn">${L('Aegis:', 'Aegis:')} ${invSummary.aegisCount}</span>
           <span class="rio-badge warn">${L('Nao identificado:', 'Unidentified:')} ${invSummary.quarantineCount}</span>
@@ -10103,7 +10576,7 @@
            -${diff.removed.length} ${esc(diff.removed.slice(0, 6).join(', '))}<br/>
            ~${diff.typeChanged.length} ${esc(diff.typeChanged.slice(0, 4).map((x) => `${x.path}:${x.prevType}->${x.nextType}`).join(', '))}
          </div>`
-      : `<div class="rio-sub">${L('Sem diferencas frente ao schema fingerprint salvo.', 'No diff vs saved schema fingerprint.')}</div>`;
+      : `<div class="rio-sub">${L('Sem diferencas no formato do save.', 'No differences in save format.')}</div>`;
 
     const lsDiag = STATE.lastLiveSyncDiagnostics || (STATE.lastExecutionLog && STATE.lastExecutionLog.liveSyncStatus ? {
       status: STATE.lastExecutionLog.liveSyncStatus,
@@ -10118,8 +10591,11 @@
     const lockCls = curLock.locked ? 'err' : 'ok';
     const lockTxt = getLang() === 'en' ? curLock.detailEn : curLock.detailPt;
     const stBadge = lsDiag
-      ? `<span class="rio-badge ${lsDiag.status === 'LIVE_SYNC_OK' ? 'ok' : (lsDiag.status === 'COMBAT_LOCKED' ? 'err' : 'warn')}">${esc(lsDiag.status)}</span>`
-      : `<span class="rio-badge">${L('aguardando execucao', 'awaiting run')}</span>`;
+      ? `<span class="rio-badge ${(lsDiag.status === 'LIVE_SYNC_OK' || lsDiag.status === 'RELOAD_PERSISTED_OK') ? 'ok' : ((lsDiag.status === 'COMBAT_LOCKED' || lsDiag.status === 'REVERTIDO_PELO_HOST') ? 'err' : 'warn')}" title="${esc(lsDiag.status)}">${esc(humanLiveSyncBadge(lsDiag.status))}</span>`
+      : `<span class="rio-badge">${L('Aguardando uso', 'Awaiting use')}</span>`;
+    const humanGameSummary = lsDiag
+      ? humanLiveSyncSummary(lsDiag.status)
+      : L('Ainda nenhuma troca foi aplicada nesta sessao.', 'No swap has been applied yet in this session.');
     const hookList = lsDiag && Array.isArray(lsDiag.respondedHooks) && lsDiag.respondedHooks.length
       ? lsDiag.respondedHooks.join(', ')
       : L('(nenhum)', '(none)');
@@ -10130,36 +10606,37 @@
     return `
       <div class="rio-card">
         <div class="rio-row" style="margin-bottom:4px;">
-          <strong>${L('Status do Otimizador', 'Optimizer Status')}</strong>
+          <strong>${L('Formato do save', 'Save format')}</strong>
           <div style="display:flex;gap:4px;">
-            <span class="rio-badge ${report.ok ? 'ok' : 'warn'}">${report.ok ? 'Schema OK' : 'DRIFT'}</span>
+            <span class="rio-badge ${report.ok ? 'ok' : 'warn'}">${report.ok ? L('Save compativel', 'Save compatible') : L('O jogo mudou campos do save', 'Game changed save fields')}</span>
             ${stBadge}
           </div>
         </div>
+        <div class="rio-sub" style="color:var(--rio-text);margin-bottom:4px;">${esc(humanGameSummary)}</div>
         <div class="rio-sub" style="margin-bottom:6px;">
-          <span class="rio-badge ${lockCls}">${curLock.locked ? L('Bloqueio ativo', 'Locked') : L('Livre p/ trocar', 'Ready')}</span>
-          ${esc(lockTxt)}
+          <span class="rio-badge ${lockCls}">${curLock.locked ? L('Bloqueado em luta', 'Locked in combat') : L('Livre p/ trocar', 'Ready')}</span>
+          ${L('So use "Atualizar formato" se o jogo atualizou e parou de ler seus herois/itens.', 'Only use "Update format" if the game updated and stopped reading your heroes/items.')}
         </div>
         <div class="rio-row">
           <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
-          <button class="rio-btn" data-act="accept-fp">${L('Aceitar fingerprint', 'Accept fingerprint')}</button>
+          <button class="rio-btn" data-act="accept-fp" title="${esc(L('So use se o jogo atualizou e parou de ler seus herois/itens', 'Only use if the game updated and stopped reading your heroes/items'))}">${L('Atualizar formato', 'Update format')}</button>
           <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN -> PT-BR' : 'PT-BR -> EN'}</button>
         </div>
       </div>
       ${renderLastExecutionLogCard()}
       <details class="rio-details" style="margin-bottom:8px;">
         <summary>
-          <span><strong>${L('Detalhes tecnicos', 'Technical details')}</strong></span>
+          <span><strong>${L('Ver detalhes tecnicos', 'View technical details')}</strong></span>
           <span class="rio-sub">v${VERSION}</span>
         </summary>
         <div class="rio-details-body" style="padding:6px;">
           <div class="rio-card" style="margin-bottom:6px;">
-            <strong>${L('Schema & Fingerprint', 'Schema & Fingerprint')}</strong>
+            <strong>${L('Formato do save & Metadados', 'Save format & Metadata')}</strong>
             <div class="rio-mono" style="margin:5px 0;">
               version: ${VERSION} | LEGACY_AUTO: ${String(LEGACY_AUTO)} | rev: ${num(PROFILE_CONFIG.revision, 1)}<br/>
               profile: ${esc(getProfileId())} | save: ${esc(STATE.saveUuidMasked || '(none)')}<br/>
               backup: ${esc(getSaveBackupStorageKey())}<br/>
-              seq: ${esc(STATE.saveSeq)} | epoch: ${esc(STATE.worldEpoch)} | calib: x${getCalibrationFactor().toFixed(2)} (${calSamples.length})<br/>
+              seq: ${esc(STATE.saveSeq)} | epoch: ${esc(STATE.worldEpoch)} | rawHash: ${esc(STATE.rawHash || '-')} | calib: x${getCalibrationFactor().toFixed(2)} (${calSamples.length})<br/>
               wb_hoje: ${esc(STATE.liveContentState ? STATE.liveContentState.activeWorldBoss : '-')} | rot_src: ${esc(STATE.liveContentState && STATE.liveContentState.publicRotationMeta ? STATE.liveContentState.publicRotationMeta.source : '-')} | stale: ${String(!!(STATE.liveContentState && STATE.liveContentState.publicRotationMeta && STATE.liveContentState.publicRotationMeta.stale))}
             </div>
             ${diffSummary}
@@ -10173,6 +10650,14 @@
               combatLock: <span class="rio-badge ${lockCls}">${curLock.locked ? esc(curLock.reasonCode) : 'OK'}</span>
             </div>
             ${traceHtml}
+          </div>
+          <div class="rio-card" style="margin-bottom:6px;">
+            <strong>${L('Auditoria de Storage do Jogo', 'Game Storage Audit')}</strong>
+            <div class="rio-mono" style="margin-top:4px;">
+              localKeys: ${esc(STATE.lastStorageAudit && STATE.lastStorageAudit.localGameKeys && STATE.lastStorageAudit.localGameKeys.length ? STATE.lastStorageAudit.localGameKeys.join(', ') : '-')}<br/>
+              sessionKeys: ${esc(STATE.lastStorageAudit && STATE.lastStorageAudit.sessionGameKeys && STATE.lastStorageAudit.sessionGameKeys.length ? STATE.lastStorageAudit.sessionGameKeys.join(', ') : '-')}<br/>
+              indexedDB: ${esc(STATE.lastStorageAudit && STATE.lastStorageAudit.indexedDbNames && STATE.lastStorageAudit.indexedDbNames.length ? STATE.lastStorageAudit.indexedDbNames.join(', ') : '-')}
+            </div>
           </div>
           <div class="rio-card" style="margin-bottom:6px;">
             <strong>${L('Auto-Update (GitHub Releases)', 'Auto-Update (GitHub Releases)')}</strong>
@@ -10227,9 +10712,9 @@
     const drift = STATE.lastDriftReport;
     const driftBanner = drift && !drift.ok
       ? `<div class="rio-drift-banner">
-           <span>${L('Drift:', 'Drift:')} <strong>${esc(drift.modulesAffected.join(', '))}</strong></span>
+           <span>${L('O jogo mudou campos do save', 'Game changed save fields')}</span>
            <div style="display:flex;gap:4px;">
-             <button class="rio-btn" data-act="accept-fp">${L('Aceitar esquema', 'Accept schema')}</button>
+             <button class="rio-btn" data-act="accept-fp" title="${esc(L('So use se o jogo atualizou e parou de ler seus herois/itens', 'Only use if the game updated and stopped reading your heroes/items'))}">${L('Atualizar formato', 'Update format')}</button>
              <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
            </div>
          </div>`
@@ -10423,8 +10908,7 @@
         } else if (act === 'mark-all-done') {
           markAllManualStepsDone();
         } else if (act === 'reload-game') {
-          STATE.needsGameReloadHint = false;
-          try { window.location.reload(); } catch (_) { /* ignore */ }
+          reloadGameWithCommittedSave();
         } else if (act === 'dismiss-reload') {
           STATE.needsGameReloadHint = false;
           scheduleRender();
@@ -10660,6 +11144,7 @@
     if (STATE.disposed) return;
     STATE.disposed = true;
     cancelInventorySweep();
+    clearReadbackTimers();
     flushConfigPatchDebounced.cancel();
     debouncedResize.cancel();
     ACTIVE_INTERVALS.forEach((id) => clearInterval(id));
@@ -10727,6 +11212,11 @@
       readLiveHostStateProbe,
       detectActiveCombatOrInstanceLock,
       tryNativeDomRehydrateFallback,
+      auditGameStorageKeys,
+      verifyCommittedSaveReadback,
+      reloadGameWithCommittedSave,
+      verifyPendingReloadReadback,
+      getLastStorageAudit: () => STATE.lastStorageAudit,
       getLastLiveSyncDiagnostics: () => STATE.lastLiveSyncDiagnostics,
       getExecutionProgress: () => STATE.executionProgress,
       getLastProgressTrace: () => (Array.isArray(STATE.lastProgressTrace) ? STATE.lastProgressTrace.slice() : []),
@@ -10865,6 +11355,7 @@
 
   postDesktop('profile_config_pull', {});
   refreshCycle(true);
+  verifyPendingReloadReadback();
   postDesktop('status', { state: 'assistant' });
   postApprovalState();
 
