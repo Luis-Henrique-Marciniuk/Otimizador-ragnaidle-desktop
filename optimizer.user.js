@@ -1892,6 +1892,67 @@
     return scanArr(saveClone.gems) || scanArr(saveClone.cards) || scanArr(saveClone.bag) || scanArr(saveClone.items);
   }
 
+  function removeItemFromSaveInventory(saveClone, uid) {
+    if (!uid || !saveClone) return null;
+    const sUid = String(uid);
+    const takeFromArr = (arr) => {
+      if (!Array.isArray(arr)) return null;
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        if (it && typeof it === 'object' && String(it.uid || it.id || '') === sUid) {
+          arr.splice(i, 1);
+          return it;
+        }
+      }
+      return null;
+    };
+    const takeFromObj = (obj) => {
+      if (!isPlainObject(obj)) return null;
+      if (isPlainObject(obj[sUid])) {
+        const found = obj[sUid];
+        delete obj[sUid];
+        return found;
+      }
+      const ks = Object.keys(obj);
+      for (let i = 0; i < ks.length; i++) {
+        const it = obj[ks[i]];
+        if (it && typeof it === 'object' && String(it.uid || it.id || '') === sUid) {
+          delete obj[ks[i]];
+          return it;
+        }
+      }
+      return null;
+    };
+    const inv = saveClone.inventory;
+    if (Array.isArray(inv)) {
+      const f = takeFromArr(inv); if (f) return f;
+    } else if (isPlainObject(inv)) {
+      const f = takeFromObj(inv) || takeFromArr(inv.items) || takeFromArr(inv.equip) || takeFromArr(inv.equipment) || takeFromArr(inv.gear) || takeFromArr(inv.bag) || takeFromArr(inv.gems) || takeFromArr(inv.cards);
+      if (f) return f;
+    }
+    return takeFromArr(saveClone.gems) || takeFromArr(saveClone.cards) || takeFromArr(saveClone.bag) || takeFromArr(saveClone.items);
+  }
+
+  function returnItemToSaveInventory(saveClone, itemObj) {
+    if (!saveClone || !itemObj || typeof itemObj !== 'object') return false;
+    if (Object.prototype.hasOwnProperty.call(itemObj, 'equipped')) itemObj.equipped = false;
+    const uid = String(itemObj.uid || itemObj.id || '');
+    if (uid && findItemInSaveClone(saveClone, uid)) return true; // avoid duplicate copy
+    if (Array.isArray(saveClone.inventory)) {
+      saveClone.inventory.push(itemObj);
+      return true;
+    }
+    if (isPlainObject(saveClone.inventory)) {
+      if (Array.isArray(saveClone.inventory.items)) { saveClone.inventory.items.push(itemObj); return true; }
+      if (uid) { saveClone.inventory[uid] = itemObj; return true; }
+    }
+    if (Array.isArray(saveClone.items)) {
+      saveClone.items.push(itemObj);
+      return true;
+    }
+    return false;
+  }
+
   const CARD_SLOT_CATALOG = {
     // armor
     steel_chonchon_card: 'armor',
@@ -2066,10 +2127,15 @@
       const slotsToApply = action.kind === 'acc_pair'
         ? [{ slot: 'acc1', from: action.fromUid, to: action.toUid }, { slot: 'acc2', from: action.fromUid2, to: action.toUid2 }]
         : [{ slot: action.slotKey, from: action.fromUid, to: action.toUid }];
+      let changedSlots = 0;
       for (let k = 0; k < slotsToApply.length; k++) {
         const sc = slotsToApply[k];
         if (!sc.to) return { executed: false, reason: 'missing_target_uid' };
         const existingCur = resolveEquipEntry(hero, sc.slot, invMap);
+        const curUid = existingCur.uid ? String(existingCur.uid) : '';
+        if (curUid && curUid === String(sc.to)) {
+          continue; // genuine no-op for this slot
+        }
         if (existingCur.item && !classifyItemSafety(existingCur.item, minRefine).eligible) {
           return { executed: false, reason: 'equipped_veto' };
         }
@@ -2093,21 +2159,40 @@
         if (!candItem && invMap.get(sc.to)) candItem = JSON.parse(JSON.stringify(invMap.get(sc.to).item));
         if (!candItem) return { executed: false, reason: 'cand_missing' };
         if (!classifyItemSafety(candItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
-        if (removedFromBench) {
-          removedFromBench.bHero.equip[removedFromBench.bk] = null;
-        }
         const nativeKey = existingCur.nativeKey || sc.slot;
         const prevRaw = hero.equip[nativeKey];
         const useUidString = (typeof prevRaw === 'string' || typeof prevRaw === 'number')
           || (prevRaw == null && Object.keys(hero.equip).some((ek) => typeof hero.equip[ek] === 'string'));
-        if (prevRaw && typeof prevRaw === 'object' && prevRaw.uid) {
-          const prevInv = findItemInSaveClone(saveClone, prevRaw.uid);
-          if (prevInv && Object.prototype.hasOwnProperty.call(prevInv, 'equipped')) prevInv.equipped = false;
+        if (removedFromBench) {
+          removedFromBench.bHero.equip[removedFromBench.bk] = null;
         }
-        hero.equip[nativeKey] = useUidString ? String(sc.to) : candItem;
-        if (candItem && typeof candItem === 'object' && Object.prototype.hasOwnProperty.call(candItem, 'equipped')) {
-          candItem.equipped = true;
+        if (useUidString) {
+          if (prevRaw !== null && prevRaw !== undefined && String(prevRaw) !== '') {
+            const prevInv = findItemInSaveClone(saveClone, prevRaw);
+            if (prevInv && Object.prototype.hasOwnProperty.call(prevInv, 'equipped')) prevInv.equipped = false;
+          }
+          hero.equip[nativeKey] = String(sc.to);
+          if (candItem && typeof candItem === 'object' && Object.prototype.hasOwnProperty.call(candItem, 'equipped')) {
+            candItem.equipped = true;
+          }
+        } else {
+          // Atomic inline object move: remove from inventory source, return replaced item back to inventory
+          if (!removedFromBench) {
+            const extracted = removeItemFromSaveInventory(saveClone, sc.to);
+            if (extracted) candItem = extracted;
+          }
+          if (prevRaw && typeof prevRaw === 'object' && prevRaw !== candItem) {
+            returnItemToSaveInventory(saveClone, prevRaw);
+          }
+          hero.equip[nativeKey] = candItem;
+          if (candItem && typeof candItem === 'object' && Object.prototype.hasOwnProperty.call(candItem, 'equipped')) {
+            candItem.equipped = true;
+          }
         }
+        changedSlots++;
+      }
+      if (changedSlots === 0) {
+        return { executed: false, reason: 'no_op_same_uid', isNoOp: true };
       }
       return { executed: true, reason: 'save_v3_equip_ok', channel: 'save_v3' };
     }
@@ -2120,11 +2205,18 @@
       const hasSocket = Array.isArray(targetEq.gems) || num(targetEq.gemSlots !== undefined ? targetEq.gemSlots : targetEq.sockets, 0) > 0;
       if (!hasSocket) return { executed: false, reason: 'manual_gem_socket_missing' };
       if (!classifyItemSafety(targetEq, minRefine).eligible) return { executed: false, reason: 'equipped_veto' };
-      const gemItem = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && JSON.parse(JSON.stringify(invMap.get(action.toUid).item)));
+      if (!Array.isArray(targetEq.gems)) targetEq.gems = [];
+      const alreadyHas = targetEq.gems.some((gm) => gm && String(typeof gm === 'string' ? gm : (gm.uid || gm.id || '')) === String(action.toUid));
+      if (alreadyHas) return { executed: false, reason: 'no_op_same_uid', isNoOp: true };
+      const useStr = targetEq.gems.length > 0 && typeof targetEq.gems[0] === 'string';
+      let gemItem = useStr ? findItemInSaveClone(saveClone, action.toUid) : removeItemFromSaveInventory(saveClone, action.toUid);
+      if (!gemItem && invMap.get(action.toUid)) gemItem = JSON.parse(JSON.stringify(invMap.get(action.toUid).item));
       if (!gemItem) return { executed: false, reason: 'gem_missing' };
       if (!classifyItemSafety(gemItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
-      if (!Array.isArray(targetEq.gems)) targetEq.gems = [];
-      const useStr = targetEq.gems.length > 0 && typeof targetEq.gems[0] === 'string';
+      const prevGem = targetEq.gems[0];
+      if (!useStr && prevGem && typeof prevGem === 'object' && prevGem !== gemItem) {
+        returnItemToSaveInventory(saveClone, prevGem);
+      }
       targetEq.gems[0] = useStr ? String(action.toUid) : gemItem;
       if (Object.prototype.hasOwnProperty.call(gemItem, 'equipped')) gemItem.equipped = true;
       return { executed: true, reason: 'save_v3_gem_ok', channel: 'save_v3' };
@@ -2138,14 +2230,21 @@
       const hasSocket = Array.isArray(targetEq.cards) || num(targetEq.cardSlots !== undefined ? targetEq.cardSlots : targetEq.slots, 0) > 0;
       if (!hasSocket) return { executed: false, reason: 'manual_card_socket_missing' };
       if (!classifyItemSafety(targetEq, minRefine).eligible) return { executed: false, reason: 'equipped_veto' };
-      const cardItem = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && JSON.parse(JSON.stringify(invMap.get(action.toUid).item)));
-      if (!cardItem) return { executed: false, reason: 'card_missing' };
-      if (!classifyItemSafety(cardItem, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
-      if (!isCardCompatibleWithSlot(cardItem, action.slotKey)) return { executed: false, reason: 'card_slot_incompatible' };
+      const probeCard = findItemInSaveClone(saveClone, action.toUid) || (invMap.get(action.toUid) && invMap.get(action.toUid).item);
+      if (!probeCard) return { executed: false, reason: 'card_missing' };
+      if (!classifyItemSafety(probeCard, minRefine).eligible) return { executed: false, reason: 'cand_veto' };
+      if (!isCardCompatibleWithSlot(probeCard, action.slotKey)) return { executed: false, reason: 'card_slot_incompatible' };
       if (!Array.isArray(targetEq.cards)) targetEq.cards = [];
+      const alreadyHas = targetEq.cards.some((cd) => cd && String(typeof cd === 'string' ? cd : (cd.uid || cd.id || '')) === String(action.toUid));
+      if (alreadyHas) return { executed: false, reason: 'no_op_same_uid', isNoOp: true };
       const emptyIdx = targetEq.cards.findIndex((c) => !c);
       const slotIdx = emptyIdx >= 0 ? emptyIdx : 0;
       const useStr = targetEq.cards.some((c) => typeof c === 'string');
+      let cardItem = useStr ? probeCard : (removeItemFromSaveInventory(saveClone, action.toUid) || JSON.parse(JSON.stringify(probeCard)));
+      const prevCard = targetEq.cards[slotIdx];
+      if (!useStr && prevCard && typeof prevCard === 'object' && prevCard !== cardItem) {
+        returnItemToSaveInventory(saveClone, prevCard);
+      }
       targetEq.cards[slotIdx] = useStr ? getItemDefId(cardItem) || String(action.toUid) : cardItem;
       if (Object.prototype.hasOwnProperty.call(cardItem, 'equipped')) cardItem.equipped = true;
       return { executed: true, reason: 'save_v3_card_ok', channel: 'save_v3' };
@@ -2947,12 +3046,68 @@
       );
       const seqOk = p.expectedSaveSeq === null || actualSaveSeq === null || actualSaveSeq >= Number(p.expectedSaveSeq);
 
-      // Verify all 6 domains: party + equip + cards + gems + skills + stats
+      // Verify all 6 domains: party + equip + cards + gems + skills + stats (with real prevUid -> actualUid proof)
       const failedDomains = [];
       const failedDetails = [];
-      if (!partyMatches) failedDomains.push('characters');
+      const equipEntries = [];
+      const stepProofs = Object.create(null);
+      let eqConfirmed = 0;
+      let eqReverted = 0;
+      let eqNoOp = 0;
       const checks = p.expectedChecks && typeof p.expectedChecks === 'object' ? p.expectedChecks : null;
       const heroesArr = Array.isArray(parsed.heroes) ? parsed.heroes : [];
+      if (!partyMatches) failedDomains.push('characters');
+
+      const recordSlotProof = (category, c, actualUid, matched) => {
+        const prevStr = c.prevUid !== undefined && c.prevUid !== null ? String(c.prevUid) : '';
+        const expStr = c.expectedUid !== undefined && c.expectedUid !== null ? String(c.expectedUid) : '';
+        const actStr = actualUid !== undefined && actualUid !== null ? String(actualUid) : '';
+        let statusCode;
+        if (expStr && prevStr && expStr === prevStr) {
+          statusCode = 'NO_OP';
+          eqNoOp++;
+        } else if (matched && actStr !== prevStr) {
+          statusCode = 'CONFIRMADO_NO_SAVE';
+          eqConfirmed++;
+        } else {
+          statusCode = 'REVERTIDO_PELO_HOST';
+          eqReverted++;
+        }
+        equipEntries.push({
+          stepId: c.stepId || '',
+          category,
+          heroName: c.heroName || `#${c.heroIndex}`,
+          slotKey: c.slotKey || '-',
+          prevUid: prevStr || '(vazio)',
+          expectedUid: expStr || '-',
+          actualUid: actStr || '(vazio)',
+          statusCode,
+        });
+        if (c.stepId) {
+          const existing = stepProofs[c.stepId];
+          // For acc_pair (2 checks sharing one stepId), REVERTIDO_PELO_HOST takes precedence
+          if (!existing || statusCode === 'REVERTIDO_PELO_HOST' || (existing.statusCode === 'NO_OP' && statusCode === 'CONFIRMADO_NO_SAVE')) {
+            stepProofs[c.stepId] = {
+              statusCode,
+              prevUid: prevStr || '(vazio)',
+              expectedUid: expStr || '-',
+              actualUid: actStr || '(vazio)',
+              detailPt: statusCode === 'CONFIRMADO_NO_SAVE'
+                ? `Confirmado no save (uid: ${prevStr || '(vazio)'} -> ${actStr || '-'})`
+                : (statusCode === 'NO_OP'
+                  ? `Sem alteracao (uid ja era ${prevStr || '-'})`
+                  : `Revertido pelo jogo (esperado uid ${expStr}, lido ${actStr || '(vazio)'})`),
+              detailEn: statusCode === 'CONFIRMADO_NO_SAVE'
+                ? `Confirmed in save (uid: ${prevStr || '(empty)'} -> ${actStr || '-'})`
+                : (statusCode === 'NO_OP'
+                  ? `No change (uid already ${prevStr || '-'})`
+                  : `Reverted by game (expected uid ${expStr}, read ${actStr || '(empty)'})`),
+            };
+          }
+        }
+        return statusCode;
+      };
+
       if (checks) {
         if (Array.isArray(checks.equip)) {
           for (let i = 0; i < checks.equip.length; i++) {
@@ -2960,9 +3115,11 @@
             const h = heroesArr[c.heroIndex];
             const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
             const actualUid = (eqVal && typeof eqVal === 'object') ? String(eqVal.uid || eqVal.id || '') : (eqVal !== null && eqVal !== undefined ? String(eqVal) : '');
-            if (String(c.expectedUid || '') && actualUid !== String(c.expectedUid)) {
+            const matched = Boolean(c.expectedUid) && actualUid === String(c.expectedUid);
+            const sc = recordSlotProof('equip', c, actualUid, matched);
+            if (sc === 'REVERTIDO_PELO_HOST') {
               if (failedDomains.indexOf('equip') < 0) failedDomains.push('equip');
-              failedDetails.push(`equip:${c.heroName || c.heroIndex}.${c.slotKey}`);
+              failedDetails.push(`equip:${c.heroName || c.heroIndex}.${c.slotKey}(${c.prevUid || '-'}->${actualUid || '-'})`);
             }
           }
         }
@@ -2973,12 +3130,16 @@
             const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
             const eqObj = (eqVal && typeof eqVal === 'object') ? eqVal : (eqVal !== null && eqVal !== undefined ? findItemInSaveClone(parsed, eqVal) : null);
             const cardsArr = eqObj && Array.isArray(eqObj.cards) ? eqObj.cards : [];
-            const found = cardsArr.some((cd) => {
+            const foundCard = cardsArr.find((cd) => {
               if (!cd) return false;
               if (typeof cd === 'string') return cd === String(c.expectedItemId || '') || cd === String(c.expectedUid || '');
               return String(cd.uid || cd.id || '') === String(c.expectedUid || '') || getItemDefId(cd) === String(c.expectedItemId || '');
             });
-            if (!found) {
+            const actualUid = foundCard
+              ? (typeof foundCard === 'string' ? foundCard : String(foundCard.uid || foundCard.id || getItemDefId(foundCard) || ''))
+              : (cardsArr[0] ? (typeof cardsArr[0] === 'string' ? cardsArr[0] : String(cardsArr[0].uid || cardsArr[0].id || '')) : '');
+            const sc = recordSlotProof('cards', c, actualUid, Boolean(foundCard));
+            if (sc === 'REVERTIDO_PELO_HOST') {
               if (failedDomains.indexOf('cards') < 0) failedDomains.push('cards');
               failedDetails.push(`cards:${c.heroName || c.heroIndex}.${c.slotKey}`);
             }
@@ -2991,12 +3152,16 @@
             const eqVal = h && isPlainObject(h.equip) ? h.equip[c.nativeKey || c.slotKey] : null;
             const eqObj = (eqVal && typeof eqVal === 'object') ? eqVal : (eqVal !== null && eqVal !== undefined ? findItemInSaveClone(parsed, eqVal) : null);
             const gemsArr = eqObj && Array.isArray(eqObj.gems) ? eqObj.gems : [];
-            const found = gemsArr.some((gm) => {
+            const foundGem = gemsArr.find((gm) => {
               if (!gm) return false;
               if (typeof gm === 'string') return gm === String(c.expectedUid || '');
               return String(gm.uid || gm.id || '') === String(c.expectedUid || '') || getItemDefId(gm) === String(c.expectedItemId || '');
             });
-            if (!found) {
+            const actualUid = foundGem
+              ? (typeof foundGem === 'string' ? foundGem : String(foundGem.uid || foundGem.id || getItemDefId(foundGem) || ''))
+              : (gemsArr[0] ? (typeof gemsArr[0] === 'string' ? gemsArr[0] : String(gemsArr[0].uid || gemsArr[0].id || '')) : '');
+            const sc = recordSlotProof('gems', c, actualUid, Boolean(foundGem));
+            if (sc === 'REVERTIDO_PELO_HOST') {
               if (failedDomains.indexOf('gems') < 0) failedDomains.push('gems');
               failedDetails.push(`gems:${c.heroName || c.heroIndex}.${c.slotKey}`);
             }
@@ -3013,6 +3178,9 @@
             if (branchMismatch || spMismatch) {
               if (failedDomains.indexOf('skills') < 0) failedDomains.push('skills');
               failedDetails.push(`skills:${c.heroName || c.heroIndex}`);
+              if (c.stepId) stepProofs[c.stepId] = { statusCode: 'REVERTIDO_PELO_HOST', detailPt: `Skills revertidas (${actualBranch || '-'})`, detailEn: `Skills reverted (${actualBranch || '-'})` };
+            } else if (c.stepId) {
+              stepProofs[c.stepId] = { statusCode: 'CONFIRMADO_NO_SAVE', detailPt: `Skills confirmadas no save (${actualBranch || 'pts'})`, detailEn: `Skills confirmed in save (${actualBranch || 'pts'})` };
             }
           }
         }
@@ -3024,11 +3192,22 @@
             if (c.expectedStatPoints !== null && actualPts !== Number(c.expectedStatPoints)) {
               if (failedDomains.indexOf('stats') < 0) failedDomains.push('stats');
               failedDetails.push(`stats:${c.heroName || c.heroIndex}`);
+              if (c.stepId) stepProofs[c.stepId] = { statusCode: 'REVERTIDO_PELO_HOST', detailPt: `Atributos revertidos (livres: ${actualPts})`, detailEn: `Stats reverted (free: ${actualPts})` };
+            } else if (c.stepId) {
+              stepProofs[c.stepId] = { statusCode: 'CONFIRMADO_NO_SAVE', detailPt: `Atributos confirmados no save (livres: ${actualPts})`, detailEn: `Stats confirmed in save (free: ${actualPts})` };
             }
           }
         }
       }
 
+      const equipConfirmation = {
+        confirmedCount: eqConfirmed,
+        totalEquipSlots: equipEntries.length,
+        revertedCount: eqReverted,
+        noOpCount: eqNoOp,
+        failedCount: 0,
+        entries: equipEntries,
+      };
       const reverted = !partyMatches || !seqOk || failedDomains.length > 0;
       const reason = !partyMatches
         ? 'party_reverted'
@@ -3040,6 +3219,8 @@
         failedDomains,
         revertedDomains: failedDomains,
         failedDetails,
+        equipConfirmation,
+        stepProofs,
         saveKeyMasked: maskStorageKeyName(p.saveKey),
         expectedSaveSeq: p.expectedSaveSeq,
         actualSaveSeq,
@@ -3078,17 +3259,29 @@
     let newlyReverted = 0;
     if (Array.isArray(log.steps)) {
       log.steps.forEach((st) => {
-        if (!st || (st.status !== 'ok' && st.statusCode !== 'APLICADO')) return;
+        if (!st || (st.status !== 'ok' && st.statusCode !== 'APLICADO' && st.statusCode !== 'CONFIRMADO_NO_SAVE')) return;
         const cat = String(st.category || 'equip');
-        if (revertAll || failedDomains.indexOf(cat) >= 0) {
+        const proof = rb.stepProofs && st.id ? rb.stepProofs[st.id] : null;
+        if (revertAll || failedDomains.indexOf(cat) >= 0 || (proof && proof.statusCode === 'REVERTIDO_PELO_HOST')) {
           st.status = 'failed';
           st.statusCode = 'REVERTIDO_PELO_HOST';
           st.reasonCode = reasonCode || 'host_overwrote_storage';
-          st.detailPt = detailPt;
-          st.detailEn = detailEn;
+          if (proof) {
+            st.prevUid = proof.prevUid;
+            st.expectedUid = proof.expectedUid;
+            st.actualUid = proof.actualUid;
+            st.detailPt = proof.detailPt || detailPt;
+            st.detailEn = proof.detailEn || detailEn;
+          } else {
+            st.detailPt = detailPt;
+            st.detailEn = detailEn;
+          }
           newlyReverted++;
         }
       });
+    }
+    if (rb.equipConfirmation) {
+      log.equipConfirmation = rb.equipConfirmation;
     }
     const prevOk = num(log.okCount, 0);
     const revDelta = newlyReverted > 0 ? newlyReverted : prevOk;
@@ -3156,6 +3349,7 @@
             expectedParty: payload.expectedParty,
             prevParty: payload.prevParty,
             prevSaveSeq: payload.prevSaveSeq,
+            expectedChecks: payload.expectedChecks || null,
             committedAt: payload.committedAt,
           }));
         }
@@ -3208,6 +3402,19 @@
       log.hostReverted = false;
       log.needsReload = false;
       log.readbackEvidence = Object.assign({ reasonCode: 'reload_persisted_ok' }, rb);
+      if (rb.equipConfirmation) log.equipConfirmation = rb.equipConfirmation;
+      if (Array.isArray(log.steps) && rb.stepProofs) {
+        log.steps.forEach((st) => {
+          const proof = st && st.id ? rb.stepProofs[st.id] : null;
+          if (!proof) return;
+          st.statusCode = proof.statusCode;
+          if (proof.prevUid !== undefined) st.prevUid = proof.prevUid;
+          if (proof.expectedUid !== undefined) st.expectedUid = proof.expectedUid;
+          if (proof.actualUid !== undefined) st.actualUid = proof.actualUid;
+          st.detailPt = proof.detailPt;
+          st.detailEn = proof.detailEn;
+        });
+      }
       log.liveSyncDetailPt = `Persistencia confirmada apos reload (${rb.saveKeyMasked}, saveSeq=${rb.actualSaveSeq}).`;
       log.liveSyncDetailEn = `Persistence confirmed after reload (${rb.saveKeyMasked}, saveSeq=${rb.actualSaveSeq}).`;
       recordExecutionLog(log);
@@ -9287,22 +9494,52 @@
 
         let res = tryExecuteViaGameBridge(act);
         if (!res.executed && res.reason === 'no_live_bridge') {
+          const prevHeroRef = Array.isArray(saveClone.heroes) ? saveClone.heroes[act.heroIndex] : null;
+          // Capture prevUid(s) BEFORE mutating saveClone
+          const preEquipEntries = [];
+          let preCardUid = '';
+          let preGemUid = '';
+          if (prevHeroRef && cat === 'equip') {
+            const preSlots = act.kind === 'acc_pair' ? ['acc1', 'acc2'] : [act.slotKey];
+            preSlots.forEach((sk) => {
+              const pe = resolveEquipEntry(prevHeroRef, sk, invMap);
+              preEquipEntries.push({ slotKey: sk, nativeKey: pe.nativeKey || sk, prevUid: pe.uid ? String(pe.uid) : '' });
+            });
+          } else if (prevHeroRef && cat === 'cards') {
+            const pe = resolveEquipEntry(prevHeroRef, act.slotKey, invMap);
+            const eqObj = pe.item;
+            const c0 = eqObj && Array.isArray(eqObj.cards) ? eqObj.cards[0] : null;
+            preCardUid = c0 ? (typeof c0 === 'string' ? c0 : String(c0.uid || c0.id || '')) : '';
+          } else if (prevHeroRef && cat === 'gems') {
+            const pe = resolveEquipEntry(prevHeroRef, act.slotKey, invMap);
+            const eqObj = pe.item;
+            const g0 = eqObj && Array.isArray(eqObj.gems) ? eqObj.gems[0] : null;
+            preGemUid = g0 ? (typeof g0 === 'string' ? g0 : String(g0.uid || g0.id || '')) : '';
+          }
           res = applyActionToSaveV3Clone(saveClone, act, invMap, minRefine);
           if (res.executed) {
             saveMutatedCount++;
             const cHero = Array.isArray(saveClone.heroes) ? saveClone.heroes[act.heroIndex] : null;
             if (cat === 'equip') {
-              const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
-              expectedChecks.equip.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '' });
+              if (act.kind === 'acc_pair') {
+                const pe1 = preEquipEntries[0] || { slotKey: 'acc1', nativeKey: 'acc1', prevUid: '' };
+                const pe2 = preEquipEntries[1] || { slotKey: 'acc2', nativeKey: 'acc2', prevUid: '' };
+                if (act.toUid) expectedChecks.equip.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: 'acc1', nativeKey: pe1.nativeKey, prevUid: pe1.prevUid, expectedUid: String(act.toUid) });
+                if (act.toUid2) expectedChecks.equip.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: 'acc2', nativeKey: pe2.nativeKey, prevUid: pe2.prevUid, expectedUid: String(act.toUid2) });
+              } else {
+                const pe0 = preEquipEntries[0] || { slotKey: act.slotKey, nativeKey: act.slotKey, prevUid: '' };
+                expectedChecks.equip.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: pe0.nativeKey, prevUid: pe0.prevUid, expectedUid: String(act.toUid || '') });
+              }
             } else if (cat === 'cards') {
               const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
-              expectedChecks.cards.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '', expectedItemId: act.toItemId || '' });
+              expectedChecks.cards.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, prevUid: preCardUid, expectedUid: String(act.toUid || ''), expectedItemId: String(act.toItemId || '') });
             } else if (cat === 'gems') {
               const curE = cHero ? resolveEquipEntry(cHero, act.slotKey, invMap) : {};
-              expectedChecks.gems.push({ heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, expectedUid: act.toUid || '', expectedItemId: act.toItemId || '' });
+              expectedChecks.gems.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, prevUid: preGemUid, expectedUid: String(act.toUid || ''), expectedItemId: String(act.toItemId || '') });
             } else if (cat === 'skills' && cHero) {
               const skField = Object.prototype.hasOwnProperty.call(cHero, 'skillPoints') ? 'skillPoints' : (Object.prototype.hasOwnProperty.call(cHero, 'unspentSkillPoints') ? 'unspentSkillPoints' : '');
               expectedChecks.skills.push({
+                stepId: act.id,
                 heroIndex: act.heroIndex,
                 heroName: act.heroName,
                 expectedBranch: isPlainObject(cHero.loadout) && cHero.loadout.branch ? String(cHero.loadout.branch) : '',
@@ -9314,6 +9551,7 @@
                 : (Object.prototype.hasOwnProperty.call(cHero, 'attributePoints') ? 'attributePoints'
                   : (Object.prototype.hasOwnProperty.call(cHero, 'freeStats') ? 'freeStats' : ''));
               expectedChecks.stats.push({
+                stepId: act.id,
                 heroIndex: act.heroIndex,
                 heroName: act.heroName,
                 statField,
@@ -9335,12 +9573,28 @@
             toLabel: act.toLabel,
             transferLabel: xferLbl,
             status: 'ok',
-            statusCode: 'APLICADO',
+            statusCode: res.channel === 'save_v3' ? 'PENDING_READBACK' : 'APLICADO',
             reasonCode: res.reason,
-            detailPt: res.channel === 'save_v3' ? 'Aplicado no save v3 do jogo' : 'Aplicado no jogo (bridge)',
-            detailEn: res.channel === 'save_v3' ? 'Applied to game save v3' : 'Applied in game (bridge)',
+            detailPt: res.channel === 'save_v3' ? 'Gravado — aguardando confirmacao de leitura' : 'Aplicado no jogo (bridge)',
+            detailEn: res.channel === 'save_v3' ? 'Written — awaiting readback confirmation' : 'Applied in game (bridge)',
           });
           pushHistory({ kind: 'auto_equip', status: 'ok', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+        } else if (res.isNoOp === true || res.reason === 'no_op_same_uid') {
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            transferLabel: xferLbl,
+            status: 'no_op',
+            statusCode: 'NO_OP',
+            reasonCode: res.reason,
+            detailPt: 'Sem alteracao (item ja estava no slot)',
+            detailEn: 'No change (item already in slot)',
+          });
+          pushHistory({ kind: 'auto_equip', status: 'no_op', detail: `${act.heroName} [${act.slotKey}] (NO_OP)` });
         } else if (isVetoReason(res.reason)) {
           vetoedCount++;
           steps.push({
@@ -9408,6 +9662,31 @@
         }
         commitReadback = commitRes.readback || null;
         liveSyncResult = commitRes.liveSync || null;
+        // Stamp every save_v3 step strictly from real readback proof (CONFIRMADO_NO_SAVE / REVERTIDO_PELO_HOST / NO_OP / FALHOU)
+        const proofs = (commitReadback && commitReadback.stepProofs) ? commitReadback.stepProofs : {};
+        steps.forEach((st) => {
+          if (!st || st.statusCode !== 'PENDING_READBACK') return;
+          const proof = proofs[st.id];
+          if (proof) {
+            st.statusCode = proof.statusCode;
+            if (proof.prevUid !== undefined) st.prevUid = proof.prevUid;
+            if (proof.expectedUid !== undefined) st.expectedUid = proof.expectedUid;
+            if (proof.actualUid !== undefined) st.actualUid = proof.actualUid;
+            st.detailPt = proof.detailPt;
+            st.detailEn = proof.detailEn;
+            if (proof.statusCode === 'NO_OP') { st.status = 'no_op'; okCount = Math.max(0, okCount - 1); }
+            else if (proof.statusCode === 'REVERTIDO_PELO_HOST') { st.status = 'failed'; okCount = Math.max(0, okCount - 1); failedCount++; }
+          } else if (commitReadback && commitReadback.ok) {
+            st.statusCode = 'CONFIRMADO_NO_SAVE';
+            st.detailPt = 'Confirmado no save v3 (readback OK)';
+            st.detailEn = 'Confirmed in save v3 (readback OK)';
+          } else {
+            st.status = 'failed';
+            st.statusCode = 'FALHOU';
+            okCount = Math.max(0, okCount - 1);
+            failedCount++;
+          }
+        });
         STATE.needsGameReloadHint = Boolean(!liveSyncResult || !liveSyncResult.liveSyncOk);
         invalidateSimCaches();
       } else {
@@ -9435,6 +9714,8 @@
         liveSyncOk: liveSyncResult ? Boolean(liveSyncResult.liveSyncOk) : (saveMutatedCount === 0),
         hostReverted: false,
         revertedCount: 0,
+        noOpCount: steps.filter((s) => s && s.statusCode === 'NO_OP').length,
+        equipConfirmation: commitReadback && commitReadback.equipConfirmation ? commitReadback.equipConfirmation : null,
         readbackEvidence: commitReadback,
         liveSyncChannel: liveSyncResult ? liveSyncResult.channel : null,
         liveSyncDetailPt: liveSyncResult ? liveSyncResult.detailPt : null,
@@ -9838,6 +10119,35 @@
     return L('Pronto para aplicar alteracoes no jogo.', 'Ready to apply changes in game.');
   }
 
+  function renderEquipConfirmationCard() {
+    const log = STATE.lastExecutionLog;
+    const ec = log && log.equipConfirmation ? log.equipConfirmation : null;
+    if (!ec || !num(ec.totalEquipSlots, 0)) return '';
+    const allConfirmed = ec.confirmedCount === ec.totalEquipSlots && num(ec.revertedCount, 0) === 0;
+    const hasRevert = num(ec.revertedCount, 0) > 0;
+    const badgeCls = hasRevert ? 'err' : (allConfirmed ? 'ok' : 'warn');
+    const headline = L(
+      `${ec.confirmedCount}/${ec.totalEquipSlots} slots confirmados no save`,
+      `${ec.confirmedCount}/${ec.totalEquipSlots} slots confirmed in save`
+    );
+    const rowsHtml = (ec.entries || []).slice(0, 12).map((en) => {
+      const eCls = en.statusCode === 'CONFIRMADO_NO_SAVE' ? 'ok' : (en.statusCode === 'NO_OP' ? 'warn' : 'err');
+      return `<div class="rio-mono" style="border-top:1px solid rgba(90,104,148,0.3);padding:2px 0;">
+        <span class="rio-badge ${eCls}">${esc(en.statusCode)}</span>
+        <strong>${esc(en.heroName)} · ${esc(humanSlotLabel(en.slotKey))}</strong>:
+        ${esc(en.prevUid)} → ${esc(en.actualUid)}
+      </div>`;
+    }).join('');
+    return `<div class="rio-card" style="margin-bottom:7px;border-color:${hasRevert ? 'rgba(235,87,87,0.7)' : (allConfirmed ? 'rgba(60,208,112,0.55)' : 'rgba(240,168,60,0.6)')};">
+      <div class="rio-row" style="margin-bottom:3px;">
+        <strong>${esc(headline)}</strong>
+        <span class="rio-badge ${badgeCls}">${hasRevert ? L('Revertido', 'Reverted') : (allConfirmed ? L('Confirmado', 'Confirmed') : L('Parcial', 'Partial'))}</span>
+      </div>
+      ${hasRevert ? `<div class="rio-sub" style="color:#ffb3ba;margin-bottom:3px;">${L('O jogo reverteu um ou mais equipamentos/cartas/gemas.', 'The game reverted one or more items/cards/gems.')}</div>` : ''}
+      <div class="rio-list" style="max-height:115px;">${rowsHtml}</div>
+    </div>`;
+  }
+
   function renderLastExecutionLogCard() {
     const log = STATE.lastExecutionLog;
     if (!log) return '';
@@ -9848,8 +10158,8 @@
     const backupTxt = log.backupKey ? ` · Backup: ${log.backupKey}` : '';
     const vetoedNum = num(log.vetoedCount, 0);
     const stepRows = (log.steps || []).slice(0, 16).map((st) => {
-      const code = st.statusCode || (st.status === 'ok' ? 'APLICADO' : (st.status === 'pending_in_game' ? 'MANUAL' : (st.status === 'vetoed' ? 'VETADO' : 'FALHOU')));
-      const badgeCls = code === 'APLICADO' ? 'ok' : (code === 'MANUAL' ? 'warn' : (code === 'VETADO' ? 'veto' : 'err'));
+      const code = st.statusCode || (st.status === 'ok' ? 'CONFIRMADO_NO_SAVE' : (st.status === 'no_op' ? 'NO_OP' : (st.status === 'pending_in_game' ? 'MANUAL' : (st.status === 'vetoed' ? 'VETADO' : 'FALHOU'))));
+      const badgeCls = (code === 'APLICADO' || code === 'CONFIRMADO_NO_SAVE') ? 'ok' : ((code === 'MANUAL' || code === 'NO_OP') ? 'warn' : (code === 'VETADO' ? 'veto' : 'err'));
       const detail = getLang() === 'en' ? (st.detailEn || st.reasonCode || '') : (st.detailPt || st.reasonCode || '');
       const xfer = st.transferLabel || `${st.fromLabel || '-'} -> ${st.toLabel || '-'}`;
       return `<div class="rio-mono" style="border-top:1px solid rgba(90,104,148,0.35);padding:3px 0;">
@@ -10570,6 +10880,7 @@
         </button>
       </div>
       ${conflictBox}
+      ${renderEquipConfirmationCard()}
       ${renderLastExecutionLogCard()}
       ${renderGroup(L('Equipamentos (10 slots)', 'Equipment (10 slots)'), eqList)}
       ${renderGroup(L('Gemas', 'Gems'), gemList)}
@@ -10897,6 +11208,7 @@
           <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN -> PT-BR' : 'PT-BR -> EN'}</button>
         </div>
       </div>
+      ${renderEquipConfirmationCard()}
       ${renderLastExecutionLogCard()}
       <details class="rio-details" style="margin-bottom:8px;">
         <summary>
