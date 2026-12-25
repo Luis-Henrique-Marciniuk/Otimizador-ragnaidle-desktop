@@ -30,6 +30,7 @@ namespace RagnaIdleDesktop
 
         private readonly ToolTip _toolTip;
         private readonly Panel _hubBar;
+        private readonly PictureBox _brandCrest;
         private readonly FlowLayoutPanel _tabsFlow;
         private readonly FlowLayoutPanel _controlsFlow;
         private readonly HubPillButton _addTabBtn;
@@ -535,6 +536,29 @@ namespace RagnaIdleDesktop
             _hubBar.Controls.Add(_tabsFlow);
             _hubBar.Controls.Add(_controlsFlow);
 
+            _brandCrest = new PictureBox();
+            _brandCrest.Dock = DockStyle.Left;
+            _brandCrest.Width = 34;
+            _brandCrest.BackColor = ColMidnight;
+            _brandCrest.SizeMode = PictureBoxSizeMode.CenterImage;
+            _brandCrest.Padding = new Padding(2, 6, 4, 6);
+            if (_appIcon != null)
+            {
+                try
+                {
+                    using (Icon smallIco = new Icon(_appIcon, 24, 24))
+                    {
+                        _brandCrest.Image = smallIco.ToBitmap();
+                    }
+                }
+                catch
+                {
+                    try { _brandCrest.Image = _appIcon.ToBitmap(); } catch { }
+                }
+            }
+            _toolTip.SetToolTip(_brandCrest, "Otimizador RagnaIdle v" + GeneratedVersion.AppVersion);
+            _hubBar.Controls.Add(_brandCrest);
+
             _updateBanner = new Panel();
             _updateBanner.Dock = DockStyle.Top;
             _updateBanner.Height = 38;
@@ -642,6 +666,10 @@ namespace RagnaIdleDesktop
 
         private void OnHubBarPaint(object sender, PaintEventArgs e)
         {
+            using (Pen goldPen = new Pen(Color.FromArgb(148, 122, 62), 1f))
+            {
+                e.Graphics.DrawLine(goldPen, 0, _hubBar.Height - 2, _hubBar.Width, _hubBar.Height - 2);
+            }
             using (Pen pen = new Pen(Color.FromArgb(62, 74, 114), 1f))
             {
                 e.Graphics.DrawLine(pen, 0, _hubBar.Height - 1, _hubBar.Width, _hubBar.Height - 1);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.2
+// @version      1.0.5
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.5';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -56,6 +56,7 @@
     combatTelemetryPrefix: 'rio.combatTelemetry::',
     dailyRotationPrefix: 'rio.dailyRotation::',
     guildBossOverridePrefix: 'rio.guildBossOverride::',
+    lastExecLogPrefix: 'rio.lastExecLog::',
     saveBackupPrefix: 'rio.lastSaveBackup::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
@@ -515,6 +516,13 @@
         confidence: 'medium',
         pt: 'Os 4 tipos dinamicos de Boss do Cla (Igneo/Bruto, Sombrio/Morto-Vivo, Celestial/Anjo, Arcano/Dragao) com deteccao ao vivo via save v3/DOM, fallback de GET publico anonimo em /wiki (credentials: omit, cache diario) e seletor manual de contingencia por perfil.',
         en: '4 dynamic Guild Boss types (Infernal/Brute, Umbral/Undead, Celestial/Angel, Arcane/Dragon) detected live via save v3/DOM, anonymous public GET fallback on /wiki (credentials: omit, daily cache), and per-profile manual fallback selector.',
+      },
+      {
+        key: 'survivalHardGate',
+        source: 'wiki_official',
+        confidence: 'high',
+        pt: 'Hard-gate de sobrevivencia antes do ranking DPS-first: preserva Tank elegivel em risco de wipe, frontlineBreak ou gap de EHP/mitigacao; survivalVerdict unico alimenta topo, GAP, Por que este time? e Matriz sem contradicoes.',
+        en: 'Survival hard-gate before DPS-first ranking: preserves an eligible Tank on wipe risk, frontlineBreak, or EHP/mitigation gap; single survivalVerdict feeds top strip, GAP, Why this team?, and Matrix without contradictions.',
       },
     ],
   };
@@ -1756,14 +1764,20 @@
     return getAllowAutoApply() && !getManualChecklistMode();
   }
 
-  function setAllowAutoApply(enabled) {
+  function setAllowAutoApply(enabled, opts) {
     const flag = !!enabled;
+    const wasEnabled = getAllowAutoApply();
     const patch = { allowAutoApply: flag };
     if (flag) patch.manualChecklistMode = false;
     patchProfileConfig(patch);
+    const shouldImmediateApply = flag && !wasEnabled && !(opts && opts.skipImmediateApply) && !!STATE.save && !STATE.disposed;
+    if (shouldImmediateApply) {
+      applyPartyAtomicAndAutoEquip({ trigger: 'toggle_allow_auto' });
+      return flag;
+    }
     showToast(
       flag
-        ? L('Auto-equipar / aplicar ativado (executa apenas ao clicar em aprovar/aplicar).', 'Auto-equip / apply enabled (runs only when you click approve/apply).')
+        ? L('Auto-equipar / aplicar ativado (reexecute quando quiser pelos botoes).', 'Auto-equip / apply enabled (re-run anytime via tab buttons).')
         : L('Auto-equipar / aplicar desativado.', 'Auto-equip / apply disabled.'),
       flag ? 'ok' : 'warn'
     );
@@ -1964,7 +1978,7 @@
     if (cat === 'gems') {
       const cur = resolveEquipEntry(hero, action.slotKey, invMap);
       const eqRaw = isPlainObject(hero.equip) ? hero.equip[cur.nativeKey || action.slotKey] : null;
-      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : null;
+      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : (eqRaw !== null && eqRaw !== undefined ? findItemInSaveClone(saveClone, eqRaw) : null);
       if (!targetEq) return { executed: false, reason: 'manual_gem_socket_missing' };
       const hasSocket = Array.isArray(targetEq.gems) || num(targetEq.gemSlots !== undefined ? targetEq.gemSlots : targetEq.sockets, 0) > 0;
       if (!hasSocket) return { executed: false, reason: 'manual_gem_socket_missing' };
@@ -1982,7 +1996,7 @@
     if (cat === 'cards') {
       const cur = resolveEquipEntry(hero, action.slotKey, invMap);
       const eqRaw = isPlainObject(hero.equip) ? hero.equip[cur.nativeKey || action.slotKey] : null;
-      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : null;
+      const targetEq = (eqRaw && typeof eqRaw === 'object') ? eqRaw : (eqRaw !== null && eqRaw !== undefined ? findItemInSaveClone(saveClone, eqRaw) : null);
       if (!targetEq) return { executed: false, reason: 'manual_card_socket_missing' };
       const hasSocket = Array.isArray(targetEq.cards) || num(targetEq.cardSlots !== undefined ? targetEq.cardSlots : targetEq.slots, 0) > 0;
       if (!hasSocket) return { executed: false, reason: 'manual_card_socket_missing' };
@@ -2053,6 +2067,329 @@
     return { executed: false, reason: 'unsupported_category' };
   }
 
+  function isSaveLikeObject(obj) {
+    return !!(obj && typeof obj === 'object' && (
+      Array.isArray(obj.heroes)
+      || Array.isArray(obj.party)
+      || Object.prototype.hasOwnProperty.call(obj, 'saveSeq')
+    ));
+  }
+
+  function applyMutatedSaveFields(target, mutatedSave) {
+    if (!target || typeof target !== 'object' || !mutatedSave || typeof mutatedSave !== 'object') return false;
+    let touched = false;
+    const keys = ['saveSeq', 'worldEpoch', 'party', 'heroes', 'inventory', 'gems', 'cards', 'bag', 'items', 'ascension', 'currentMap'];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!Object.prototype.hasOwnProperty.call(mutatedSave, k)) continue;
+      if (k === 'saveSeq' || k === 'worldEpoch' || k === 'party' || k === 'heroes' || Object.prototype.hasOwnProperty.call(target, k)) {
+        try {
+          target[k] = mutatedSave[k];
+          touched = true;
+        } catch (_) { /* ignore frozen/read-only property */ }
+      }
+    }
+    return touched;
+  }
+
+  function checkPartyEqual(liveParty, targetParty) {
+    if (!Array.isArray(targetParty)) return true;
+    if (!Array.isArray(liveParty)) return true; // store tracks saveSeq only
+    if (liveParty.length !== targetParty.length) return false;
+    for (let i = 0; i < targetParty.length; i++) {
+      if (String(liveParty[i]) !== String(targetParty[i])) return false;
+    }
+    return true;
+  }
+
+  function readLiveHostStateProbe(targetSeq, targetParty) {
+    const checkCandidate = (obj, source) => {
+      if (!obj || typeof obj !== 'object') return null;
+      const saveObj = isSaveLikeObject(obj)
+        ? obj
+        : (isSaveLikeObject(obj.save) ? obj.save : (isSaveLikeObject(obj.game) ? obj.game : (isSaveLikeObject(obj.data) ? obj.data : null)));
+      if (!saveObj) return null;
+      const liveSeq = saveObj.saveSeq !== undefined && Number.isFinite(Number(saveObj.saveSeq))
+        ? Number(saveObj.saveSeq)
+        : null;
+      const partyMatches = checkPartyEqual(saveObj.party, targetParty);
+      return { found: true, liveSeq, partyMatches, source };
+    };
+
+    try {
+      const bridgeNames = ['__ragnaidleBridge', 'ragnaidle', '__RAGNAIDLE__'];
+      for (let i = 0; i < bridgeNames.length; i++) {
+        const bName = bridgeNames[i];
+        const br = window[bName];
+        if (!br || typeof br !== 'object') continue;
+        let stateCandidate = null;
+        if (typeof br.getSave === 'function') {
+          try { stateCandidate = br.getSave(); } catch (_) { /* ignore */ }
+        }
+        if (!stateCandidate && typeof br.getState === 'function') {
+          try { stateCandidate = br.getState(); } catch (_) { /* ignore */ }
+        }
+        if (!stateCandidate && br.save) stateCandidate = br.save;
+        if (!stateCandidate && br.state) stateCandidate = br.state;
+        const checked = checkCandidate(stateCandidate, `bridge:${bName}`);
+        if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+        if (checked) return checked;
+      }
+    } catch (_) { /* ignore */ }
+
+    try {
+      const storeNames = ['__GAME_STATE__', '__STORE__', '__RAGNAIDLE_STORE__', 'gameState', 'saveData', 'appState', 'store'];
+      for (let i = 0; i < storeNames.length; i++) {
+        const sName = storeNames[i];
+        const st = window[sName];
+        if (!st || typeof st !== 'object') continue;
+        let stateCandidate = st;
+        if (typeof st.getState === 'function') {
+          try { stateCandidate = st.getState(); } catch (_) { stateCandidate = st; }
+        }
+        const checked = checkCandidate(stateCandidate, `store:${sName}`);
+        if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+        if (checked) return checked;
+      }
+    } catch (_) { /* ignore */ }
+
+    try {
+      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        const roots = ['#root', '#app', '#game'];
+        for (let r = 0; r < roots.length; r++) {
+          const el = document.querySelector(roots[r]);
+          if (!el || el.id === ROOT_ID) continue;
+          const keys = Object.keys(el);
+          const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
+          if (!fiberKey) continue;
+          const queue = [el[fiberKey]];
+          let visited = 0;
+          while (queue.length > 0 && visited < 120) {
+            const node = queue.shift();
+            if (!node || typeof node !== 'object') continue;
+            visited++;
+            if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
+            const ms = node.memoizedState;
+            if (ms && typeof ms === 'object') {
+              const checked = checkCandidate(ms.memoizedState || ms.value || ms, 'react_fiber');
+              if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+            }
+            const pp = node.pendingProps || node.memoizedProps;
+            if (pp && typeof pp === 'object') {
+              const checked = checkCandidate(pp.save || pp.gameState || pp.state || pp.value, 'react_fiber');
+              if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+            }
+            if (node.child) queue.push(node.child);
+            if (node.sibling) queue.push(node.sibling);
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    return { found: false, liveSeq: null, partyMatches: false, source: 'none' };
+  }
+
+  function syncSaveToLiveGameHost(mutatedSave, saveKey, prevRaw, nextRaw) {
+    const targetSeq = mutatedSave && mutatedSave.saveSeq !== undefined && Number.isFinite(Number(mutatedSave.saveSeq))
+      ? Number(mutatedSave.saveSeq)
+      : null;
+    const targetParty = mutatedSave && Array.isArray(mutatedSave.party) ? mutatedSave.party : null;
+    let attemptedHook = false;
+    let primaryChannel = null;
+
+    // 1. Bridge hooks (preferred live host path)
+    try {
+      const bridgeNames = ['__ragnaidleBridge', 'ragnaidle', '__RAGNAIDLE__'];
+      const mutMethods = ['applySave', 'setSave', 'hydrateSave', 'replaceState', 'setState'];
+      for (let i = 0; i < bridgeNames.length; i++) {
+        const bName = bridgeNames[i];
+        const br = window[bName];
+        if (!br || typeof br !== 'object') continue;
+        for (let m = 0; m < mutMethods.length; m++) {
+          const fnName = mutMethods[m];
+          if (typeof br[fnName] === 'function') {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `bridge:${bName}.${fnName}`;
+            try {
+              if (fnName === 'setState') {
+                br[fnName]((prev) => (prev && typeof prev === 'object' ? Object.assign({}, prev, mutatedSave) : mutatedSave));
+              } else {
+                br[fnName](mutatedSave, { saveKey, saveSeq: targetSeq });
+              }
+            } catch (_) { /* ignore */ }
+            break;
+          }
+        }
+        if (typeof br.refreshState === 'function') {
+          attemptedHook = true;
+          if (!primaryChannel) primaryChannel = `bridge:${bName}.refreshState`;
+          try { br.refreshState(); } catch (_) { /* ignore */ }
+        } else if (typeof br.reloadSave === 'function') {
+          attemptedHook = true;
+          if (!primaryChannel) primaryChannel = `bridge:${bName}.reloadSave`;
+          try { br.reloadSave(); } catch (_) { /* ignore */ }
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    // 2. Global stores (Zustand/Redux or plain save objects)
+    try {
+      const storeNames = ['__GAME_STATE__', '__STORE__', '__RAGNAIDLE_STORE__', 'gameState', 'saveData', 'appState', 'store'];
+      for (let i = 0; i < storeNames.length; i++) {
+        const sName = storeNames[i];
+        const st = window[sName];
+        if (!st || typeof st !== 'object') continue;
+        if (typeof st.setState === 'function') {
+          const cur = typeof st.getState === 'function' ? st.getState() : null;
+          if (isSaveLikeObject(cur) || (cur && (isSaveLikeObject(cur.save) || isSaveLikeObject(cur.game) || isSaveLikeObject(cur.data)))) {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `store:${sName}.setState`;
+            try {
+              st.setState((prev) => {
+                if (isSaveLikeObject(prev)) {
+                  const next = Object.assign({}, prev);
+                  applyMutatedSaveFields(next, mutatedSave);
+                  return next;
+                }
+                if (prev && isSaveLikeObject(prev.save)) {
+                  return Object.assign({}, prev, { save: mutatedSave });
+                }
+                if (prev && isSaveLikeObject(prev.game)) {
+                  return Object.assign({}, prev, { game: mutatedSave });
+                }
+                if (prev && isSaveLikeObject(prev.data)) {
+                  return Object.assign({}, prev, { data: mutatedSave });
+                }
+                return prev;
+              });
+            } catch (_) { /* ignore */ }
+          }
+        } else if (isSaveLikeObject(st)) {
+          if (applyMutatedSaveFields(st, mutatedSave)) {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `store:${sName}`;
+          }
+        } else if (isSaveLikeObject(st.save)) {
+          if (applyMutatedSaveFields(st.save, mutatedSave)) {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `store:${sName}.save`;
+          }
+        } else if (isSaveLikeObject(st.game)) {
+          if (applyMutatedSaveFields(st.game, mutatedSave)) {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `store:${sName}.game`;
+          }
+        } else if (isSaveLikeObject(st.data)) {
+          if (applyMutatedSaveFields(st.data, mutatedSave)) {
+            attemptedHook = true;
+            if (!primaryChannel) primaryChannel = `store:${sName}.data`;
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    // 3. Bounded React Fiber probe (<= 120 nodes, excluding #rio-root)
+    try {
+      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        const roots = ['#root', '#app', '#game'];
+        for (let r = 0; r < roots.length; r++) {
+          const el = document.querySelector(roots[r]);
+          if (!el || el.id === ROOT_ID) continue;
+          const keys = Object.keys(el);
+          const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$') || k.startsWith('__reactInternalInstance$'));
+          if (!fiberKey) continue;
+          const queue = [el[fiberKey]];
+          let visited = 0;
+          let patchedFiber = false;
+          while (queue.length > 0 && visited < 120) {
+            const node = queue.shift();
+            if (!node || typeof node !== 'object') continue;
+            visited++;
+            if (node.stateNode && node.stateNode.id === ROOT_ID) continue;
+            let ms = node.memoizedState;
+            let chainGuard = 0;
+            while (ms && typeof ms === 'object' && chainGuard < 16) {
+              chainGuard++;
+              const val = ms.memoizedState;
+              if (isSaveLikeObject(val)) {
+                if (applyMutatedSaveFields(val, mutatedSave)) {
+                  attemptedHook = true;
+                  patchedFiber = true;
+                  if (!primaryChannel) primaryChannel = 'react_fiber';
+                }
+                if (ms.queue && typeof ms.queue.dispatch === 'function') {
+                  try { ms.queue.dispatch(mutatedSave); } catch (_) { /* ignore */ }
+                }
+              }
+              ms = ms.next;
+            }
+            if (patchedFiber) break;
+            if (node.child) queue.push(node.child);
+            if (node.sibling) queue.push(node.sibling);
+          }
+          if (patchedFiber) break;
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    // 4. Broadcast storage & custom sync events so listeners refresh live
+    try {
+      if (typeof StorageEvent === 'function' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new StorageEvent('storage', { key: saveKey, oldValue: prevRaw, newValue: nextRaw }));
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('ragnaidle:save-updated', { detail: { saveKey, saveSeq: targetSeq } }));
+        window.dispatchEvent(new CustomEvent('ragnaidle:state-sync', {
+          detail: {
+            saveKey,
+            saveSeq: targetSeq,
+            worldEpoch: mutatedSave ? mutatedSave.worldEpoch : null,
+            party: targetParty,
+            source: 'rio_live_sync',
+          },
+        }));
+      }
+    } catch (_) { /* ignore */ }
+
+    // 5. Post-sync live state readback verification
+    const probe = readLiveHostStateProbe(targetSeq, targetParty);
+    if (probe.found && targetSeq !== null && probe.liveSeq === targetSeq && probe.partyMatches) {
+      const ch = primaryChannel || probe.source || 'live_memory';
+      return {
+        liveSyncOk: true,
+        status: 'LIVE_SYNC_OK',
+        channel: ch,
+        liveSeq: probe.liveSeq,
+        targetSeq,
+        detailPt: `Sincronizado ao vivo em memoria (${ch}, saveSeq=${probe.liveSeq})`,
+        detailEn: `Live-synced in memory (${ch}, saveSeq=${probe.liveSeq})`,
+      };
+    }
+    if (attemptedHook || probe.found) {
+      const ch = primaryChannel || probe.source || 'bridge_pending';
+      return {
+        liveSyncOk: false,
+        status: 'LIVE_SYNC_PENDING',
+        channel: ch,
+        liveSeq: probe.liveSeq,
+        targetSeq,
+        detailPt: `Hook acionado (${ch}), aguardando confirmacao do host (liveSeq=${probe.liveSeq !== null ? probe.liveSeq : '-'} vs ${targetSeq !== null ? targetSeq : '-'})`,
+        detailEn: `Hook triggered (${ch}), awaiting host readback (liveSeq=${probe.liveSeq !== null ? probe.liveSeq : '-'} vs ${targetSeq !== null ? targetSeq : '-'})`,
+      };
+    }
+    return {
+      liveSyncOk: false,
+      status: 'FALLBACK_RELOAD',
+      channel: 'storage_only',
+      liveSeq: null,
+      targetSeq,
+      detailPt: 'Save v3 gravado com backup; sem hook em memoria do jogo (recarregue se necessario)',
+      detailEn: 'Save v3 written with backup; no in-memory game hook found (reload if needed)',
+    };
+  }
+
   // Strictly isolated save v3 commit — ONLY called on explicit user action inside executeApprovalBatchAtomic.
   function commitApprovedSaveV3(saveKey, mutatedSave) {
     if (!saveKey || !String(saveKey).startsWith(SAVE_PREFIX) || String(saveKey).endsWith('::guest')) {
@@ -2069,13 +2406,10 @@
         mutatedSave.saveSeq = Date.now();
       }
       const nextRaw = JSON.stringify(mutatedSave);
+      const backupKey = getSaveBackupStorageKey();
       window.localStorage.setItem(saveKey, nextRaw);
-      try {
-        if (typeof StorageEvent === 'function' && typeof window.dispatchEvent === 'function') {
-          window.dispatchEvent(new StorageEvent('storage', { key: saveKey, oldValue: prevRaw, newValue: nextRaw }));
-        }
-      } catch (_) { /* ignore */ }
-      return { ok: true, newSaveSeq: mutatedSave.saveSeq };
+      const liveSync = syncSaveToLiveGameHost(mutatedSave, saveKey, prevRaw, nextRaw);
+      return { ok: true, newSaveSeq: mutatedSave.saveSeq, backupKey, liveSync };
     } catch (_) {
       return { ok: false, reason: 'storage_write_failed' };
     }
@@ -2465,7 +2799,9 @@
     selectedHeroDetailId: '',
     queue: [],
     executionMode: 'readonly_sim',
-    lastExecutionLog: null,
+    executionProgress: null,
+    lastProgressTrace: [],
+    lastExecutionLog: lsGet(`${STORAGE_KEYS.lastExecLogPrefix}${getProfileId()}`, null),
     needsGameReloadHint: false,
     updateDiagnostics: {
       lastUpdateCheck: '',
@@ -3825,6 +4161,11 @@
     return created.slice(0, PARTY_SIZE);
   }
 
+  function getCanonicalItemId(item) {
+    if (!item || typeof item !== 'object') return '';
+    return String(item.aegis || item.defId || item.itemId || item.baseId || item.name || '').trim();
+  }
+
   function analyzeEquipOptimizations(save, opts) {
     const o = opts || {};
     const invMap = flushInventoryIndexSync(save);
@@ -3846,14 +4187,17 @@
     const candidates = [];
 
     const allFree = [];
+    const seenFreeUids = new Set();
+    const seenHeroSlots = new Set();
     invMap.forEach((meta, uid) => {
-      if (equippedUids.has(uid)) return;
+      if (equippedUids.has(uid) || seenFreeUids.has(uid)) return;
       const safety = classifyItemSafety(meta.item, minRefine);
       if (!safety.eligible) return;
+      seenFreeUids.add(uid);
       allFree.push(meta);
     });
 
-    // Also include unlocked/eligible gear parked on benched (non-candidate) heroes
+    // Also include unlocked/eligible gear parked on benched (non-candidate) heroes (deduplicated by uid and hero:slot)
     if (targetIndexSet) {
       for (let bh = 0; bh < heroes.length; bh++) {
         if (targetIndexSet.has(bh)) continue;
@@ -3864,7 +4208,11 @@
           const slot = CANONICAL_EQUIP_SLOTS[s];
           const bCur = resolveEquipEntry(bHero, slot, invMap);
           if (!bCur.item || !bCur.uid) continue;
+          const hsKey = `${bh}:${slot}`;
+          if (seenFreeUids.has(bCur.uid) || seenHeroSlots.has(hsKey)) continue;
           if (!classifyItemSafety(bCur.item, minRefine).eligible) continue;
+          seenFreeUids.add(bCur.uid);
+          seenHeroSlots.add(hsKey);
           allFree.push({
             uid: bCur.uid,
             item: bCur.item,
@@ -3945,6 +4293,8 @@
         const conf = computeConfidence(best.sc.unmapped.concat(curRes.unmapped));
         reservedUids.add(best.meta.uid);
         const fromSourcePrefix = best.meta.fromHeroName ? ` (${best.meta.fromHeroName})` : '';
+        const toItemId = getCanonicalItemId(best.meta.item);
+        const ownerHeroId = best.meta.fromHeroIndex !== undefined ? getHeroId(heroes[best.meta.fromHeroIndex], best.meta.fromHeroIndex) : '';
         candidates.push({
           id: `${h}:${slot}:${cur.uid || 'empty'}:${best.meta.uid}`,
           kind: 'single_slot',
@@ -3957,6 +4307,17 @@
           fromHeroName: best.meta.fromHeroName || '',
           fromLabel: formatItemLabel(cur.item),
           toUid: best.meta.uid,
+          toItemId,
+          transferSource: {
+            kind: best.meta.fromHeroName ? 'hero' : 'inventory',
+            ownerHeroId,
+            ownerHeroName: best.meta.fromHeroName || '',
+            slotKey: best.meta.slot || slot,
+            uid: String(best.meta.uid || ''),
+            itemId: toItemId,
+            exclusive: true,
+            validated: Boolean(best.meta.uid),
+          },
           toLabel: `${formatItemLabel(best.meta.item)}${fromSourcePrefix}`,
           costZeny: swapCost,
           costSummary: swapCost > 0 ? `${fmtInt(swapCost)} zeny` : '0 zeny',
@@ -3993,12 +4354,12 @@
       const pool1 = lock1
         ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }]
         : (cur1.item ? [{ uid: cur1.uid, item: cur1.item, sc: curScore1, isCur: true }] : [])
-            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', isCur: false })));
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', fromHeroIndex: x.meta.fromHeroIndex, fromSlot: x.meta.slot || 'acc1', isCur: false })));
 
       const pool2 = lock2
         ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }]
         : (cur2.item ? [{ uid: cur2.uid, item: cur2.item, sc: curScore2, isCur: true }] : [])
-            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', isCur: false })));
+            .concat(topAccs.map((x) => ({ uid: x.meta.uid, item: x.meta.item, sc: x.sc, fromHeroName: x.meta.fromHeroName || '', fromHeroIndex: x.meta.fromHeroIndex, fromSlot: x.meta.slot || 'acc2', isCur: false })));
 
       let bestPair = null;
       for (let i = 0; i < pool1.length; i++) {
@@ -4029,6 +4390,10 @@
             reservedUids.add(bestPair.a2.uid);
             const conf = computeConfidence(bestPair.a1.sc.unmapped.concat(bestPair.a2.sc.unmapped));
             const cost = computeSwapCostZeny(cur1.item, bestPair.a1.item) + computeSwapCostZeny(cur2.item, bestPair.a2.item);
+            const toItemId1 = getCanonicalItemId(bestPair.a1.item);
+            const toItemId2 = getCanonicalItemId(bestPair.a2.item);
+            const owner1 = bestPair.a1.fromHeroIndex !== undefined ? getHeroId(heroes[bestPair.a1.fromHeroIndex], bestPair.a1.fromHeroIndex) : '';
+            const owner2 = bestPair.a2.fromHeroIndex !== undefined ? getHeroId(heroes[bestPair.a2.fromHeroIndex], bestPair.a2.fromHeroIndex) : '';
             candidates.push({
               id: `${h}:acc1+acc2:${cur1.uid || 'empty'}+${cur2.uid || 'empty'}:${bestPair.a1.uid}+${bestPair.a2.uid}`,
               kind: 'acc_pair',
@@ -4042,6 +4407,28 @@
               fromLabel: `${formatItemLabel(cur1.item)} / ${formatItemLabel(cur2.item)}`,
               toUid: bestPair.a1.uid,
               toUid2: bestPair.a2.uid,
+              toItemId: toItemId1,
+              toItemId2: toItemId2,
+              transferSource: {
+                kind: bestPair.a1.fromHeroName ? 'hero' : 'inventory',
+                ownerHeroId: owner1,
+                ownerHeroName: bestPair.a1.fromHeroName || '',
+                slotKey: bestPair.a1.fromSlot || 'acc1',
+                uid: String(bestPair.a1.uid || ''),
+                itemId: toItemId1,
+                exclusive: true,
+                validated: Boolean(bestPair.a1.uid),
+              },
+              transferSource2: {
+                kind: bestPair.a2.fromHeroName ? 'hero' : 'inventory',
+                ownerHeroId: owner2,
+                ownerHeroName: bestPair.a2.fromHeroName || '',
+                slotKey: bestPair.a2.fromSlot || 'acc2',
+                uid: String(bestPair.a2.uid || ''),
+                itemId: toItemId2,
+                exclusive: true,
+                validated: Boolean(bestPair.a2.uid),
+              },
               toLabel: `${formatItemLabel(bestPair.a1.item)}${bestPair.a1.fromHeroName ? ` (${bestPair.a1.fromHeroName})` : ''} / ${formatItemLabel(bestPair.a2.item)}${bestPair.a2.fromHeroName ? ` (${bestPair.a2.fromHeroName})` : ''}`,
               costZeny: cost,
               costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
@@ -4063,6 +4450,8 @@
             reservedUids.add(nextE.uid);
             const conf = computeConfidence(nextE.sc.unmapped);
             const cost = computeSwapCostZeny(curE.item, nextE.item);
+            const toItemIdNext = getCanonicalItemId(nextE.item);
+            const ownerNext = nextE.fromHeroIndex !== undefined ? getHeroId(heroes[nextE.fromHeroIndex], nextE.fromHeroIndex) : '';
             candidates.push({
               id: `${h}:${slotKey}:${curE.uid || 'empty'}:${nextE.uid}`,
               kind: 'single_slot',
@@ -4075,6 +4464,17 @@
               fromHeroName: nextE.fromHeroName || '',
               fromLabel: formatItemLabel(curE.item),
               toUid: nextE.uid,
+              toItemId: toItemIdNext,
+              transferSource: {
+                kind: nextE.fromHeroName ? 'hero' : 'inventory',
+                ownerHeroId: ownerNext,
+                ownerHeroName: nextE.fromHeroName || '',
+                slotKey: nextE.fromSlot || slotKey,
+                uid: String(nextE.uid || ''),
+                itemId: toItemIdNext,
+                exclusive: true,
+                validated: Boolean(nextE.uid),
+              },
               toLabel: `${formatItemLabel(nextE.item)}${nextE.fromHeroName ? ` (${nextE.fromHeroName})` : ''}`,
               costZeny: cost,
               costSummary: cost > 0 ? `${fmtInt(cost)} zeny` : '0 zeny',
@@ -4502,7 +4902,7 @@
     return { pt: label, en: label };
   }
 
-  function buildHumanWhyReason(mode, beforeMembers, bestMembers, beforeEval, afterEval) {
+  function buildHumanWhyReason(mode, beforeMembers, bestMembers, beforeEval, afterEval, survivalVerdict) {
     const bestList = Array.isArray(bestMembers) ? bestMembers.filter(Boolean) : [];
     const dpsList = bestList.filter((h) => normalizeRole(h.role) === 'dps');
     const supCount = bestList.filter((h) => normalizeRole(h.role) === 'support').length;
@@ -4511,6 +4911,19 @@
     const afterDps = isWbLikeMode(mode) ? afterEval.teamWbDps : afterEval.teamModeDps;
     const gainPct = beforeDps > 0 ? Math.round(((afterDps - beforeDps) / beforeDps) * 100) : 0;
     const buffPct = afterEval.formulaBreakdown ? num(afterEval.formulaBreakdown.supportBuffPct, 0) : 0;
+    const sv = survivalVerdict || null;
+    const unifiedWipe = sv ? Math.round(num(sv.wipeProbPct, 0)) : Math.round(num(afterEval.wipeRiskPct, 0));
+    const unifiedSurvives = sv ? !!sv.survives : (unifiedWipe <= (mode === 'torre' ? 20 : (mode === 'abismo' ? 25 : 30)));
+    const fb = !!(sv && sv.frontlineBreak);
+
+    if (sv && !unifiedSurvives && isWbLikeMode(mode)) {
+      const tankNote = tankCount >= 1 ? ' Tank preservado no gate de sobrevivencia.' : '';
+      const tankNoteEn = tankCount >= 1 ? ' Tank preserved by survival gate.' : '';
+      return {
+        pt: `Risco de wipe (${unifiedWipe}%${fb ? ' · Quebra de linha de frente' : ''}) — priorizando sobrevivencia antes de DPS.${tankNote}`,
+        en: `Wipe risk (${unifiedWipe}%${fb ? ' · Frontline break' : ''}) — prioritizing survival before DPS.${tankNoteEn}`,
+      };
+    }
 
     if (isWbLikeMode(mode)) {
       if (dpsList.length === 1 && supCount >= 2 && tankCount === 0) {
@@ -4541,7 +4954,8 @@
     if (mode === 'torre' || mode === 'abismo') {
       const mName = mode === 'torre' ? 'Torre' : 'Abismo';
       const mNameEn = mode === 'torre' ? 'Tower' : 'Abyss';
-      const wipeAfter = Math.round(num(afterEval.wipeRiskPct, 0));
+      const tankNote = tankCount >= 1 ? ' (Tank preservado)' : '';
+      const tankNoteEn = tankCount >= 1 ? ' (Tank preserved)' : '';
       if (mode === 'abismo') {
         const amCfg = ABYSS_MAP_CATALOG[getAbyssMap()] || ABYSS_MAP_CATALOG.magma_3;
         const adiff = getAbyssDifficulty();
@@ -4552,19 +4966,32 @@
           ? ` (rule "${amCfg.specialRuleNameEn}" active)`
           : ` (${adiff === 'pesadelo' ? 'Nightmare' : 'Normal'}: rule "${amCfg.specialRuleNameEn}" inactive)`;
         return {
-          pt: `No ${amCfg.labelPt}${ruleTag}: ${wipeAfter <= 25 ? `sobrevivencia OK (wipe ${wipeAfter}%) com foco em DPS` : `risco de wipe ${wipeAfter}% — ajuste Tank/Suporte antes de subir DPS`}. ${amCfg.recPt}`,
-          en: `In ${amCfg.labelEn}${ruleTagEn}: ${wipeAfter <= 25 ? `survival OK (wipe ${wipeAfter}%) with DPS focus` : `wipe risk ${wipeAfter}% — adjust Tank/Support before DPS`}. ${amCfg.recEn}`,
+          pt: `No ${amCfg.labelPt}${ruleTag}: ${unifiedSurvives ? `sobrevivencia OK (wipe ${unifiedWipe}%) com foco em DPS` : `risco de wipe (${unifiedWipe}%${fb ? ' · Quebra de linha de frente' : ''})${tankNote} — priorizando sobrevivencia`}. ${amCfg.recPt}`,
+          en: `In ${amCfg.labelEn}${ruleTagEn}: ${unifiedSurvives ? `survival OK (wipe ${unifiedWipe}%) with DPS focus` : `wipe risk (${unifiedWipe}%${fb ? ' · Frontline break' : ''})${tankNoteEn} — prioritizing survival`}. ${amCfg.recEn}`,
+        };
+      }
+      if (!unifiedSurvives) {
+        return {
+          pt: `Na ${mName}, risco de wipe (${unifiedWipe}%${fb ? ' · Quebra de linha de frente' : ''})${tankNote} — priorizando sobrevivencia antes de DPS.`,
+          en: `In ${mNameEn}, wipe risk (${unifiedWipe}%${fb ? ' · Frontline break' : ''})${tankNoteEn} — prioritizing survival before DPS.`,
         };
       }
       if (tankCount >= 1 && supCount >= 1) {
         return {
-          pt: `Na ${mName}, manter Tank + Suporte reduz o risco de wipe para ${wipeAfter}% enquanto os buffs elevam o dano do grupo.`,
-          en: `In ${mNameEn}, keeping Tank + Support lowers wipe risk to ${wipeAfter}% while buffs boost party damage.`,
+          pt: `Na ${mName}, manter Tank + Suporte reduz o risco de wipe para ${unifiedWipe}% enquanto os buffs elevam o dano do grupo.`,
+          en: `In ${mNameEn}, keeping Tank + Support lowers wipe risk to ${unifiedWipe}% while buffs boost party damage.`,
         };
       }
       return {
-        pt: `Foque em sobrevivencia na ${mName}: risco estimado de wipe em ${wipeAfter}%.`,
-        en: `Focus on survivability in ${mNameEn}: estimated wipe risk is ${wipeAfter}%.`,
+        pt: `Sobrevivencia OK na ${mName} (wipe ${unifiedWipe}%) com foco em DPS.`,
+        en: `Survival OK in ${mNameEn} (wipe ${unifiedWipe}%) with DPS focus.`,
+      };
+    }
+
+    if (sv && !unifiedSurvives) {
+      return {
+        pt: `No Covil, risco de wipe (${unifiedWipe}%${fb ? ' · Quebra de linha de frente' : ''})${tankCount >= 1 ? ' (Tank preservado)' : ''} — priorizando sobrevivencia antes de farm/DPS.`,
+        en: `In Lair, wipe risk (${unifiedWipe}%${fb ? ' · Frontline break' : ''})${tankCount >= 1 ? ' (Tank preserved)' : ''} — prioritizing survival before farm/DPS.`,
       };
     }
 
@@ -4948,6 +5375,50 @@
     return out;
   }
 
+  function evaluateSurvivalGateContext(save, mode, targetNum, roster, currentParty) {
+    const safeMode = BALANCE_CONFIG.modes[mode] ? mode : 'covil';
+    const wipeThresh = safeMode === 'torre' ? 20 : (safeMode === 'abismo' ? 25 : 30);
+    const recentFailures = getCombatTelemetry(safeMode).filter((e) => e && e.outcome !== 'clear');
+    const hasLoggedFailure = recentFailures.length > 0;
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+    const anyDeadHero = heroes.some((h) => h && h.alive === false);
+    const abyssState = safeMode === 'abismo'
+      ? safeSection('abyssGateState', () => evaluateAbyssState(save, currentParty), null)
+      : null;
+    const abyssFailingDom = !!(abyssState && abyssState.liveVerdict === 'failing_paying_normal' && abyssState.difficulty !== 'normal');
+    const abyssNeedsTank = !!(abyssState && abyssState.specialRuleActive && abyssState.mapId === 'varmundt_1');
+    const probableCause = (hasLoggedFailure || abyssFailingDom || anyDeadHero)
+      ? safeSection('gateDeathCause', () => classifyDeathCause(save, safeMode, targetNum, recentFailures, currentParty, INVENTORY_INDEX.map), null)
+      : null;
+    const frontlineBreak = Boolean((probableCause && probableCause.code === 'frontline_break') || abyssNeedsTank);
+
+    let minTeamEhp = 0;
+    if (safeMode === 'torre') {
+      minTeamEhp = 45000 + targetNum * 4500;
+    } else if (safeMode === 'abismo') {
+      const diffScale = abyssState && abyssState.difficulty === 'normal'
+        ? 0.60
+        : (abyssState && abyssState.difficulty === 'pesadelo' ? 0.85 : 1.0);
+      minTeamEhp = Math.round((65000 + targetNum * 6000) * diffScale);
+    } else if (safeMode === 'covil') {
+      minTeamEhp = 28000 + targetNum * 1800;
+    }
+
+    const eligibleTanks = (Array.isArray(roster) ? roster : []).filter((h) => h && h.created && normalizeRole(h.role) === 'tank');
+    return {
+      wipeThresh,
+      hasLoggedFailure,
+      failuresCount: recentFailures.length,
+      anyDeadHero,
+      abyssFailingDom,
+      abyssNeedsTank,
+      probableCause,
+      frontlineBreak,
+      minTeamEhp,
+      hasEligibleTank: eligibleTanks.length > 0,
+    };
+  }
+
   function simulateQuartets(save, opts) {
     const o = opts || {};
     const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
@@ -5027,12 +5498,61 @@
       }
     }
     if (needSize > 0) combine(0);
-    results.sort((a, b) => b.score - a.score);
 
     const currentParty = resolveCurrentActiveParty(save, roster);
     const currentEval = currentParty.length
       ? evaluateFormationMetrics(currentParty, mode, targetNum, null, objective)
       : { score: 0, wipeRiskPct: 0, teamEhp: 0, metricLabel: '-', teamModeDps: 0, teamWbDps: 0, heroBreakdown: [], formulaBreakdown: null };
+
+    // Survival Hard-Gate BEFORE DPS-first ranking: preserve an eligible Tank on wipe risk / frontlineBreak / EHP gap.
+    const gateCtx = evaluateSurvivalGateContext(save, mode, targetNum, roster, currentParty);
+    const empiricalFloor = gateCtx.hasLoggedFailure ? Math.min(92, 42 + gateCtx.failuresCount * 10) : 0;
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      r.hasTank = r.members.some((m) => normalizeRole(m.role) === 'tank');
+      r.ehpGap = gateCtx.minTeamEhp > 0 && r.teamEhp < gateCtx.minTeamEhp;
+      if (gateCtx.hasLoggedFailure && !isWbLikeMode(mode)) {
+        r.effectiveWipePct = r.hasTank
+          ? Math.max(Math.round(r.wipeRiskPct), Math.round(empiricalFloor * 0.65))
+          : Math.max(Math.round(r.wipeRiskPct), empiricalFloor);
+      } else {
+        r.effectiveWipePct = Math.round(r.wipeRiskPct);
+      }
+      r.passesSurvivalGate = (r.effectiveWipePct <= gateCtx.wipeThresh)
+        && !r.ehpGap
+        && !gateCtx.abyssFailingDom
+        && (!gateCtx.frontlineBreak || r.hasTank)
+        && (!(gateCtx.hasLoggedFailure && gateCtx.hasEligibleTank && !isWbLikeMode(mode)) || r.hasTank);
+    }
+
+    const dpsLeader = results.slice().sort((a, b) => b.score - a.score)[0] || null;
+    const hardGateActive = !!(
+      gateCtx.frontlineBreak
+      || gateCtx.hasLoggedFailure
+      || gateCtx.abyssFailingDom
+      || gateCtx.anyDeadHero
+      || (dpsLeader && (!dpsLeader.passesSurvivalGate || dpsLeader.effectiveWipePct > gateCtx.wipeThresh || dpsLeader.ehpGap))
+    );
+
+    if (!hardGateActive) {
+      results.sort((a, b) => b.score - a.score);
+    } else {
+      const tierOf = (r) => {
+        if (r.passesSurvivalGate && (!gateCtx.hasEligibleTank || r.hasTank || (isWbLikeMode(mode) && !gateCtx.frontlineBreak))) return 3;
+        if (gateCtx.hasEligibleTank && r.hasTank) return 2;
+        return 1;
+      };
+      results.sort((a, b) => {
+        const ta = tierOf(a);
+        const tb = tierOf(b);
+        if (tb !== ta) return tb - ta;
+        if (ta === 3) return b.score - a.score;
+        if (a.effectiveWipePct !== b.effectiveWipePct) return a.effectiveWipePct - b.effectiveWipePct;
+        if (b.teamEhp !== a.teamEhp) return b.teamEhp - a.teamEhp;
+        return b.teamModeDps - a.teamModeDps;
+      });
+    }
+
     const best = results[0] || null;
     const fromTo = {
       fromNames: currentParty.map((m) => m.name),
@@ -5065,6 +5585,14 @@
       fromTo,
       milestoneGap,
       improvementSuggestions,
+      hardGate: {
+        active: hardGateActive,
+        enforcedTank: Boolean(hardGateActive && gateCtx.hasEligibleTank && best && best.hasTank),
+        frontlineBreak: gateCtx.frontlineBreak,
+        probableCause: gateCtx.probableCause,
+        wipeThresh: gateCtx.wipeThresh,
+        minTeamEhp: gateCtx.minTeamEhp,
+      },
       cacheKey,
       computedAt: new Date().toISOString(),
     };
@@ -5130,10 +5658,23 @@
     return { added, removed, typeChanged };
   }
 
+  const CRITICAL_SCHEMA_KEYS = new Set(['saveSeq', 'worldEpoch', 'heroes', 'inventory', 'party']);
+
   const BENIGN_OPTIONAL_SAVE_KEYS = new Set([
     'leaderId', 'spPotionsStraw', 'foodBuffs', 'achSeen', 'gearClaimsPending',
     'achAguardando', 'potionsOrange', 'potionsSlim', 'magnifiers', 'battlePass',
+    'dropQueue', 'stackCursor', 'stackOutbox', 'statAutoPorHeroi', 'tally',
+    'totalKills', 'towerBest', 'tutorial', 'unlockedClasses', 'vipTier',
+    'vipUntil', 'visitedMaps', 'vocationCrystals', 'vocationShards', 'yggBerries', 'zeny',
   ]);
+
+  function isCriticalSchemaPath(pathStr) {
+    const p = String(pathStr || '').trim();
+    if (!p) return false;
+    if (CRITICAL_SCHEMA_KEYS.has(p)) return true;
+    if (p.startsWith('heroes[].') || p.startsWith('equip.')) return true;
+    return false;
+  }
 
   function detectSchemaDrift(save, opts) {
     const o = opts || {};
@@ -5176,17 +5717,29 @@
       const savedFp = PROFILE_CONFIG.schemaFingerprint;
       if (isPlainObject(savedFp) && Object.keys(savedFp).length > 0) {
         diff = diffFingerprints(savedFp, curFp);
-        const breakingRemoved = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k));
-        if (breakingRemoved.length > 0 || diff.typeChanged.length > 0) {
+        const breakingRemoved = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k) && isCriticalSchemaPath(k));
+        const breakingTypeChanged = diff.typeChanged.filter((tc) => {
+          if (!tc) return false;
+          if (tc.prevType === 'null' || tc.nextType === 'null') return false;
+          return isCriticalSchemaPath(tc.path);
+        });
+        if (breakingRemoved.length > 0 || breakingTypeChanged.length > 0) {
           modulesAffected.add('schemaFingerprint');
+        } else if (!o.dryRun && missingFields.length === 0 && invalidValues.length === 0 && (diff.added.length > 0 || diff.removed.length > 0 || diff.typeChanged.length > 0)) {
+          patchProfileConfig({ schemaFingerprint: curFp });
         }
       } else if (!o.dryRun && missingFields.length === 0 && invalidValues.length === 0) {
         patchProfileConfig({ schemaFingerprint: curFp });
       }
     }
 
-    const breakingRemovedFinal = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k));
-    const ok = missingFields.length === 0 && invalidValues.length === 0 && breakingRemovedFinal.length === 0 && diff.typeChanged.length === 0;
+    const breakingRemovedFinal = diff.removed.filter((k) => !BENIGN_OPTIONAL_SAVE_KEYS.has(k) && isCriticalSchemaPath(k));
+    const breakingTypeChangedFinal = diff.typeChanged.filter((tc) => {
+      if (!tc) return false;
+      if (tc.prevType === 'null' || tc.nextType === 'null') return false;
+      return isCriticalSchemaPath(tc.path);
+    });
+    const ok = missingFields.length === 0 && invalidValues.length === 0 && breakingRemovedFinal.length === 0 && breakingTypeChangedFinal.length === 0;
     const report = {
       ok,
       checkedAt: new Date().toISOString(),
@@ -5634,6 +6187,17 @@
               fromUid: null,
               fromLabel: L('Slot de gema vazio', 'Empty gem socket'),
               toUid: bestGem.uid,
+              toItemId: getCanonicalItemId(bestGem.item),
+              transferSource: {
+                kind: 'inventory',
+                ownerHeroId: '',
+                ownerHeroName: '',
+                slotKey: slot,
+                uid: String(bestGem.uid || ''),
+                itemId: getCanonicalItemId(bestGem.item),
+                exclusive: true,
+                validated: Boolean(bestGem.uid),
+              },
               toLabel: `${formatItemLabel(bestGem.item)} (T${bestGem.tier})`,
               costZeny: num(bestGem.item.socketCost, 5000),
               costSummary: `${fmtInt(num(bestGem.item.socketCost, 5000))} zeny + 1 gema`,
@@ -5671,6 +6235,17 @@
               fromUid: curGem.uid || null,
               fromLabel: `${formatItemLabel(curGem)} (T${curTier})`,
               toUid: bestGem.uid,
+              toItemId: getCanonicalItemId(bestGem.item),
+              transferSource: {
+                kind: 'inventory',
+                ownerHeroId: '',
+                ownerHeroName: '',
+                slotKey: slot,
+                uid: String(bestGem.uid || ''),
+                itemId: getCanonicalItemId(bestGem.item),
+                exclusive: true,
+                validated: Boolean(bestGem.uid),
+              },
               toLabel: `${formatItemLabel(bestGem.item)} (T${bestGem.tier})`,
               costZeny: num(bestGem.item.socketCost, 12000),
               costSummary: `${fmtInt(num(bestGem.item.socketCost, 12000))} zeny (troca/tier)`,
@@ -5725,6 +6300,17 @@
               fromUid: null,
               fromLabel: L(`Slot de carta vazio (#${emptyIdx + 1})`, `Empty card slot (#${emptyIdx + 1})`),
               toUid: bestCard.uid,
+              toItemId: getCanonicalItemId(bestCard.item),
+              transferSource: {
+                kind: 'inventory',
+                ownerHeroId: '',
+                ownerHeroName: '',
+                slotKey: slot,
+                uid: String(bestCard.uid || ''),
+                itemId: getCanonicalItemId(bestCard.item),
+                exclusive: true,
+                validated: Boolean(bestCard.uid),
+              },
               toLabel: formatItemLabel(bestCard.item),
               costZeny: 0,
               costSummary: L('1 carta livre (encaixe)', '1 free card (socket)'),
@@ -5765,6 +6351,17 @@
                 fromUid: cardArr[0].uid || null,
                 fromLabel: formatItemLabel(cardArr[0]),
                 toUid: bestCard.uid,
+                toItemId: getCanonicalItemId(bestCard.item),
+                transferSource: {
+                  kind: 'inventory',
+                  ownerHeroId: '',
+                  ownerHeroName: '',
+                  slotKey: slot,
+                  uid: String(bestCard.uid || ''),
+                  itemId: getCanonicalItemId(bestCard.item),
+                  exclusive: true,
+                  validated: Boolean(bestCard.uid),
+                },
                 toLabel: formatItemLabel(bestCard.item),
                 costZeny: 25000,
                 costSummary: L('25.000 zeny (remocao + troca)', '25,000 zeny (remove + swap)'),
@@ -5906,7 +6503,8 @@
     // 6) Characters (active 4-hero formation swap among ALL created classes in roster)
     const curIdsSig = currentParty.map((m) => m.heroId).slice().sort().join('|');
     const bestIdsSig = bestMembers.map((m) => m.heroId).slice().sort().join('|');
-    if (bestMembers.length > 0 && curIdsSig !== bestIdsSig && quartetSim.fromTo && quartetSim.fromTo.scoreDelta >= 0) {
+    const hardGateSwapAllowed = !!(quartetSim.hardGate && quartetSim.hardGate.active);
+    if (bestMembers.length > 0 && curIdsSig !== bestIdsSig && quartetSim.fromTo && (quartetSim.fromTo.scoreDelta >= 0 || hardGateSwapAllowed)) {
       const gainPct = (quartetSim.fromTo.scoreDelta / Math.max(1, Math.abs(beforeNumericScore))) * 100;
       const gd = formatGapDelta(gainPct, gapBefore, mode);
       items.push({
@@ -6071,7 +6669,6 @@
     });
 
     const strategy = classifyFormationStrategy(bestMembers);
-    const whyReason = buildHumanWhyReason(mode, currentParty, bestMembers, evalBeforeRes, afterEvalRes);
 
     // Atomic full-team package ordering: characters -> equip -> gems -> cards -> skills -> stats
     const pkgOrder = ['characters', 'equip', 'gems', 'cards', 'skills', 'stats'];
@@ -6091,7 +6688,7 @@
       preset: getPreset(),
       partySize: PARTY_SIZE,
       strategy,
-      whyReason,
+      whyReason: null,
       topFormations,
       before: {
         metricLabel: beforeScore,
@@ -6168,60 +6765,37 @@
       fullPackageIds: [],
     });
     report.survivalPlan = survivalPlan;
-    report.bossProfile = getActiveContentBossProfile(mode);
     report.abyssState = mode === 'abismo'
       ? safeSection('abyssState', () => evaluateAbyssState(save, proposedMembersForAbyss(report, quartetSim)), null)
       : null;
+    report.bossProfile = getActiveContentBossProfile(mode);
+
+    // Single source of truth for survival verdict across top badge, GAP, Why this team?, and Content Matrix
+    const survivalVerdict = buildSurvivalVerdict({
+      mode,
+      afterEval: report.after,
+      survivalPlan,
+      abyssState: report.abyssState,
+      quartetSim,
+      save,
+      targetNum,
+    });
+    report.survivalVerdict = survivalVerdict;
+    report.survivalDecision = survivalVerdict;
+    report.after.wipeRiskPct = survivalVerdict.wipeProbPct;
+    report.whyReason = buildHumanWhyReason(mode, currentParty, bestMembers, evalBeforeRes, afterEvalRes, survivalVerdict);
+
     report.objectiveGap = safeSection('objectiveGap', () => computeObjectiveMilestoneGap(save, {
       mode,
       targetNum,
       dpsReport: report,
       quartetSim,
       survivalPlan,
+      survivalVerdict,
       heroes,
       invMap,
     }), null);
-
-    // Explicit Survival -> DPS-first decision state (eliminates contradictory "Ready" vs "Wipe risk" banners)
-    const wipeThresh = mode === 'torre' ? 20 : (mode === 'abismo' ? 25 : 30);
-    const afterWipe = Math.round(num(report.after ? report.after.wipeRiskPct : 0, 0));
-    const abyssFailingDom = !!(report.abyssState && report.abyssState.liveVerdict === 'failing_paying_normal' && report.abyssState.difficulty !== 'normal');
-    const abyssVerifyingDom = !!(report.abyssState && report.abyssState.liveVerdict === 'verifying_in_game');
-    const effectiveWipeCheck = (survivalPlan && survivalPlan.triggered)
-      ? Math.max(afterWipe, num(survivalPlan.wipeRiskBefore, afterWipe))
-      : (abyssFailingDom ? Math.max(afterWipe, 65) : afterWipe);
-    const survives = !abyssFailingDom && !(survivalPlan && survivalPlan.triggered) && effectiveWipeCheck <= wipeThresh;
-    report.survivalDecision = abyssVerifyingDom
-      ? {
-          phase: 'verifying',
-          survives,
-          wipeRiskPct: afterWipe,
-          thresholdPct: wipeThresh,
-          labelPt: 'Verificando a sua party no jogo…',
-          labelEn: 'Verifying your party in game…',
-        }
-      : (survives
-        ? {
-            phase: 'dps_first',
-            survives: true,
-            wipeRiskPct: afterWipe,
-            thresholdPct: wipeThresh,
-            labelPt: `Sobrevivencia OK (wipe ${afterWipe}%) → foco em DPS`,
-            labelEn: `Survival OK (wipe ${afterWipe}%) → DPS focus`,
-          }
-        : {
-            phase: 'survival_first',
-            survives: false,
-            wipeRiskPct: effectiveWipeCheck,
-            thresholdPct: wipeThresh,
-            labelPt: abyssFailingDom
-              ? `A party ainda nao aguenta — pagando como Normal (wipe ${effectiveWipeCheck}%)`
-              : `Risco de wipe (${effectiveWipeCheck}%) → priorizando Sobrevivencia`,
-            labelEn: abyssFailingDom
-              ? `Party cannot hold yet — paying as Normal (wipe ${effectiveWipeCheck}%)`
-              : `Wipe risk (${effectiveWipeCheck}%) → prioritizing Survival`,
-          });
-    if (!survives && report.objectiveGap) {
+    if (!survivalVerdict.survives && report.objectiveGap) {
       report.objectiveGap.ready = false;
     }
 
@@ -6229,6 +6803,76 @@
       STATE.lastSimulation = report;
     }
     return report;
+  }
+
+  function buildSurvivalVerdict(ctx) {
+    const o = ctx || {};
+    const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
+    const wipeThresh = mode === 'torre' ? 20 : (mode === 'abismo' ? 25 : 30);
+    const afterWipe = Math.round(num(o.afterEval ? o.afterEval.wipeRiskPct : 0, 0));
+    const abyssState = o.abyssState || null;
+    const sp = o.survivalPlan || null;
+    const quartetSim = o.quartetSim || null;
+    const abyssVerifyingDom = !!(abyssState && abyssState.liveVerdict === 'verifying_in_game');
+    const abyssFailingDom = !!(abyssState && abyssState.liveVerdict === 'failing_paying_normal' && abyssState.difficulty !== 'normal');
+    const spTriggered = !!(sp && sp.triggered);
+    const wipeProbPct = Math.round(Math.max(
+      afterWipe,
+      spTriggered ? num(sp.wipeRiskBefore, afterWipe) : 0,
+      abyssFailingDom ? 65 : 0
+    ));
+    const probableCause = (sp && sp.probableCause)
+      || (quartetSim && quartetSim.hardGate && quartetSim.hardGate.probableCause)
+      || null;
+    const frontlineBreak = Boolean(
+      (probableCause && probableCause.code === 'frontline_break')
+      || (quartetSim && quartetSim.hardGate && quartetSim.hardGate.frontlineBreak)
+    );
+    const hardGateEnforced = Boolean(quartetSim && quartetSim.hardGate && quartetSim.hardGate.active);
+    const survives = !abyssFailingDom && !spTriggered && wipeProbPct <= wipeThresh && !frontlineBreak;
+    const phase = abyssVerifyingDom ? 'verifying' : (survives ? 'dps_first' : 'survival_first');
+
+    let labelPt = '';
+    let labelEn = '';
+    let matrixBadgePt = '';
+    let matrixBadgeEn = '';
+    if (phase === 'verifying') {
+      labelPt = 'Verificando a sua party no jogo…';
+      labelEn = 'Verifying your party in game…';
+      matrixBadgePt = 'Verificando';
+      matrixBadgeEn = 'Verifying';
+    } else if (phase === 'dps_first') {
+      labelPt = `Sobrevivencia OK (wipe ${wipeProbPct}%) → foco em DPS`;
+      labelEn = `Survival OK (wipe ${wipeProbPct}%) → DPS focus`;
+      matrixBadgePt = 'DPS Máx';
+      matrixBadgeEn = 'Max DPS';
+    } else if (abyssFailingDom) {
+      labelPt = `A party ainda nao aguenta — pagando como Normal (wipe ${wipeProbPct}%)`;
+      labelEn = `Party cannot hold yet — paying as Normal (wipe ${wipeProbPct}%)`;
+      matrixBadgePt = `Sobrev. (${wipeProbPct}%)`;
+      matrixBadgeEn = `Surv. (${wipeProbPct}%)`;
+    } else {
+      labelPt = `Risco de wipe (${wipeProbPct}%)${frontlineBreak ? ' · Quebra de linha de frente' : ''} → priorizando Sobrevivencia`;
+      labelEn = `Wipe risk (${wipeProbPct}%)${frontlineBreak ? ' · Frontline break' : ''} → prioritizing Survival`;
+      matrixBadgePt = `Sobrev. (${wipeProbPct}%)`;
+      matrixBadgeEn = `Surv. (${wipeProbPct}%)`;
+    }
+
+    return {
+      mode,
+      phase,
+      survives,
+      wipeProbPct,
+      wipeRiskPct: wipeProbPct,
+      thresholdPct: wipeThresh,
+      frontlineBreak,
+      hardGateEnforced,
+      probableCause,
+      labelPt,
+      labelEn,
+      matrixBadgePt,
+      matrixBadgeEn,
+    };
   }
 
   function proposedMembersForAbyss(report, quartetSim) {
@@ -6246,13 +6890,14 @@
     const live = STATE.liveContentState || readLiveContentState(save);
     const dpsReport = o.dpsReport || {};
     const sp = o.survivalPlan || { triggered: false };
+    const sv = o.survivalVerdict || dpsReport.survivalVerdict || null;
     const heroes = Array.isArray(o.heroes) ? o.heroes : (Array.isArray(save && save.heroes) ? save.heroes : []);
     const invMap = o.invMap || INVENTORY_INDEX.map;
     const targetNum = Math.max(1, Math.round(num(o.targetNum, getTarget())));
     const boss = getActiveContentBossProfile(mode);
     const dpsAfter = num(dpsReport.dps && dpsReport.dps.after ? dpsReport.dps.after.modeDps : 0, 0);
     const ehpAfter = num(dpsReport.after ? dpsReport.after.teamEhp : 0, 0);
-    const wipePct = Math.round(num(dpsReport.after ? dpsReport.after.wipeRiskPct : 0, 0));
+    const wipePct = sv ? Math.round(num(sv.wipeProbPct, 0)) : Math.round(num(dpsReport.after ? dpsReport.after.wipeRiskPct : 0, 0));
 
     let statusPt = '';
     let statusEn = '';
@@ -6325,8 +6970,9 @@
       }
     });
 
-    const probableCause = (sp.triggered && sp.probableCause) ? sp.probableCause : null;
-    const ready = missingDpsAbs === 0 && missingEhpPct === 0 && missingMitigationPct === 0 && !missingSustainPt && archetypeFloorGaps.length === 0;
+    const probableCause = (sv && sv.probableCause) ? sv.probableCause : ((sp.triggered && sp.probableCause) ? sp.probableCause : null);
+    const svOk = sv ? !!sv.survives : true;
+    const ready = svOk && missingDpsAbs === 0 && missingEhpPct === 0 && missingMitigationPct === 0 && !missingSustainPt && archetypeFloorGaps.length === 0;
     const partsPt = [];
     const partsEn = [];
     if (missingDpsAbs > 0) { partsPt.push(`+${fmtInt(missingDpsAbs)} DPS/s`); partsEn.push(`+${fmtInt(missingDpsAbs)} DPS/s`); }
@@ -6591,6 +7237,7 @@
         if (best) {
           usedUids.add(best.fm.uid);
           const dpsLostEst = Math.round(dpsBefore * (best.dpsLossPctRaw / 100));
+          const svItemId = getCanonicalItemId(best.fm.item);
           cands.push({
             id: `surv:equip:${h}:${slot}:${best.fm.uid}`,
             category: 'equip',
@@ -6603,6 +7250,17 @@
             fromUid: cur.uid || null,
             fromLabel: formatItemLabel(cur.item),
             toUid: best.fm.uid,
+            toItemId: svItemId,
+            transferSource: {
+              kind: 'inventory',
+              ownerHeroId: '',
+              ownerHeroName: '',
+              slotKey: slot,
+              uid: String(best.fm.uid || ''),
+              itemId: svItemId,
+              exclusive: true,
+              validated: Boolean(best.fm.uid),
+            },
             toLabel: formatItemLabel(best.fm.item),
             costZeny: computeSwapCostZeny(cur.item, best.fm.item),
             costSummary: L('Troca defensiva (minima perda DPS)', 'Defensive swap (min DPS loss)'),
@@ -6645,6 +7303,17 @@
             fromUid: null,
             fromLabel: L('Slot defensivo / ofensivo', 'Current gem slot'),
             toUid: bestGem.g.uid,
+            toItemId: getCanonicalItemId(bestGem.g.item),
+            transferSource: {
+              kind: 'inventory',
+              ownerHeroId: '',
+              ownerHeroName: '',
+              slotKey: 'armor',
+              uid: String(bestGem.g.uid || ''),
+              itemId: getCanonicalItemId(bestGem.g.item),
+              exclusive: true,
+              validated: Boolean(bestGem.g.uid),
+            },
             toLabel: formatItemLabel(bestGem.g.item),
             costZeny: 0,
             costSummary: L('1 gema defensiva livre', '1 free defensive gem'),
@@ -6686,6 +7355,17 @@
             fromUid: null,
             fromLabel: L('Carta atual', 'Current card'),
             toUid: bestCard.cd.uid,
+            toItemId: getCanonicalItemId(bestCard.cd.item),
+            transferSource: {
+              kind: 'inventory',
+              ownerHeroId: '',
+              ownerHeroName: '',
+              slotKey: 'armor',
+              uid: String(bestCard.cd.uid || ''),
+              itemId: getCanonicalItemId(bestCard.cd.item),
+              exclusive: true,
+              validated: Boolean(bestCard.cd.uid),
+            },
             toLabel: formatItemLabel(bestCard.cd.item),
             costZeny: 25000,
             costSummary: L('25.000 zeny (troca de carta)', '25,000 zeny (card swap)'),
@@ -6823,6 +7503,7 @@
     const dpsAfter = Math.max(0, dpsBefore - totalDpsLostAbs);
     const dpsLostPct = dpsBefore > 0 ? (totalDpsLostAbs / dpsBefore) * 100 : 0;
     const ehpAfter = Math.round(ehpBefore * (1 + totalEhpGainPct / 100));
+    const dedupSwapsRes = deduplicateAndAnnotateSimItems(chosen);
     const survEvalAfter = evaluateFormationMetrics(proposedMembers, mode, targetNum, null, 'survival_adaptive');
     const proposedTeamSlots = proposedMembers.map((m, idx) => {
       const hb = survEvalAfter.heroBreakdown[idx] || { effectiveModeDps: 0, effectiveWbDps: 0, supportBuffPct: 0 };
@@ -6855,24 +7536,43 @@
       wipeRiskBefore: Math.round(effectiveWipeBefore),
       wipeRiskAfter: Math.round(Math.min(effectiveWipeBefore, curWipe)),
       proposedTeamSlots,
-      swaps: chosen,
-      fullPackageIds: chosen.map((s) => s.id),
+      swaps: dedupSwapsRes.dedupedItems,
+      skippedConflicts: dedupSwapsRes.skippedConflicts,
+      fullPackageIds: dedupSwapsRes.dedupedItems.map((s) => s.id),
     };
   }
 
   function deduplicateAndAnnotateSimItems(rawItems) {
     const list = Array.isArray(rawItems) ? rawItems : [];
+    const gainScoreOf = (it) => {
+      if (!it || typeof it !== 'object') return 0;
+      return Math.max(
+        num(it.estimatedDpsDelta, 0),
+        num(it.netGainDeltaPerHour, 0),
+        num(it.netGainDeltaPct, 0) * 1000
+      );
+    };
+    // Reserve UIDs by HIGHEST GAIN first so e.g. Steel_Chonchon_Card goes to the best slot before generating residual conflict
+    const indexed = list
+      .map((it, idx) => ({ it, idx, gain: gainScoreOf(it) }))
+      .filter((entry) => entry.it && typeof entry.it === 'object');
+    indexed.sort((a, b) => {
+      if (b.gain !== a.gain) return b.gain - a.gain;
+      return a.idx - b.idx;
+    });
+
     const claimedUids = new Map();
-    const dedupedItems = [];
+    const claimedTransferSources = new Map();
+    const claimedItemIds = new Map();
+    const dedupedIndexed = [];
     const skippedConflicts = [];
 
-    for (let i = 0; i < list.length; i++) {
-      const it = list[i];
-      if (!it || typeof it !== 'object') continue;
+    for (let i = 0; i < indexed.length; i++) {
+      const { it, idx } = indexed[i];
       const slotLbl = humanSlotLabel(it.slotKey);
       const isItemTransfer = it.category === 'equip' || it.category === 'gems' || it.category === 'cards';
-      let originPt = it.fromHeroName ? `Heroi: ${it.fromHeroName}` : (isItemTransfer ? 'Banco/Inv.' : 'Ficha atual');
-      let originEn = it.fromHeroName ? `Hero: ${it.fromHeroName}` : (isItemTransfer ? 'Bank/Inv.' : 'Current sheet');
+      const originPt = it.fromHeroName ? `Heroi: ${it.fromHeroName}` : (isItemTransfer ? 'Banco/Inv.' : 'Ficha atual');
+      const originEn = it.fromHeroName ? `Hero: ${it.fromHeroName}` : (isItemTransfer ? 'Bank/Inv.' : 'Current sheet');
       const destPt = `${it.heroName} (${slotLbl})`;
       const destEn = `${it.heroName} (${slotLbl})`;
       const transferPt = `${originPt} -> ${destPt}`;
@@ -6882,21 +7582,111 @@
       if (it.toUid !== undefined && it.toUid !== null && String(it.toUid) !== '') uidsToClaim.push(String(it.toUid));
       if (it.toUid2 !== undefined && it.toUid2 !== null && String(it.toUid2) !== '') uidsToClaim.push(String(it.toUid2));
 
-      let conflictUid = '';
-      let prevClaim = null;
+      const tsList = [];
+      if (isPlainObject(it.transferSource)) tsList.push(it.transferSource);
+      if (isPlainObject(it.transferSource2)) tsList.push(it.transferSource2);
+
+      const itemIdsToClaim = [];
+      if (isItemTransfer) {
+        const rawId1 = String(it.toItemId || it.itemId || it.aegis || '').trim();
+        const rawId2 = String(it.toItemId2 || '').trim();
+        if (rawId1) {
+          itemIdsToClaim.push({ id: rawId1, ts: isPlainObject(it.transferSource) ? it.transferSource : null });
+        } else if (it.toLabel) {
+          const fallbackMatch = String(it.toLabel).match(/^([A-Za-z][A-Za-z0-9_]{3,})/);
+          if (fallbackMatch) itemIdsToClaim.push({ id: fallbackMatch[1], ts: isPlainObject(it.transferSource) ? it.transferSource : null });
+        }
+        if (rawId2) {
+          itemIdsToClaim.push({ id: rawId2, ts: isPlainObject(it.transferSource2) ? it.transferSource2 : null });
+        }
+      }
+
+      const makeTransferKey = (ts) => {
+        if (!ts) return '';
+        const kind = String(ts.kind || 'inventory');
+        const owner = String(ts.ownerHeroId || ts.ownerHeroName || 'bank');
+        const sk = String(ts.slotKey || '');
+        const idPart = String(ts.uid || ts.itemId || '');
+        return idPart ? `${kind}:${owner}:${sk}:${idPart}` : '';
+      };
+
+      const isExclusiveValidated = (ts) => Boolean(
+        ts && ts.exclusive === true && ts.validated === true && ts.uid && String(ts.uid).trim() !== ''
+      );
+
+      let conflict = null;
+      // 1) Duplicate physical UID
       for (let u = 0; u < uidsToClaim.length; u++) {
         const uidKey = uidsToClaim[u];
         if (claimedUids.has(uidKey)) {
-          conflictUid = uidKey;
-          prevClaim = claimedUids.get(uidKey);
+          const prev = claimedUids.get(uidKey);
+          conflict = {
+            type: 'duplicate_uid',
+            uid: uidKey,
+            itemId: itemIdsToClaim[0] ? itemIdsToClaim[0].id : '',
+            prev,
+            reasonPt: `Conflito de UID (${uidKey}): ja atribuido a ${prev.heroName} (${humanSlotLabel(prev.slotKey)})`,
+            reasonEn: `UID conflict (${uidKey}): already assigned to ${prev.heroName} (${humanSlotLabel(prev.slotKey)})`,
+          };
           break;
         }
       }
 
-      if (conflictUid && prevClaim) {
+      // 2) Duplicate transferSource
+      if (!conflict) {
+        for (let t = 0; t < tsList.length; t++) {
+          const tKey = makeTransferKey(tsList[t]);
+          if (tKey && claimedTransferSources.has(tKey)) {
+            const prev = claimedTransferSources.get(tKey);
+            conflict = {
+              type: 'duplicate_transfer_source',
+              uid: String(tsList[t].uid || ''),
+              itemId: String(tsList[t].itemId || ''),
+              prev,
+              reasonPt: `Conflito de transferSource (${tKey}): ja reservado por ${prev.heroName} (${humanSlotLabel(prev.slotKey)})`,
+              reasonEn: `transferSource conflict (${tKey}): already reserved by ${prev.heroName} (${humanSlotLabel(prev.slotKey)})`,
+            };
+            break;
+          }
+        }
+      }
+
+      // 3) Duplicate itemId / shield without distinct exclusive validated transferSource
+      if (!conflict && isItemTransfer) {
+        for (let m = 0; m < itemIdsToClaim.length; m++) {
+          const entry = itemIdsToClaim[m];
+          const keyLower = entry.id.toLowerCase();
+          if (!claimedItemIds.has(keyLower)) continue;
+          const prevClaims = claimedItemIds.get(keyLower);
+          const curOk = isExclusiveValidated(entry.ts);
+          for (let p = 0; p < prevClaims.length; p++) {
+            const pc = prevClaims[p];
+            const prevOk = isExclusiveValidated(pc.ts);
+            const distinctPhysical = curOk && prevOk && String(entry.ts.uid) !== String(pc.ts.uid);
+            if (!distinctPhysical) {
+              const kindPt = it.category === 'cards' ? 'carta' : (it.category === 'gems' ? 'gema' : 'item/escudo');
+              const kindEn = it.category === 'cards' ? 'Card' : (it.category === 'gems' ? 'Gem' : 'Item/shield');
+              conflict = {
+                type: 'duplicate_item_without_exclusive_source',
+                uid: entry.ts && entry.ts.uid ? String(entry.ts.uid) : (uidsToClaim[0] || ''),
+                itemId: entry.id,
+                prev: pc,
+                reasonPt: `Conflito de ${kindPt} (${entry.id}): ja atribuido a ${pc.heroName} (${humanSlotLabel(pc.slotKey)}) sem transferSource exclusivo validado`,
+                reasonEn: `${kindEn} conflict (${entry.id}): already assigned to ${pc.heroName} (${humanSlotLabel(pc.slotKey)}) without exclusive validated transferSource`,
+              };
+              break;
+            }
+          }
+          if (conflict) break;
+        }
+      }
+
+      if (conflict) {
         skippedConflicts.push({
           id: it.id,
-          uid: conflictUid,
+          uid: conflict.uid,
+          itemId: conflict.itemId,
+          conflictType: conflict.type,
           category: it.category,
           heroName: it.heroName,
           slotKey: it.slotKey,
@@ -6905,10 +7695,10 @@
           originEn,
           destPt,
           destEn,
-          claimedByHero: prevClaim.heroName,
-          claimedBySlot: prevClaim.slotKey,
-          reasonPt: `Conflito de UID (${conflictUid}): ja atribuido a ${prevClaim.heroName} (${humanSlotLabel(prevClaim.slotKey)})`,
-          reasonEn: `UID conflict (${conflictUid}): already assigned to ${prevClaim.heroName} (${humanSlotLabel(prevClaim.slotKey)})`,
+          claimedByHero: conflict.prev.heroName,
+          claimedBySlot: conflict.prev.slotKey,
+          reasonPt: conflict.reasonPt,
+          reasonEn: conflict.reasonEn,
         });
         continue;
       }
@@ -6916,9 +7706,26 @@
       for (let u = 0; u < uidsToClaim.length; u++) {
         claimedUids.set(uidsToClaim[u], { heroName: it.heroName, slotKey: it.slotKey, category: it.category });
       }
-      dedupedItems.push(Object.assign({}, it, { originPt, originEn, destPt, destEn, transferPt, transferEn }));
+      for (let t = 0; t < tsList.length; t++) {
+        const tKey = makeTransferKey(tsList[t]);
+        if (tKey) claimedTransferSources.set(tKey, { heroName: it.heroName, slotKey: it.slotKey, category: it.category });
+      }
+      for (let m = 0; m < itemIdsToClaim.length; m++) {
+        const keyLower = itemIdsToClaim[m].id.toLowerCase();
+        if (!claimedItemIds.has(keyLower)) claimedItemIds.set(keyLower, []);
+        claimedItemIds.get(keyLower).push({
+          heroName: it.heroName,
+          slotKey: it.slotKey,
+          category: it.category,
+          ts: itemIdsToClaim[m].ts,
+        });
+      }
+
+      dedupedIndexed.push({ idx, item: Object.assign({}, it, { originPt, originEn, destPt, destEn, transferPt, transferEn }) });
     }
 
+    dedupedIndexed.sort((a, b) => a.idx - b.idx);
+    const dedupedItems = dedupedIndexed.map((entry) => entry.item);
     return { dedupedItems, skippedConflicts };
   }
 
@@ -7023,11 +7830,13 @@
       const mCfg = BALANCE_CONFIG.modes[mKey];
       const sim = buildDetailedSimulationReport(save, { mode: mKey, target, force: !!o.force, skipStateAssign: true });
       const sp = sim.survivalPlan || { triggered: false, dpsAfter: 0, wipeRiskAfter: 0 };
+      const sv = sim.survivalVerdict || null;
       const slots = (sim.proposedTeamSlots || []).filter((s) => s.created);
       const teamIds = slots.map((s) => s.heroId);
       const teamIdsSig = teamIds.slice().sort().join('|');
       const dpsAfter = sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0;
-      const wipeRiskPct = Math.round(num(sim.after && sim.after.wipeRiskPct, 0));
+      const wipeRiskPct = sv ? sv.wipeProbPct : Math.round(num(sim.after && sim.after.wipeRiskPct, 0));
+      const survTrig = sv ? !sv.survives : !!sp.triggered;
       const pendingChangesCount = (sim.fullTeamPackageIds || []).length;
       return {
         mode: mKey,
@@ -7044,10 +7853,11 @@
         dpsAfter,
         dpsDeltaPct: sim.dps ? num(sim.dps.deltaPct, 0) : 0,
         wipeRiskPct,
-        survivalTriggered: !!sp.triggered,
+        survivalVerdict: sv,
+        survivalTriggered: survTrig,
         survivalDpsAfter: sp.triggered ? num(sp.dpsAfter, 0) : dpsAfter,
-        survivalWipeAfter: sp.triggered ? num(sp.wipeRiskAfter, 0) : wipeRiskPct,
-        recommendedPlan: sp.triggered ? 'survival' : 'dps',
+        survivalWipeAfter: wipeRiskPct,
+        recommendedPlan: survTrig ? 'survival' : 'dps',
         pendingChangesCount,
         rowSig: `${teamIdsSig}|${dpsAfter}|${wipeRiskPct}|${pendingChangesCount}`,
       };
@@ -7113,6 +7923,113 @@
     return matrix;
   }
 
+  function updateExecutionProgress(stageIndex, stageTotal, pct, labelPt, labelEn, processedItems, totalItems, status) {
+    const clampedPct = Math.max(0, Math.min(100, Math.round(num(pct, 0))));
+    const entry = {
+      active: status === 'running',
+      status: status || 'running',
+      stageIndex: num(stageIndex, 1),
+      stageTotal: num(stageTotal, 4),
+      pct: clampedPct,
+      labelPt: String(labelPt || ''),
+      labelEn: String(labelEn || ''),
+      processedItems: num(processedItems, 0),
+      totalItems: num(totalItems, 0),
+      ts: Date.now(),
+    };
+    STATE.executionProgress = entry;
+    if (!Array.isArray(STATE.lastProgressTrace)) STATE.lastProgressTrace = [];
+    STATE.lastProgressTrace.push(Object.assign({}, entry));
+    if (STATE.lastProgressTrace.length > 24) STATE.lastProgressTrace.shift();
+    if (!STATE.disposed && document && document.body && document.getElementById(ROOT_ID)) {
+      safeSection('renderProgress', renderNow);
+    }
+    return entry;
+  }
+
+  function scheduleClearExecutionProgress(delayMs) {
+    const id = setTimeout(() => {
+      ACTIVE_TIMEOUTS.delete(id);
+      if (STATE.executionProgress && STATE.executionProgress.status !== 'running') {
+        STATE.executionProgress = null;
+        scheduleRender();
+      }
+    }, delayMs || 2200);
+    ACTIVE_TIMEOUTS.add(id);
+  }
+
+  function applyPartyAtomicAndAutoEquip(opts) {
+    if (!STATE.save || STATE.disposed) {
+      return { ok: false, reason: 'no_active_save', okCount: 0, failedCount: 0 };
+    }
+    // Always evaluate full 6-domain package in exact safe order: characters -> equip -> gems -> cards -> skills -> stats
+    const o = opts || {};
+    return executeScopedCategories(
+      ['characters', 'equip', 'gems', 'cards', 'skills', 'stats'],
+      { label: o.trigger || 'apply_party_atomic', forceFullPackage: true }
+    );
+  }
+
+  function executeScopedCategories(categories, scopeOpts) {
+    if (!STATE.save) {
+      showToast(L('Nenhum save v3 ativo encontrado.', 'No active v3 save found.'), 'warn');
+      return { ok: false, reason: 'no_active_save', scopedCount: 0, okCount: 0 };
+    }
+    const cats = Array.isArray(categories) ? categories : [];
+    const catSet = new Set(cats);
+    const o = scopeOpts || {};
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget() });
+    STATE.lastSimulation = sim;
+    const scopedItems = (Array.isArray(sim.items) ? sim.items : []).filter(
+      (it) => it && catSet.has(it.category) && it.executableImmediate !== false
+    );
+    if (!scopedItems.length) {
+      showToast(
+        L('Nenhuma mudanca pendente neste escopo.', 'No pending changes in this scope.'),
+        'warn'
+      );
+      scheduleRender();
+      return { ok: true, scopedCount: 0, okCount: 0, failedCount: 0, pendingInGameCount: 0 };
+    }
+
+    const autoApplyNow = isAutoApplyActive();
+    if (!autoApplyNow) {
+      let queued = 0;
+      for (let i = 0; i < scopedItems.length; i++) {
+        const it = scopedItems[i];
+        if (!STATE.queue.some((q) => q.id === it.id)) {
+          STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+          queued++;
+        }
+      }
+      STATE.pendingFullTeamConfirm = true;
+      STATE.activeTab = 'queue';
+      lsSet(STORAGE_KEYS.activeTab, 'queue');
+      postApprovalState();
+      showToast(
+        L(`${queued} acao(oes) enviada(s) para a Fila. Ative "Permitir auto-equipar / aplicar" ou confirme na Fila.`, `${queued} action(s) added to Queue. Enable "Allow auto-equip / apply" or confirm in Queue.`),
+        'ok'
+      );
+      scheduleRender();
+      return { ok: true, scopedCount: scopedItems.length, queued, autoExecuted: false, okCount: 0, failedCount: 0 };
+    }
+
+    const prevQueue = STATE.queue.slice();
+    const scopedIdSet = new Set(scopedItems.map((x) => x.id));
+    STATE.queue = scopedItems.map((it) => Object.assign({}, it, { autoEquip: true, queuedAt: new Date().toISOString() }));
+    const execRes = executeApprovalBatchAtomic();
+    STATE.queue = execRes.ok
+      ? prevQueue.filter((q) => !scopedIdSet.has(q.id))
+      : prevQueue;
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget(), force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
+    postApprovalState();
+    scheduleRender();
+    return Object.assign({ scopedCount: scopedItems.length, autoExecuted: true, scopeLabel: o.label || cats.join(',') }, execRes);
+  }
+
   function queueFullTeamSwapPackage(planType) {
     if (!STATE.save) {
       showToast(L('Nenhum save v3 ativo encontrado.', 'No active v3 save found.'), 'warn');
@@ -7157,9 +8074,9 @@
       return { queued: 0, totalInQueue: 0 };
     }
     if (autoApplyNow) {
-      STATE.activeTab = 'queue';
-      lsSet(STORAGE_KEYS.activeTab, 'queue');
       const execRes = executeApprovalBatchAtomic();
+      postApprovalState();
+      scheduleRender();
       return Object.assign({ queued, totalInQueue: STATE.queue.length, autoExecuted: true }, execRes);
     }
     STATE.pendingFullTeamConfirm = true;
@@ -7228,26 +8145,40 @@
     return res;
   }
 
+  function getLastExecLogStorageKey() {
+    return `${STORAGE_KEYS.lastExecLogPrefix}${getProfileId()}`;
+  }
+
   function recordExecutionLog(execLog) {
     STATE.lastExecutionLog = execLog;
     EXECUTION_LOG_RING.push(execLog);
+    lsSet(getLastExecLogStorageKey(), execLog);
     return execLog;
   }
 
   function executeApprovalBatchAtomic() {
     if (!STATE.queue.length || STATE.approvalRunning) return { ok: false, reason: 'empty_or_busy' };
     STATE.approvalRunning = true;
+    STATE.lastProgressTrace = [];
     const startedAt = new Date().toISOString();
     const saveSeqBefore = STATE.saveSeq;
     const worldEpochBefore = STATE.worldEpoch;
+    const backupKey = getSaveBackupStorageKey();
     const batch = STATE.queue.slice();
-    const anyAutoDispatch = batch.some((act) => act.autoEquip === true);
+    const anyAutoDispatch = batch.some((act) => !getManualChecklistMode() && (act.autoEquip === true || getAllowAutoApply()));
     const executionModeUsed = anyAutoDispatch ? 'dispatching_to_game' : 'readonly_sim';
     STATE.executionMode = executionModeUsed;
+    updateExecutionProgress(1, 4, 15, 'Etapa 1/4: Validando e trocando formacao (4 herois)...', 'Stage 1/4: Validating and swapping party (4 heroes)...', 0, batch.length, 'running');
     postDesktop('approval_running', { running: true });
     scheduleRender();
 
+    const isVetoReason = (r) => (
+      r === 'matFav' || r === 'minRefineProtect' || r === 'aegis' || r === 'unidentified'
+      || r === 'equipped_veto' || r === 'cand_veto' || r === 'schema_drift_block'
+    );
+
     const makeAbortLog = (reasonCode, detailPt, detailEn, blockedByDrift) => {
+      const vetoed = isVetoReason(reasonCode);
       const steps = batch.map((act) => ({
         id: act.id,
         category: act.category || 'equip',
@@ -7255,7 +8186,9 @@
         slotKey: act.slotKey,
         fromLabel: act.fromLabel,
         toLabel: act.toLabel,
-        status: 'failed',
+        transferLabel: act.transferPt || `${act.fromLabel} -> ${act.toLabel}`,
+        status: vetoed ? 'vetoed' : 'failed',
+        statusCode: vetoed ? 'VETADO' : 'FALHOU',
         reasonCode,
         detailPt,
         detailEn,
@@ -7268,10 +8201,16 @@
         worldEpochBefore,
         saveSeqAfter: STATE.saveSeq,
         worldEpochAfter: STATE.worldEpoch,
+        backupKey,
+        backupSaved: false,
+        saveMutatedCount: 0,
+        needsReload: false,
+        appliedSummary: [],
         totalSteps: steps.length,
         okCount: 0,
         pendingInGameCount: 0,
-        failedCount: steps.length,
+        vetoedCount: vetoed ? steps.length : 0,
+        failedCount: vetoed ? 0 : steps.length,
         blockedByConfidenceOrDriftCount: blockedByDrift ? steps.length : 0,
         steps,
       };
@@ -7380,9 +8319,11 @@
 
       let okCount = 0;
       let pendingInGameCount = 0;
+      let vetoedCount = 0;
       let failedCount = 0;
       let blockedByConfidenceOrDriftCount = 0;
       let saveMutatedCount = 0;
+      const appliedSummary = [];
       const steps = [];
       const manualChecklistForced = getManualChecklistMode();
       const saveClone = JSON.parse(JSON.stringify(save));
@@ -7395,25 +8336,19 @@
 
       for (let i = 0; i < batch.length; i++) {
         const act = batch[i];
-        const allowThisAction = !manualChecklistForced && (act.autoEquip === true || getAllowAutoApply());
-        if (allowThisAction && act.confidence === 'low') {
-          failedCount++;
-          blockedByConfidenceOrDriftCount++;
-          steps.push({
-            id: act.id,
-            category: act.category || 'equip',
-            heroName: act.heroName,
-            slotKey: act.slotKey,
-            fromLabel: act.fromLabel,
-            toLabel: act.toLabel,
-            status: 'failed',
-            reasonCode: 'low_confidence_block',
-            detailPt: 'Bloqueado: confianca baixa (revise no jogo)',
-            detailEn: 'Blocked: low confidence (review in game)',
-          });
-          pushHistory({ kind: 'auto_equip', status: 'blocked_low_confidence', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
-          continue;
+        const cat = String(act.category || 'equip');
+        const stepPct = Math.min(92, 18 + Math.round(((i + 1) / Math.max(1, batch.length)) * 72));
+        if (cat === 'characters') {
+          updateExecutionProgress(1, 4, Math.max(20, stepPct), 'Etapa 1/4: Trocando formacao (4 herois)...', 'Stage 1/4: Swapping party (4 heroes)...', i + 1, batch.length, 'running');
+        } else if (cat === 'equip') {
+          updateExecutionProgress(2, 4, Math.max(45, stepPct), 'Etapa 2/4: Equipando 10 slots & leftHand...', 'Stage 2/4: Equipping 10 slots & leftHand...', i + 1, batch.length, 'running');
+        } else if (cat === 'gems' || cat === 'cards') {
+          updateExecutionProgress(3, 4, Math.max(68, stepPct), 'Etapa 3/4: Aplicando cartas & gemas...', 'Stage 3/4: Applying cards & gems...', i + 1, batch.length, 'running');
+        } else {
+          updateExecutionProgress(4, 4, Math.max(85, stepPct), 'Etapa 4/4: Aplicando skills & atributos...', 'Stage 4/4: Applying skills & stats...', i + 1, batch.length, 'running');
         }
+        const xferLbl = act.transferPt || `${act.fromLabel} -> ${act.toLabel}`;
+        const allowThisAction = !manualChecklistForced && (act.autoEquip === true || getAllowAutoApply());
         if (!allowThisAction) {
           pendingInGameCount++;
           steps.push({
@@ -7423,7 +8358,9 @@
             slotKey: act.slotKey,
             fromLabel: act.fromLabel,
             toLabel: act.toLabel,
+            transferLabel: xferLbl,
             status: 'pending_in_game',
+            statusCode: 'MANUAL',
             reasonCode: manualChecklistForced ? 'manual_checklist_mode' : 'auto_equip_off',
             detailPt: manualChecklistForced
               ? 'Manual no jogo (Modo manual checklist ativo)'
@@ -7444,6 +8381,7 @@
 
         if (res.executed) {
           okCount++;
+          appliedSummary.push(`${act.heroName} · ${humanSlotLabel(act.slotKey)}: ${act.fromLabel} -> ${act.toLabel}`);
           steps.push({
             id: act.id,
             category: act.category || 'equip',
@@ -7451,12 +8389,31 @@
             slotKey: act.slotKey,
             fromLabel: act.fromLabel,
             toLabel: act.toLabel,
+            transferLabel: xferLbl,
             status: 'ok',
+            statusCode: 'APLICADO',
             reasonCode: res.reason,
-            detailPt: res.channel === 'save_v3' ? 'OK - aplicado no save v3 do jogo' : 'OK - aplicado no jogo (bridge)',
-            detailEn: res.channel === 'save_v3' ? 'OK - applied to game save v3' : 'OK - applied in game (bridge)',
+            detailPt: res.channel === 'save_v3' ? 'Aplicado no save v3 do jogo' : 'Aplicado no jogo (bridge)',
+            detailEn: res.channel === 'save_v3' ? 'Applied to game save v3' : 'Applied in game (bridge)',
           });
           pushHistory({ kind: 'auto_equip', status: 'ok', detail: `${act.heroName} [${act.slotKey}] ${act.fromLabel} -> ${act.toLabel}` });
+        } else if (isVetoReason(res.reason)) {
+          vetoedCount++;
+          steps.push({
+            id: act.id,
+            category: act.category || 'equip',
+            heroName: act.heroName,
+            slotKey: act.slotKey,
+            fromLabel: act.fromLabel,
+            toLabel: act.toLabel,
+            transferLabel: xferLbl,
+            status: 'vetoed',
+            statusCode: 'VETADO',
+            reasonCode: res.reason,
+            detailPt: `Vetado por protecao (${res.reason})`,
+            detailEn: `Vetoed by protection (${res.reason})`,
+          });
+          pushHistory({ kind: 'auto_equip', status: 'vetoed', detail: `${act.heroName} [${act.slotKey}] (${res.reason})` });
         } else if (isManualReason(res.reason)) {
           pendingInGameCount++;
           steps.push({
@@ -7466,7 +8423,9 @@
             slotKey: act.slotKey,
             fromLabel: act.fromLabel,
             toLabel: act.toLabel,
+            transferLabel: xferLbl,
             status: 'pending_in_game',
+            statusCode: 'MANUAL',
             reasonCode: res.reason,
             detailPt: `Manual no jogo (${res.reason})`,
             detailEn: `Manual in game (${res.reason})`,
@@ -7481,7 +8440,9 @@
             slotKey: act.slotKey,
             fromLabel: act.fromLabel,
             toLabel: act.toLabel,
+            transferLabel: xferLbl,
             status: 'failed',
+            statusCode: 'FALHOU',
             reasonCode: res.reason,
             detailPt: `Falhou (${res.reason})`,
             detailEn: `Failed (${res.reason})`,
@@ -7490,14 +8451,25 @@
         }
       }
 
+      let liveSyncResult = null;
       if (saveMutatedCount > 0) {
+        updateExecutionProgress(4, 4, 95, 'Etapa 4/4: Gravando backup, commit e live-sync...', 'Stage 4/4: Saving backup, commit and live-sync...', batch.length, batch.length, 'running');
         const commitRes = commitApprovedSaveV3(STATE.saveKey, saveClone);
         if (!commitRes.ok) {
+          makeAbortLog(commitRes.reason, `Falha ao salvar save v3 (rollback seguro): ${commitRes.reason}`, `Failed to save v3 (safe rollback): ${commitRes.reason}`, false);
+          updateExecutionProgress(4, 4, 100, `Falhou (${commitRes.reason}) — save original preservado`, `Failed (${commitRes.reason}) — original save preserved`, batch.length, batch.length, 'failed');
+          scheduleClearExecutionProgress(3500);
           return { ok: false, reason: commitRes.reason, executionLog: STATE.lastExecutionLog };
         }
-        STATE.needsGameReloadHint = true;
+        liveSyncResult = commitRes.liveSync || null;
+        STATE.needsGameReloadHint = Boolean(!liveSyncResult || !liveSyncResult.liveSyncOk);
         invalidateSimCaches();
+      } else {
+        STATE.needsGameReloadHint = false;
       }
+      const syncSuffix = liveSyncResult ? ` · ${liveSyncResult.status}` : '';
+      updateExecutionProgress(4, 4, 100, `Concluido: ${okCount} aplicado(s) · ${pendingInGameCount} manual · ${vetoedCount} vetado(s)${syncSuffix}`, `Done: ${okCount} applied · ${pendingInGameCount} manual · ${vetoedCount} vetoed${syncSuffix}`, batch.length, batch.length, failedCount > 0 ? 'failed' : 'done');
+      scheduleClearExecutionProgress(2400);
 
       const afterRead = readSaveReadOnly(true);
       const afterMeta = afterRead && afterRead.save ? extractSaveMeta(afterRead.save) : meta;
@@ -7510,9 +8482,20 @@
         worldEpochBefore,
         saveSeqAfter: afterMeta.saveSeq,
         worldEpochAfter: afterMeta.worldEpoch,
+        backupKey,
+        backupSaved: saveMutatedCount > 0,
+        saveMutatedCount,
+        liveSyncStatus: liveSyncResult ? liveSyncResult.status : (saveMutatedCount > 0 ? 'FALLBACK_RELOAD' : null),
+        liveSyncOk: liveSyncResult ? Boolean(liveSyncResult.liveSyncOk) : (saveMutatedCount === 0),
+        liveSyncChannel: liveSyncResult ? liveSyncResult.channel : null,
+        liveSyncDetailPt: liveSyncResult ? liveSyncResult.detailPt : null,
+        liveSyncDetailEn: liveSyncResult ? liveSyncResult.detailEn : null,
+        needsReload: Boolean(saveMutatedCount > 0 && (!liveSyncResult || !liveSyncResult.liveSyncOk)),
+        appliedSummary,
         totalSteps: steps.length,
         okCount,
         pendingInGameCount,
+        vetoedCount,
         failedCount,
         blockedByConfidenceOrDriftCount,
         steps,
@@ -7598,13 +8581,25 @@
 #${ROOT_ID} .rio-panel {
   width: 440px; max-width: calc(100vw - 24px); max-height: calc(100vh - 96px);
   display: flex; flex-direction: column;
-  background: rgba(15, 20, 38, 0.96); border: 1px solid var(--rio-gold);
-  border-radius: 12px; overflow: hidden; box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62);
+  background: linear-gradient(180deg, rgba(16, 21, 42, 0.98) 0%, rgba(12, 16, 30, 0.98) 100%);
+  border: 1.5px solid var(--rio-gold);
+  box-shadow: 0 12px 38px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(154, 172, 214, 0.18);
+  border-radius: 12px; overflow: hidden;
 }
 #${ROOT_ID} .rio-hdr {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 9px 12px; background: linear-gradient(90deg, #1d294f, #141c36);
-  border-bottom: 1px solid var(--rio-border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 12px; background: linear-gradient(90deg, #1f2d59 0%, #162040 60%, #231e24 100%);
+  border-bottom: 1px solid rgba(230, 184, 76, 0.55);
+  box-shadow: inset 0 -1px 0 rgba(120, 140, 186, 0.25);
+}
+#${ROOT_ID} .rio-hdr-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#${ROOT_ID} .rio-crest { width: 28px; height: 28px; flex: 0 0 28px; filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.55)); }
+#${ROOT_ID} .rio-divider {
+  height: 1px; margin: 6px 0;
+  background: linear-gradient(90deg, transparent, rgba(230, 184, 76, 0.5), rgba(154, 172, 214, 0.35), transparent);
+}
+#${ROOT_ID} .rio-badge.veto {
+  background: rgba(132, 74, 186, 0.24); color: #e2c2ff; border: 1px solid rgba(176, 118, 232, 0.6);
 }
 #${ROOT_ID} .rio-title { font-weight: 700; color: var(--rio-gold-hi); font-size: 13px; }
 #${ROOT_ID} .rio-sub { font-size: 10px; color: var(--rio-muted); }
@@ -7614,12 +8609,12 @@
   color: #ffe2a8; font-size: 11px;
 }
 #${ROOT_ID} .rio-tabs {
-  display: grid; grid-template-columns: repeat(5, 1fr);
-  background: #131a30; border-bottom: 1px solid var(--rio-border);
+  display: flex; flex-wrap: wrap; gap: 1px;
+  background: #131a30; border-bottom: 1px solid rgba(230, 184, 76, 0.4);
 }
 #${ROOT_ID} .rio-tab {
-  background: transparent; color: var(--rio-muted); border: 0; border-bottom: 2px solid transparent;
-  padding: 8px 3px; cursor: pointer; font-weight: 600; font-size: 10.5px;
+  flex: 1 1 auto; background: transparent; color: var(--rio-muted); border: 0; border-bottom: 2px solid transparent;
+  padding: 6px 5px; cursor: pointer; font-weight: 600; font-size: 9.8px; white-space: nowrap;
 }
 #${ROOT_ID} .rio-tab.active {
   color: var(--rio-gold-hi); border-bottom-color: var(--rio-gold); background: rgba(230, 184, 76, 0.10);
@@ -7749,6 +8744,22 @@
   font-size: 9.5px; color: var(--rio-muted);
 }
 #${ROOT_ID} .rio-fresh-strip strong { color: var(--rio-gold-hi); }
+#${ROOT_ID} .rio-progress-box {
+  background: rgba(13, 18, 36, 0.92); border: 1px solid var(--rio-gold);
+  border-radius: 7px; padding: 6px 8px; margin-top: 5px;
+}
+#${ROOT_ID} .rio-progress-overlay {
+  background: linear-gradient(90deg, rgba(31, 45, 89, 0.96), rgba(20, 56, 40, 0.94));
+  border-bottom: 1px solid var(--rio-gold); padding: 6px 10px;
+}
+#${ROOT_ID} .rio-progress-track {
+  width: 100%; height: 7px; background: rgba(10, 14, 28, 0.9);
+  border-radius: 999px; overflow: hidden; border: 1px solid rgba(154, 172, 214, 0.25); margin-top: 4px;
+}
+#${ROOT_ID} .rio-progress-fill {
+  height: 100%; background: linear-gradient(90deg, #e6b84c, #3cd070); transition: width 0.2s ease;
+}
+#${ROOT_ID} .rio-progress-fill.failed { background: linear-gradient(90deg, #e85d68, #f0a83c); }
 `;
     document.head.appendChild(style);
   }
@@ -7861,31 +8872,91 @@
       ? L('Aplicando trocas no jogo', 'Applying swaps in game')
       : L('Checklist manual (nada alterado sozinho)', 'Manual checklist (nothing changed automatically)');
     const seqMeta = `saveSeq: ${log.saveSeqBefore !== null && log.saveSeqBefore !== undefined ? log.saveSeqBefore : '-'} -> ${log.saveSeqAfter !== null && log.saveSeqAfter !== undefined ? log.saveSeqAfter : '-'} · epoch: ${log.worldEpochAfter !== null && log.worldEpochAfter !== undefined ? log.worldEpochAfter : '-'}`;
-    const stepRows = (log.steps || []).slice(0, 12).map((st) => {
-      const badgeCls = st.status === 'ok' ? 'ok' : (st.status === 'pending_in_game' ? 'warn' : 'err');
-      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Manual no jogo', 'Manual in game') : L('Falhou', 'Failed'));
-      const detail = st.status === 'pending_in_game'
-        ? L('Aguardando aplicacao manual no jogo', 'Awaiting manual swap in game')
-        : (getLang() === 'en' ? st.detailEn : st.detailPt);
-      return `<div class="rio-mono" style="border-top:1px solid rgba(58,74,120,0.35);padding:3px 0;">
-        <span class="rio-badge ${badgeCls}">${esc(badgeTxt)}</span>
-        <strong>${esc(st.heroName)} · ${esc(humanSlotLabel(st.slotKey))}</strong> — ${esc(detail)}
+    const backupTxt = log.backupKey ? ` · Backup: ${log.backupKey}` : '';
+    const vetoedNum = num(log.vetoedCount, 0);
+    const stepRows = (log.steps || []).slice(0, 16).map((st) => {
+      const code = st.statusCode || (st.status === 'ok' ? 'APLICADO' : (st.status === 'pending_in_game' ? 'MANUAL' : (st.status === 'vetoed' ? 'VETADO' : 'FALHOU')));
+      const badgeCls = code === 'APLICADO' ? 'ok' : (code === 'MANUAL' ? 'warn' : (code === 'VETADO' ? 'veto' : 'err'));
+      const detail = getLang() === 'en' ? (st.detailEn || st.reasonCode || '') : (st.detailPt || st.reasonCode || '');
+      const xfer = st.transferLabel || `${st.fromLabel || '-'} -> ${st.toLabel || '-'}`;
+      return `<div class="rio-mono" style="border-top:1px solid rgba(90,104,148,0.35);padding:3px 0;">
+        <span class="rio-badge ${badgeCls}">${esc(code)}</span>
+        <strong>${esc(st.heroName)} · ${esc(humanSlotLabel(st.slotKey))}</strong>
+        <div style="color:#d8e2fc;padding-left:2px;">${esc(xfer)}</div>
+        <div style="color:var(--rio-muted);padding-left:2px;">${esc(detail)}</div>
       </div>`;
     }).join('');
-    return `<div class="rio-exec-log">
+    const liveSyncStatus = log.liveSyncStatus || (num(log.saveMutatedCount, 0) > 0 ? (log.liveSyncOk ? 'LIVE_SYNC_OK' : 'FALLBACK_RELOAD') : null);
+    const liveSyncBadgeHtml = liveSyncStatus
+      ? `<span class="rio-badge ${liveSyncStatus === 'LIVE_SYNC_OK' ? 'ok' : 'warn'}">${esc(liveSyncStatus)}</span>`
+      : '';
+    const liveSyncDetail = liveSyncStatus
+      ? (getLang() === 'en' ? (log.liveSyncDetailEn || '') : (log.liveSyncDetailPt || ''))
+      : '';
+    const showReloadBox = Boolean(
+      log.liveSyncOk === false
+      && (log.needsReload || STATE.needsGameReloadHint)
+      && num(log.okCount, 0) > 0
+    );
+    const liveOkBox = Boolean(
+      log.liveSyncOk === true
+      && num(log.saveMutatedCount, 0) > 0
+      && num(log.okCount, 0) > 0
+    )
+      ? `<div style="margin:5px 0;padding:6px 7px;border-radius:6px;border:1px solid rgba(60,208,112,0.55);background:rgba(20,56,40,0.48);">
+          <div class="rio-sub" style="color:#9df5ca;font-weight:700;">${L('Sincronizado ao vivo no jogo — sem necessidade de recarregar.', 'Live-synced in game — no reload required.')}</div>
+          ${liveSyncDetail ? `<div class="rio-mono" style="margin-top:2px;color:#c9fae0;">${esc(liveSyncDetail)}</div>` : ''}
+          ${Array.isArray(log.appliedSummary) && log.appliedSummary.length
+            ? `<div class="rio-mono" style="margin-top:3px;color:#e6ffef;">${log.appliedSummary.slice(0, 6).map((line) => `• ${esc(line)}`).join('<br/>')}</div>`
+            : ''}
+        </div>`
+      : '';
+    const reloadBox = showReloadBox
+      ? `<div style="margin:5px 0;padding:6px 7px;border-radius:6px;border:1px solid rgba(240,168,60,0.65);background:rgba(68,42,18,0.45);">
+          <div class="rio-row" style="gap:6px;">
+            <span class="rio-sub" style="color:#ffd486;font-weight:700;">${L('Save v3 atualizado! Recarregue o jogo para refletir na tela.', 'Save v3 updated! Reload game to reflect changes.')}</span>
+            <button class="rio-btn pri" style="padding:2px 7px;font-size:10px;" data-act="reload-game">${L('Recarregar jogo', 'Reload game')}</button>
+          </div>
+          ${liveSyncDetail ? `<div class="rio-mono" style="margin-top:2px;color:#ffe6b8;">${esc(liveSyncDetail)}</div>` : ''}
+          ${Array.isArray(log.appliedSummary) && log.appliedSummary.length
+            ? `<div class="rio-mono" style="margin-top:3px;color:#fff4db;">${log.appliedSummary.slice(0, 6).map((line) => `• ${esc(line)}`).join('<br/>')}</div>`
+            : ''}
+        </div>`
+      : '';
+    return `<div class="rio-exec-log" style="border-color:rgba(230,184,76,0.55);">
       <div class="rio-row" style="margin-bottom:4px;">
-        <strong>${L('Resumo da ultima execucao', 'Last execution summary')}</strong>
+        <strong style="color:var(--rio-gold-hi);">${L('Log de Execucao no Jogo', 'In-Game Execution Log')}</strong>
         <button class="rio-btn" data-act="clear-exec-log">${L('Limpar', 'Clear')}</button>
       </div>
       <div class="rio-sub" style="margin-bottom:4px;">
         ${esc(modeLabel)} ·
-        <span class="rio-badge ok">OK: ${num(log.okCount, 0)}</span>
-        <span class="rio-badge warn">${L('Pendente:', 'Pending:')} ${num(log.pendingInGameCount, 0)}</span>
-        <span class="rio-badge err">${L('Falhou:', 'Failed:')} ${num(log.failedCount, 0)}</span>
-        ${num(log.blockedByConfidenceOrDriftCount, 0) > 0 ? `<span class="rio-badge warn">${L('Bloq.:', 'Blocked:')} ${num(log.blockedByConfidenceOrDriftCount, 0)}</span>` : ''}
+        <span class="rio-badge ok">APLICADO: ${num(log.okCount, 0)}</span>
+        <span class="rio-badge warn">MANUAL: ${num(log.pendingInGameCount, 0)}</span>
+        <span class="rio-badge veto">VETADO: ${vetoedNum}</span>
+        <span class="rio-badge err">FALHOU: ${num(log.failedCount, 0)}</span>
+        ${liveSyncBadgeHtml}
       </div>
-      <div class="rio-mono" style="margin-bottom:3px;opacity:0.85;">${esc(seqMeta)}</div>
-      <div class="rio-list">${stepRows}</div>
+      <div class="rio-mono" style="margin-bottom:3px;opacity:0.9;">${esc(seqMeta)}${esc(backupTxt)}</div>
+      ${liveOkBox}${reloadBox}
+      <div class="rio-divider"></div>
+      <div class="rio-list" style="max-height:175px;">${stepRows}</div>
+    </div>`;
+  }
+
+  function renderExecutionProgressBar(asOverlay) {
+    const p = STATE.executionProgress;
+    if (!p) return '';
+    const txt = getLang() === 'en' ? p.labelEn : p.labelPt;
+    const waitNote = p.active
+      ? L('Aguarde — executando de forma transacional...', 'Please wait — executing transactionally...')
+      : '';
+    return `<div class="${asOverlay ? 'rio-progress-overlay' : 'rio-progress-box'}">
+      <div class="rio-row" style="font-size:10px;">
+        <strong style="color:${p.status === 'failed' ? '#ffb3ba' : 'var(--rio-gold-hi)'};">${esc(txt)}</strong>
+        <span><strong>${p.pct}%</strong> · ${p.processedItems}/${p.totalItems} ${L('itens', 'items')}</span>
+      </div>
+      <div class="rio-progress-track"><div class="rio-progress-fill ${p.status === 'failed' ? 'failed' : ''}" style="width:${p.pct}%;"></div></div>
+      ${waitNote ? `<div class="rio-sub" style="margin-top:2px;">${esc(waitNote)}</div>` : ''}
     </div>`;
   }
 
@@ -7895,7 +8966,7 @@
     const statusCls = manualMode ? 'warn' : (allowAuto ? 'ok' : '');
     const statusTxt = manualMode
       ? L('Modo manual (checklist)', 'Manual checklist mode')
-      : (allowAuto ? L('Auto-aplicar ativo (ao clicar)', 'Auto-apply ON (on click)') : L('Confirmacao por clique', 'Per-click confirm'));
+      : (allowAuto ? L('Auto-aplicar ativo (ao clicar/ativar)', 'Auto-apply ON (on toggle/click)') : L('Confirmacao por clique', 'Per-click confirm'));
     const reloadBar = STATE.needsGameReloadHint
       ? `<div class="rio-row" style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(58,74,120,0.45);">
           <span class="rio-sub" style="color:#8af0ab;">${L('Save v3 atualizado! Recarregue se o jogo nao refletir.', 'Save v3 updated! Reload if game does not refresh.')}</span>
@@ -7917,6 +8988,7 @@
         </label>
         <span class="rio-badge ${statusCls}">${esc(statusTxt)}</span>
       </div>
+      ${renderExecutionProgressBar(false)}
       ${reloadBar}
     </div>`;
   }
@@ -8236,9 +9308,12 @@
       ? matrix.rows.map((row) => {
           const isCur = row.mode === mode;
           const mLabel = getLang() === 'en' ? row.labelEn : row.labelPt;
-          const stBadge = row.survivalTriggered
-            ? `<span class="rio-badge warn">${L('Sobrev.', 'Surv.')} ${row.survivalWipeAfter}%</span>`
-            : `<span class="rio-badge ok">DPS Máx</span>`;
+          const svRow = row.survivalVerdict || null;
+          const stBadge = svRow
+            ? `<span class="rio-badge ${svRow.survives ? 'ok' : 'warn'}">${esc(getLang() === 'en' ? svRow.matrixBadgeEn : svRow.matrixBadgePt)}</span>`
+            : (row.survivalTriggered
+                ? `<span class="rio-badge warn">${L('Sobrev.', 'Surv.')} ${row.survivalWipeAfter}%</span>`
+                : `<span class="rio-badge ok">DPS Máx</span>`);
           const deltaVsTxt = isCur
             ? L('modo atual', 'active mode')
             : `${L('dif. vs. atual:', 'vs. active:')} ${fmtSigned(row.dpsDeltaVsActivePct || 0, 1)}%`;
@@ -8416,23 +9491,131 @@
         <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Time recomendado (4 herois — toque para ver build):', 'Recommended team (4 heroes — click to view build):')}</strong></div>
         <div class="rio-team-grid">${teamSlotsHtml}</div>
         ${heroDetailHtml}
-        ${changesPreviewHtml}
-        <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
-          ${isAutoApplyActive()
-            ? L(`Aprovar e Trocar Time Completo (${pkgCount} mudancas)`, `Approve & Swap Full Team (${pkgCount} changes)`)
-            : L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
+        <button class="rio-btn hero-cta" data-act="apply-all-atomic" ${STATE.approvalRunning ? 'disabled' : ''}>
+          ${L(`Aplicar Tudo (Time + Equip + Skills & Stats) (${pkgCount} mud.)`, `Apply All (Team + Equip + Skills & Stats) (${pkgCount} chg)`)}
         </button>
         <button class="rio-btn" style="width:100%;margin-top:5px;" data-act="open-official-builder">
           ${L('Validar no Simulador Oficial (1 clique)', 'Validate in Official Builder (1 click)')}
         </button>
       </div>
+      ${renderLastExecutionLogCard()}
       ${wipeTrackerHtml}
       ${survivalCompareHtml}
-      ${matrixCardHtml}
       ${topCompareHtml}
+    `;
+  }
+
+  function renderEquipTab() {
+    if (!STATE.save) return `<div class="rio-card"><span class="rio-sub">${L('Carregue um save v3 para otimizar equipamentos, gemas e cartas.', 'Load a v3 save to optimize gear, gems and cards.')}</span></div>`;
+    const mode = getMode();
+    const target = getTarget();
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode, target });
+    STATE.lastSimulation = sim;
+    const grouped = sim.groupedByCategory || {};
+    const eqList = Array.isArray(grouped.equip) ? grouped.equip : [];
+    const gemList = Array.isArray(grouped.gems) ? grouped.gems : [];
+    const cardList = Array.isArray(grouped.cards) ? grouped.cards : [];
+    const totalScope = eqList.length + gemList.length + cardList.length;
+    const conflicts = Array.isArray(sim.skippedConflicts) ? sim.skippedConflicts : [];
+
+    const renderGroup = (title, list) => {
+      if (!list.length) return `<div class="rio-card"><div class="rio-row"><strong>${esc(title)}</strong><span class="rio-badge ok">0</span></div><div class="rio-sub">${L('Sem melhorias acima do limiar.', 'No upgrades above threshold.')}</div></div>`;
+      const rows = list.map((it) => {
+        const queued = STATE.queue.some((q) => q.id === it.id);
+        const confCls = it.confidence === 'high' ? 'ok' : (it.confidence === 'medium' ? 'warn' : 'err');
+        const xfer = getLang() === 'en' ? (it.transferEn || '') : (it.transferPt || '');
+        return `<div class="rio-card" style="margin-bottom:6px;padding:7px 9px;">
+          <div class="rio-row">
+            <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}</strong>
+            <span class="rio-delta">+${fmtInt(num(it.estimatedDpsDelta, 0))} DPS/s</span>
+          </div>
+          <div class="rio-sub" style="margin:2px 0;">${esc(it.fromLabel)} → <strong>${esc(it.toLabel)}</strong></div>
+          ${xfer ? `<div class="rio-mono" style="font-size:9.5px;color:#b8c7ef;">${esc(xfer)}</div>` : ''}
+          <div class="rio-row" style="margin-top:4px;">
+            <span><span class="rio-badge ${confCls}">${esc(humanConfidenceLabel(it.confidence))}</span> <span class="rio-sub">${esc(it.costSummary || '')}</span></span>
+            <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('+ Fila', '+ Queue')}</button>
+          </div>
+        </div>`;
+      }).join('');
+      return `<div class="rio-sub" style="font-weight:700;margin:6px 0 3px;color:var(--rio-gold-hi);">${esc(title)} (${list.length})</div>${rows}`;
+    };
+
+    const conflictBox = conflicts.length
+      ? `<div class="rio-card" style="border-color:rgba(240,168,60,0.65);background:rgba(68,42,18,0.42);">
+          <strong style="color:#ffd486;">${L(`Conflitos evitados (${conflicts.length})`, `Skipped UID conflicts (${conflicts.length})`)}</strong>
+          ${conflicts.slice(0, 5).map((cf) => `<div class="rio-mono" style="margin-top:2px;">• ${esc(getLang() === 'en' ? cf.reasonEn : cf.reasonPt)}</div>`).join('')}
+        </div>`
+      : '';
+
+    return `
+      ${renderExecutionToggleBar()}
+      <div class="rio-card" style="border-color:var(--rio-gold);">
+        <div class="rio-row" style="margin-bottom:4px;">
+          <strong style="color:var(--rio-gold-hi);">${L('Equipamentos, Gemas & Cartas', 'Equipment, Gems & Cards')}</strong>
+          <span class="rio-badge ok">${totalScope}</span>
+        </div>
+        <div class="rio-sub" style="margin-bottom:6px;">
+          ${L('10 slots canonicos (incl. Mao Esq./Escudo), gemas e cartas com reserva de UID por maior ganho.', '10 canonical slots (incl. Off-hand/Shield), gems and cards with gain-first UID reservation.')}
+        </div>
+        <button class="rio-btn hero-cta" data-act="apply-equip-scope" ${STATE.approvalRunning ? 'disabled' : ''}>
+          ${L(`Melhorar / Equipar (${totalScope})`, `Upgrade / Equip (${totalScope})`)}
+        </button>
+      </div>
+      ${conflictBox}
       ${renderLastExecutionLogCard()}
-      <div class="rio-sub" style="font-weight:700;margin:4px 0 5px;">${L('O que vai mudar (toque para abrir):', 'What will change (click to expand):')}</div>
-      ${groupedHtml}
+      ${renderGroup(L('Equipamentos (10 slots)', 'Equipment (10 slots)'), eqList)}
+      ${renderGroup(L('Gemas', 'Gems'), gemList)}
+      ${renderGroup(L('Cartas', 'Cards'), cardList)}
+    `;
+  }
+
+  function renderSkillsStatsTab() {
+    if (!STATE.save) return `<div class="rio-card"><span class="rio-sub">${L('Carregue um save v3 para otimizar skills e atributos.', 'Load a v3 save to optimize skills and stats.')}</span></div>`;
+    const mode = getMode();
+    const target = getTarget();
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode, target });
+    STATE.lastSimulation = sim;
+    const grouped = sim.groupedByCategory || {};
+    const skList = Array.isArray(grouped.skills) ? grouped.skills : [];
+    const stList = Array.isArray(grouped.stats) ? grouped.stats : [];
+    const totalScope = skList.length + stList.length;
+
+    const renderGroup = (title, list) => {
+      if (!list.length) return `<div class="rio-card"><div class="rio-row"><strong>${esc(title)}</strong><span class="rio-badge ok">0</span></div><div class="rio-sub">${L('Nenhum ajuste pendente.', 'No pending adjustments.')}</div></div>`;
+      return `<div class="rio-sub" style="font-weight:700;margin:6px 0 3px;color:var(--rio-gold-hi);">${esc(title)} (${list.length})</div>`
+        + list.map((it) => {
+          const queued = STATE.queue.some((q) => q.id === it.id);
+          return `<div class="rio-card" style="margin-bottom:6px;padding:7px 9px;">
+            <div class="rio-row">
+              <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}</strong>
+              <span class="rio-delta">+${fmtInt(num(it.estimatedDpsDelta, 0))} DPS/s</span>
+            </div>
+            <div class="rio-sub" style="margin:2px 0;">${esc(it.fromLabel)} → <strong>${esc(it.toLabel)}</strong></div>
+            <div class="rio-row" style="margin-top:4px;">
+              <span class="rio-sub">${esc(it.costSummary || '')}</span>
+              <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('+ Fila', '+ Queue')}</button>
+            </div>
+          </div>`;
+        }).join('');
+    };
+
+    return `
+      ${renderExecutionToggleBar()}
+      <div class="rio-card" style="border-color:var(--rio-gold);">
+        <div class="rio-row" style="margin-bottom:4px;">
+          <strong style="color:var(--rio-gold-hi);">${L('Skills & Atributos', 'Skills & Stats')}</strong>
+          <span class="rio-badge ok">${totalScope}</span>
+        </div>
+        <div class="rio-sub" style="margin-bottom:6px;">
+          ${L('Aplica apenas branch/pontos livres de skills e atributos (respeitando piso 40 de arquetipo).', 'Applies only branch/unspent skill and stat points (respecting archetype floor 40).')}
+        </div>
+        <button class="rio-btn hero-cta" data-act="apply-skills-stats-scope" ${STATE.approvalRunning ? 'disabled' : ''}>
+          ${L(`Aplicar Skills & Atributos (${totalScope})`, `Apply Skills & Stats (${totalScope})`)}
+        </button>
+      </div>
+      ${renderLastExecutionLogCard()}
+      ${renderGroup(L('Skills & Loadout', 'Skills & Loadout'), skList)}
+      ${renderGroup(L('Atributos', 'Attributes'), stList)}
     `;
   }
 
@@ -8441,6 +9624,50 @@
     const mode = getMode();
     const target = getTarget();
     const sim = simulateQuartets(STATE.save, { mode, target });
+    const detSim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode, target });
+    STATE.lastSimulation = detSim;
+    const matrix = STATE.lastContentMatrix || buildContentMatrix(STATE.save, { target });
+    const fresh = getFreshnessSummary(mode);
+    const freshSeqTxt = fresh.saveSeq !== null && fresh.saveSeq !== undefined ? fresh.saveSeq : '-';
+    const freshEpTxt = fresh.worldEpoch !== null && fresh.worldEpoch !== undefined ? fresh.worldEpoch : '-';
+    const freshStripHtml = `<div class="rio-fresh-strip">
+      <span>${L('Origem:', 'Source:')} <strong>${esc(fresh.origin)}</strong> · seq <strong>${esc(String(freshSeqTxt))}</strong> / ep <strong>${esc(String(freshEpTxt))}</strong></span>
+      <span>${L('Atualizado', 'Updated')} <strong>${esc(getLang() === 'en' ? fresh.agoEn : fresh.agoPt)}</strong></span>
+    </div>`;
+    const matrixRowsHtml = (matrix && Array.isArray(matrix.rows))
+      ? matrix.rows.map((row) => {
+          const isCur = row.mode === mode;
+          const mLabel = getLang() === 'en' ? row.labelEn : row.labelPt;
+          const svRow = row.survivalVerdict || null;
+          const stBadge = svRow
+            ? `<span class="rio-badge ${svRow.survives ? 'ok' : 'warn'}">${esc(getLang() === 'en' ? svRow.matrixBadgeEn : svRow.matrixBadgePt)}</span>`
+            : `<span class="rio-badge ok">DPS Máx</span>`;
+          const deltaVsTxt = isCur
+            ? L('modo atual', 'active mode')
+            : `${L('dif. vs. atual:', 'vs. active:')} ${fmtSigned(row.dpsDeltaVsActivePct || 0, 1)}%`;
+          const reasonTxt = getLang() === 'en' ? (row.teamReasonEn || '') : (row.teamReasonPt || '');
+          const pulseCls = (fresh.pulsing && row.changedSinceLastRefresh) ? 'rio-pulse' : '';
+          return `<div class="rio-matrix-row ${isCur ? 'active' : ''} ${pulseCls}" data-act="mode-pill" data-mode="${esc(row.mode)}">
+            <strong style="font-size:10.5px;">${esc(mLabel)}</strong>
+            <div style="min-width:0;">
+              <div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(row.teamNames.join(', ') || '-')}</div>
+              <div style="font-size:10px;color:#8af0ab;font-weight:700;">${fmtInt(row.dpsBefore)} → ${fmtInt(row.dpsAfter)} DPS/s <span style="color:var(--rio-gold-hi);font-weight:600;">(${esc(deltaVsTxt)})</span></div>
+              ${reasonTxt ? `<div class="rio-sub" style="font-size:9.3px;color:#b8c7ef;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(reasonTxt)}</div>` : ''}
+            </div>
+            <div style="text-align:right;">${stBadge}<div class="rio-sub">${row.pendingChangesCount} ${L('mud.', 'chg')}</div></div>
+          </div>`;
+        }).join('')
+      : '';
+    const matrixCardHtml = matrixRowsHtml
+      ? `<div class="rio-card" style="padding:6px 0 4px;margin-bottom:8px;">
+          <div class="rio-row" style="padding:0 9px 4px;">
+            <strong style="font-size:11px;color:var(--rio-gold-hi);">${L('Matriz por Conteudo (Tempo Real)', 'Content Matrix (Real-Time)')}</strong>
+            <span class="rio-sub">${L('Clique p/ abrir modo', 'Click row to switch')}</span>
+          </div>
+          <div style="padding:0 9px;">${freshStripHtml}</div>
+          ${matrixRowsHtml}
+        </div>`
+      : '';
     const locks = getRoleLocks();
 
     const topHtml = sim.top.length
@@ -8510,7 +9737,12 @@
           ${L('De:', 'From:')} ${esc(ft.fromNames.join(', ') || '-')} (${esc(ft.fromMetric)})<br/>
           ${L('Para:', 'To:')} ${esc(ft.toNames.join(', ') || '-')} (${esc(ft.toMetric)})
         </div>
+        <button class="rio-btn hero-cta" style="margin-top:6px;" data-act="apply-formation" ${STATE.approvalRunning ? 'disabled' : ''}>
+          ${L('Aplicar Formacao', 'Apply Formation')}
+        </button>
       </div>
+      ${matrixCardHtml}
+      ${renderLastExecutionLogCard()}
       <div class="rio-card">
         <div class="rio-row">
           <strong>${L('Proximo marco:', 'Next milestone:')} ${esc(gap.nextTarget)}</strong>
@@ -8625,9 +9857,19 @@
       </div>`;
     }).join('');
 
+    const skippedConflicts = (STATE.lastSimulation && Array.isArray(STATE.lastSimulation.skippedConflicts)) ? STATE.lastSimulation.skippedConflicts : [];
+    const queueConflictsHtml = skippedConflicts.length
+      ? `<div class="rio-card" style="border-color:rgba(240,168,60,0.65);background:rgba(68,42,18,0.42);">
+          <strong style="color:#ffd486;">${L(`Conflitos de UID evitados (${skippedConflicts.length})`, `Skipped UID conflicts (${skippedConflicts.length})`)}</strong>
+          ${skippedConflicts.slice(0, 6).map((cf) => `<div class="rio-mono" style="margin-top:2px;">• ${esc(getLang() === 'en' ? cf.reasonEn : cf.reasonPt)}</div>`).join('')}
+        </div>`
+      : '';
+
     return `
       ${toggleBar}
       ${confirmBanner}
+      ${queueConflictsHtml}
+      ${renderLastExecutionLogCard()}
       <div class="rio-card">
         <div class="rio-row">
           <strong>${L('Itens em revisao:', 'Items in review:')} ${STATE.queue.length}</strong>
@@ -8645,12 +9887,11 @@
           </label>
         </div>
         <div class="rio-row">
-          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aplicar selecionados / lote', 'Apply selected / batch')}</button>
+          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aplicar Fila', 'Apply Queue')}</button>
           <button class="rio-btn danger" data-act="q-clear">${L('Limpar fila', 'Clear queue')}</button>
         </div>
       </div>
       ${rows}
-      ${renderLastExecutionLogCard()}
     `;
   }
 
@@ -8698,6 +9939,7 @@
           <span class="rio-badge warn">${L('Aegis:', 'Aegis:')} ${invSummary.aegisCount}</span>
           <span class="rio-badge warn">${L('Nao identificado:', 'Unidentified:')} ${invSummary.quarantineCount}</span>
         </div>
+        <div class="rio-mono" style="margin-top:5px;color:#b8c7ef;">Backup: ${esc(getSaveBackupStorageKey())}</div>
       </div>
       ${heroesHtml || `<div class="rio-card"><span class="rio-sub">${L('Nenhum heroi carregado.', 'No heroes loaded.')}</span></div>`}
     `;
@@ -8790,12 +10032,17 @@
     const driftBanner = drift && !drift.ok
       ? `<div class="rio-drift-banner">
            <span>${L('Drift:', 'Drift:')} <strong>${esc(drift.modulesAffected.join(', '))}</strong></span>
-           <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
+           <div style="display:flex;gap:4px;">
+             <button class="rio-btn" data-act="accept-fp">${L('Aceitar esquema', 'Accept schema')}</button>
+             <button class="rio-btn pri" data-act="copy-drift">${L('Copiar diagnostico', 'Copy diagnostics')}</button>
+           </div>
          </div>`
       : '';
 
     let bodyHtml = '';
     if (STATE.activeTab === 'quartets') bodyHtml = safeSection('ui.quartets', renderQuartetsTab, '<div class="rio-card">Quartets error</div>');
+    else if (STATE.activeTab === 'equip') bodyHtml = safeSection('ui.equip', renderEquipTab, '<div class="rio-card">Equip error</div>');
+    else if (STATE.activeTab === 'skills_stats') bodyHtml = safeSection('ui.skills_stats', renderSkillsStatsTab, '<div class="rio-card">Skills/Stats error</div>');
     else if (STATE.activeTab === 'queue') bodyHtml = safeSection('ui.queue', renderQueueTab, '<div class="rio-card">Queue error</div>');
     else if (STATE.activeTab === 'rules') bodyHtml = safeSection('ui.rules', renderRulesTab, '<div class="rio-card">Rules error</div>');
     else if (STATE.activeTab === 'diag') bodyHtml = safeSection('ui.diag', renderDiagnosticsTab, '<div class="rio-card">Diagnostics error</div>');
@@ -8809,9 +10056,29 @@
     root.innerHTML = `
       <div class="rio-panel">
         <div class="rio-hdr">
-          <div>
-            <div class="rio-title">${L('Otimizador RagnaIdle', 'RagnaIdle Optimizer')} <span style="font-size:10px;font-weight:500;color:var(--rio-muted);">v${VERSION}</span></div>
-            <div class="rio-sub">${esc(hdrSubText)}</div>
+          <div class="rio-hdr-brand">
+            <svg class="rio-crest" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <defs>
+                <linearGradient id="rioGoldRim" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#fae08a"/>
+                  <stop offset="100%" stop-color="#a87a22"/>
+                </linearGradient>
+                <linearGradient id="rioShieldBg" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#24346c"/>
+                  <stop offset="100%" stop-color="#0e1224"/>
+                </linearGradient>
+              </defs>
+              <path d="M16 1.5 L28.5 6.5 C28.5 18 24.5 25.5 16 30.5 C7.5 25.5 3.5 18 3.5 6.5 Z" fill="url(#rioGoldRim)"/>
+              <path d="M16 3.5 L26.5 7.7 C26.5 17.5 23 24 16 28.2 C9 24 5.5 17.5 5.5 7.7 Z" fill="url(#rioShieldBg)" stroke="#98aed9" stroke-width="0.7"/>
+              <path d="M16 5.5 L18.2 9 L17.6 20.5 L16 21.5 L14.4 20.5 L13.8 9 Z" fill="#eaf1ff" stroke="#5b6d96" stroke-width="0.4"/>
+              <line x1="11" y1="20" x2="21" y2="20" stroke="#f4c654" stroke-width="1.8" stroke-linecap="round"/>
+              <line x1="16" y1="20.5" x2="16" y2="24.5" stroke="#d49e32" stroke-width="1.6"/>
+              <polygon points="16,7.5 17.6,12.2 22.3,13.8 17.6,15.4 16,20 14.4,15.4 9.7,13.8 14.4,12.2" fill="#ffe894" stroke="#9e6712" stroke-width="0.45"/>
+            </svg>
+            <div>
+              <div class="rio-title">${L('Otimizador RagnaIdle', 'RagnaIdle Optimizer')} <span style="font-size:10px;font-weight:500;color:var(--rio-muted);">v${VERSION}</span></div>
+              <div class="rio-sub">${esc(hdrSubText)}</div>
+            </div>
           </div>
           <div style="display:flex;gap:5px;">
             <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>
@@ -8819,9 +10086,12 @@
           </div>
         </div>
         ${driftBanner}
+        ${(STATE.executionProgress && STATE.executionProgress.active) ? renderExecutionProgressBar(true) : ''}
         <div class="rio-tabs">
           <button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button>
           <button class="rio-tab ${STATE.activeTab === 'quartets' ? 'active' : ''}" data-act="tab" data-tab="quartets">${L('Quartetos', 'Quartets')}</button>
+          <button class="rio-tab ${STATE.activeTab === 'equip' ? 'active' : ''}" data-act="tab" data-tab="equip">${L('Equipar', 'Equip')}</button>
+          <button class="rio-tab ${STATE.activeTab === 'skills_stats' ? 'active' : ''}" data-act="tab" data-tab="skills_stats">${L('Skills & Stats', 'Skills & Stats')}</button>
           <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${totalPending})</button>
           <button class="rio-tab ${STATE.activeTab === 'rules' ? 'active' : ''}" data-act="tab" data-tab="rules">${L('Regras', 'Rules')}</button>
           <button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" data-act="tab" data-tab="diag">${L('Diag.', 'Diag.')}</button>
@@ -8908,6 +10178,8 @@
           setTarget(String(t.getAttribute('data-val') || '1'));
         } else if (act === 'queue-full-team') {
           queueFullTeamSwapPackage('dps');
+        } else if (act === 'apply-all-atomic' || act === 'apply-team-only' || act === 'apply-formation' || act === 'apply-equip-scope' || act === 'apply-skills-stats-scope') {
+          applyPartyAtomicAndAutoEquip({ trigger: act });
         } else if (act === 'queue-survival-plan') {
           queueFullTeamSwapPackage('survival');
         } else if (act === 'log-wipe') {
@@ -8930,6 +10202,8 @@
           }
         } else if (act === 'clear-exec-log') {
           STATE.lastExecutionLog = null;
+          STATE.needsGameReloadHint = false;
+          try { window.localStorage.removeItem(getLastExecLogStorageKey()); } catch (_) { /* ignore */ }
           scheduleRender();
         } else if (act === 'enqueue-sim') {
           enqueueSimulationItem(t.getAttribute('data-id'));
@@ -9207,6 +10481,8 @@
     STATE.queue = [];
     STATE.pendingFullTeamConfirm = false;
     STATE.executionMode = 'readonly_sim';
+    STATE.executionProgress = null;
+    STATE.lastProgressTrace = [];
     STATE.lastExecutionLog = null;
     STATE.save = null;
     STATE.lastPlan = null;
@@ -9249,6 +10525,14 @@
       setGuildBossOverride,
       detectGuildBossTypeFromText,
       deduplicateAndAnnotateSimItems,
+      executeScopedCategories,
+      applyPartyAtomicAndAutoEquip,
+      syncSaveToLiveGameHost,
+      readLiveHostStateProbe,
+      getExecutionProgress: () => STATE.executionProgress,
+      getLastProgressTrace: () => (Array.isArray(STATE.lastProgressTrace) ? STATE.lastProgressTrace.slice() : []),
+      evaluateSurvivalGateContext,
+      buildSurvivalVerdict,
       getFreshnessSummary,
       ABYSS_DIFFICULTIES,
       ABYSS_MAP_ORDER,
