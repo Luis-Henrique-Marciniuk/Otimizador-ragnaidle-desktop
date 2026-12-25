@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.11
+// @version      0.1.12
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.11';
+  const VERSION = '0.1.12';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -1501,11 +1501,9 @@
     lastSimulation: null,
     lastContentMatrix: null,
     liveContentState: null,
-    selectedPlanView: 'dps',
     simFilter: 'all',
     expandedSimCats: { equip: false, gems: false, cards: false, skills: false, stats: false, characters: false },
     selectedHeroDetailId: '',
-    showChangesPreview: true,
     queue: [],
     executionMode: 'readonly_sim',
     lastExecutionLog: null,
@@ -3852,7 +3850,8 @@
           : `Need mitigation/sustained DPS for depth ${nextNum}: wipe ${nextEval.wipeRiskPct.toFixed(0)}% (target <= 25%).`,
       };
     }
-    if (mode === 'wb') {
+    if (isWbLikeMode(mode)) {
+      const modeLbl = (BALANCE_CONFIG.modes[mode] && (getLang() === 'en' ? BALANCE_CONFIG.modes[mode].labelEn : BALANCE_CONFIG.modes[mode].labelPt)) || 'WB';
       const nextTierScore = Math.max(1000, targetNum * 1200);
       const diff = nextTierScore - bestQuartet.score;
       const ready = diff <= 0;
@@ -3860,25 +3859,33 @@
         nextTarget: `Tier ${nextNum}`,
         ready,
         gapTextPt: ready
-          ? `Meta de dano WB atingida (+${fmtInt(-diff)} acima do tier ${targetNum}).`
-          : `Faltam ~${fmtInt(diff)} de DPS/burst estimado para o marco WB tier ${targetNum}.`,
+          ? `Meta de dano em ${modeLbl} atingida (+${fmtInt(-diff)} acima do tier ${targetNum}).`
+          : `Faltam ~${fmtInt(diff)} de DPS/burst estimado para o marco ${modeLbl} tier ${targetNum}.`,
         gapTextEn: ready
-          ? `WB damage milestone reached (+${fmtInt(-diff)} above tier ${targetNum}).`
-          : `Need ~${fmtInt(diff)} more est. burst/DPS for WB tier ${targetNum}.`,
+          ? `${modeLbl} damage milestone reached (+${fmtInt(-diff)} above tier ${targetNum}).`
+          : `Need ~${fmtInt(diff)} more est. burst/DPS for ${modeLbl} tier ${targetNum}.`,
       };
     }
-    const targetNet = Math.max(5000, targetNum * 8000);
-    const diff = targetNet - bestQuartet.score;
-    const ready = diff <= 0;
+    if (mode === 'covil') {
+      const targetNet = Math.max(5000, targetNum * 8000);
+      const diff = targetNet - bestQuartet.score;
+      const ready = diff <= 0;
+      return {
+        nextTarget: `${fmtInt(targetNet)}/h`,
+        ready,
+        gapTextPt: ready
+          ? `Covil acima da meta liquida (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
+          : `Faltam ~${fmtInt(diff)}/h de ganho liquido para atingir a meta do Covil.`,
+        gapTextEn: ready
+          ? `Lair above net target (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
+          : `Need ~${fmtInt(diff)}/h more net gain to hit Lair target.`,
+      };
+    }
     return {
-      nextTarget: `${fmtInt(targetNet)}/h`,
-      ready,
-      gapTextPt: ready
-        ? `Covil acima da meta liquida (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
-        : `Faltam ~${fmtInt(diff)}/h de ganho liquido para atingir a meta do Covil.`,
-      gapTextEn: ready
-        ? `Lair above net target (${fmtInt(bestQuartet.score)}/h >= ${fmtInt(targetNet)}/h).`
-        : `Need ~${fmtInt(diff)}/h more net gain to hit Lair target.`,
+      nextTarget: `${L('Alvo', 'Target')} ${nextNum}`,
+      ready: false,
+      gapTextPt: 'Selecione um modo para calcular o marco.',
+      gapTextEn: 'Select a mode to compute the milestone.',
     };
   }
 
@@ -3895,16 +3902,16 @@
       out.push({ category: 'equip', pt: 'Revise slots vazios ou par acc1/acc2 livre acima do limiar de histerese.', en: 'Check empty slots or free acc1/acc2 pair above hysteresis threshold.' });
     }
     if (!hasTank && (mode === 'torre' || mode === 'abismo')) {
-      out.push({ category: 'stats', pt: 'Priorize VIT/DEF/MDEF ou trave um Tank em roleLocks para reduzir wipe.', en: 'Prioritize VIT/DEF/MDEF or lock a Tank in roleLocks to lower wipe risk.' });
+      out.push({ category: 'stats', pt: 'Priorize VIT/DEF/MDEF ou trave um Tank em papeis manuais para reduzir wipe.', en: 'Prioritize VIT/DEF/MDEF or lock a Tank in manual role overrides to lower wipe risk.' });
     } else {
       out.push({ category: 'stats', pt: 'Distribua atributos alinhados ao papel (STR/DEX DPS, INT/VIT Suporte, VIT Tank).', en: 'Align stats to role (STR/DEX DPS, INT/VIT Support, VIT Tank).' });
     }
-    if (!hasSupport && (mode === 'torre' || mode === 'abismo' || mode === 'wb')) {
+    if (!hasSupport && (mode === 'torre' || mode === 'abismo' || isWbLikeMode(mode))) {
       out.push({ category: 'skills', pt: 'Inclua Suporte (Arcebispo/Feiticeiro/Trovador) e eleve levels/cores do loadout.', en: 'Include Support (Arch Bishop/Sorcerer/Minstrel) and level loadout cores.' });
     } else {
       out.push({ category: 'skills', pt: 'Ajuste branch e levels de skills no loadout para o conteudo selecionado.', en: 'Tune loadout branch and skill levels for the selected content mode.' });
     }
-    if (mode === 'wb') {
+    if (isWbLikeMode(mode)) {
       out.push({ category: 'ascension', pt: 'Foque ascension ofensiva: lethal, slayer, rc_* e sz_*.', en: 'Focus offensive ascension: lethal, slayer, rc_*, and sz_*.' });
     } else if (mode === 'covil') {
       out.push({ category: 'ascension', pt: 'Foque ascension de farm: greed e fortune (respeitando matFav).', en: 'Focus farm ascension: greed and fortune (respecting matFav).' });
@@ -6042,14 +6049,27 @@
                 return { ok: false, reason: curS.vetoReason, executionLog: STATE.lastExecutionLog };
               }
             }
-            const candMeta = invMap.get(sc.to);
-            if (!candMeta) {
+            let candItem = invMap.get(sc.to) ? invMap.get(sc.to).item : null;
+            if (!candItem && sc.to) {
+              for (let bh = 0; bh < heroes.length && !candItem; bh++) {
+                const bHero = heroes[bh];
+                if (!bHero || !isPlainObject(bHero.equip)) continue;
+                for (let bs = 0; bs < CANONICAL_EQUIP_SLOTS.length; bs++) {
+                  const bCur = resolveEquipEntry(bHero, CANONICAL_EQUIP_SLOTS[bs], invMap);
+                  if (bCur.item && String(bCur.uid || '') === String(sc.to)) {
+                    candItem = bCur.item;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!candItem) {
               pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_missing:${sc.to}` });
               makeAbortLog('cand_missing', 'Abortado: item candidato ausente', 'Aborted: candidate item missing', false);
               showToast(L('Lote abortado: item candidato ausente.', 'Batch aborted: candidate item missing.'), 'err');
               return { ok: false, reason: 'cand_missing', executionLog: STATE.lastExecutionLog };
             }
-            const candS = classifyItemSafety(candMeta.item, minRefine);
+            const candS = classifyItemSafety(candItem, minRefine);
             if (!candS.eligible) {
               pushHistory({ kind: 'batch_abort', status: 'aborted', detail: `cand_veto:${candS.vetoReason}` });
               makeAbortLog(candS.vetoReason, `Abortado: candidato bloqueado (${candS.vetoReason})`, `Aborted: candidate blocked (${candS.vetoReason})`, false);
@@ -6423,17 +6443,80 @@
     scheduleRender();
   }
 
+  function hasLiveGameBridge() {
+    return !!(window.__ragnaidleBridge && typeof window.__ragnaidleBridge === 'object');
+  }
+
+  function getPendingManualSteps() {
+    const log = STATE.lastExecutionLog;
+    if (!log || !Array.isArray(log.steps)) return [];
+    return log.steps.filter((st) => st && st.status === 'pending_in_game');
+  }
+
+  function getQueueTotalPendingCount() {
+    return STATE.queue.length + getPendingManualSteps().length;
+  }
+
+  function markManualStepDone(stepId) {
+    const log = STATE.lastExecutionLog;
+    if (!log || !Array.isArray(log.steps)) return false;
+    const step = log.steps.find((st) => st && st.id === stepId && st.status === 'pending_in_game');
+    if (!step) return false;
+    step.status = 'ok';
+    step.detailPt = 'OK - marcado como feito manualmente';
+    step.detailEn = 'OK - marked done manually';
+    log.okCount = log.steps.filter((st) => st.status === 'ok').length;
+    log.pendingInGameCount = log.steps.filter((st) => st.status === 'pending_in_game').length;
+    log.failedCount = log.steps.filter((st) => st.status === 'failed').length;
+    postApprovalState();
+    scheduleRender();
+    return true;
+  }
+
+  function markAllManualStepsDone() {
+    const log = STATE.lastExecutionLog;
+    if (!log || !Array.isArray(log.steps)) return 0;
+    let count = 0;
+    log.steps.forEach((st) => {
+      if (st && st.status === 'pending_in_game') {
+        st.status = 'ok';
+        st.detailPt = 'OK - marcado como feito manualmente';
+        st.detailEn = 'OK - marked done manually';
+        count++;
+      }
+    });
+    if (count > 0) {
+      log.okCount = log.steps.filter((st) => st.status === 'ok').length;
+      log.pendingInGameCount = 0;
+      log.failedCount = log.steps.filter((st) => st.status === 'failed').length;
+      postApprovalState();
+      showToast(L(`${count} item(ns) concluido(s) no checklist.`, `${count} checklist item(s) marked done.`), 'ok');
+      scheduleRender();
+    }
+    return count;
+  }
+
+  function humanVetoLabel(vetoReason, minRefine) {
+    const v = String(vetoReason || '');
+    if (v === 'matFav') return L('Favorito (matFav)', 'Favorite (matFav)');
+    if (v === 'minRefineProtect') return L(`Protegido +${minRefine}`, `Protected +${minRefine}`);
+    if (v === 'aegis') return L('Protegido (Aegis)', 'Protected (Aegis)');
+    if (v === 'unidentified') return L('Nao identificado', 'Unidentified');
+    return v;
+  }
+
   function renderLastExecutionLogCard() {
     const log = STATE.lastExecutionLog;
     if (!log) return '';
     const modeLabel = log.executionModeUsed === 'dispatching_to_game'
       ? L('Aplicando trocas no jogo', 'Applying swaps in game')
       : L('Checklist manual (nada alterado sozinho)', 'Manual checklist (nothing changed automatically)');
+    const seqMeta = `saveSeq: ${log.saveSeqBefore !== null && log.saveSeqBefore !== undefined ? log.saveSeqBefore : '-'} -> ${log.saveSeqAfter !== null && log.saveSeqAfter !== undefined ? log.saveSeqAfter : '-'} · epoch: ${log.worldEpochAfter !== null && log.worldEpochAfter !== undefined ? log.worldEpochAfter : '-'}`;
     const stepRows = (log.steps || []).slice(0, 12).map((st) => {
       const badgeCls = st.status === 'ok' ? 'ok' : (st.status === 'pending_in_game' ? 'warn' : 'err');
-      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Aplicar no jogo', 'Apply in game') : L('Falhou', 'Failed'));
+      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Manual no jogo', 'Manual in game') : L('Falhou', 'Failed'));
       const detail = st.status === 'pending_in_game'
-        ? L('Checklist pronto — aplique esta troca no jogo', 'Checklist ready — apply this swap in game')
+        ? L('Aguardando aplicacao manual no jogo', 'Awaiting manual swap in game')
         : (getLang() === 'en' ? st.detailEn : st.detailPt);
       return `<div class="rio-mono" style="border-top:1px solid rgba(58,74,120,0.35);padding:3px 0;">
         <span class="rio-badge ${badgeCls}">${esc(badgeTxt)}</span>
@@ -6442,7 +6525,7 @@
     }).join('');
     return `<div class="rio-exec-log">
       <div class="rio-row" style="margin-bottom:4px;">
-        <strong>${L('Resumo da ultima revisao', 'Last review summary')}</strong>
+        <strong>${L('Resumo da ultima execucao', 'Last execution summary')}</strong>
         <button class="rio-btn" data-act="clear-exec-log">${L('Limpar', 'Clear')}</button>
       </div>
       <div class="rio-sub" style="margin-bottom:4px;">
@@ -6452,6 +6535,7 @@
         <span class="rio-badge err">${L('Falhou:', 'Failed:')} ${num(log.failedCount, 0)}</span>
         ${num(log.blockedByConfidenceOrDriftCount, 0) > 0 ? `<span class="rio-badge warn">${L('Bloq.:', 'Blocked:')} ${num(log.blockedByConfidenceOrDriftCount, 0)}</span>` : ''}
       </div>
+      <div class="rio-mono" style="margin-bottom:3px;opacity:0.85;">${esc(seqMeta)}</div>
       <div class="rio-list">${stepRows}</div>
     </div>`;
   }
@@ -6475,7 +6559,6 @@
     STATE.lastSimulation = sim;
     const plan = STATE.lastPlan || analyzeEquipOptimizations(STATE.save);
     STATE.lastPlan = plan;
-    const inv = plan.inventorySummary;
     const dps = sim.dps || {
       before: { modeDps: 0, wbDps: 0 },
       after: { modeDps: 0, wbDps: 0 },
@@ -6608,7 +6691,7 @@
       ? L(`+${dps.deltaPct.toFixed(0)}% de dano em ${modeLabels[mode]}`, `+${dps.deltaPct.toFixed(0)}% damage in ${modeLabels[mode]}`)
       : L('Seu time atual ja e o melhor', 'Your current team is already the best');
 
-    const wbStripHtml = mode !== 'wb'
+    const wbStripHtml = !isWbLikeMode(mode)
       ? `<div class="rio-wb-strip">
           <div class="rio-row">
             <strong>${L('No WB (1 alvo):', 'In WB (1 target):')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
@@ -6893,13 +6976,22 @@
     ).join(' ');
 
     return `
+      <div class="rio-card" style="padding:6px 9px;background:rgba(13,18,36,0.72);">
+        <div class="rio-sub" style="color:var(--rio-text);">${L(
+          'Compare formacoes de 4 herois (entre as 16 classes) e veja o que falta para passar no modo escolhido.',
+          'Compare 4-hero lineups (across 16 classes) and see what is missing to clear the selected mode.'
+        )}</div>
+      </div>
       <div class="rio-card">
         <div class="rio-row">
           <select class="rio-select" data-act="mode">
-            <option value="torre" ${mode === 'torre' ? 'selected' : ''}>${L('Torre', 'Tower')}</option>
-            <option value="wb" ${mode === 'wb' ? 'selected' : ''}>${L('WB / Boss de Cla', 'WB / Guild Boss')}</option>
-            <option value="covil" ${mode === 'covil' ? 'selected' : ''}>${L('Covil (liq./h)', 'Lair (net/h)')}</option>
+            <option value="wb_freya" ${mode === 'wb_freya' ? 'selected' : ''}>${L('WB: Freya', 'WB: Freya')}</option>
+            <option value="wb_morroc" ${mode === 'wb_morroc' ? 'selected' : ''}>${L('WB: Morroc', 'WB: Morroc')}</option>
+            <option value="guild_boss" ${mode === 'guild_boss' ? 'selected' : ''}>${L('Boss do Cla', 'Guild Boss')}</option>
+            ${mode === 'wb' ? `<option value="wb" selected>${L('WB / Boss', 'WB / Boss')}</option>` : ''}
+            <option value="torre" ${mode === 'torre' ? 'selected' : ''}>${L('Torre de Thanatos', 'Thanatos Tower')}</option>
             <option value="abismo" ${mode === 'abismo' ? 'selected' : ''}>${L('Abismo', 'Abyss')}</option>
+            <option value="covil" ${mode === 'covil' ? 'selected' : ''}>${L('Covil (liq./h)', 'Lair (net/h)')}</option>
           </select>
           <input class="rio-input" style="width:90px;" data-act="target" value="${esc(target)}" placeholder="${L('Andar/Alvo', 'Floor/Target')}" />
           <button class="rio-btn pri" data-act="sim-quartets">${L('Simular', 'Simulate')}</button>
@@ -6926,7 +7018,7 @@
       </div>
       ${topHtml}
       <div class="rio-card">
-        <strong>${L('Papeis por hero.id (roleLocks)', 'Roles per hero.id (roleLocks)')}</strong>
+        <strong>${L('Papeis manuais por heroi (opcional)', 'Manual hero role overrides (optional)')}</strong>
         <div class="rio-list" style="margin-top:4px;">${rosterHtml || L('Sem herois.', 'No heroes.')}</div>
       </div>
       ${uncreatedHtml ? `<div class="rio-card"><div class="rio-sub" style="margin-bottom:4px;">${L('Classes ainda nao criadas (indisponiveis para swap imediato):', 'Uncreated classes (unavailable for immediate swap):')}</div><div style="display:flex;gap:4px;flex-wrap:wrap;">${uncreatedHtml}</div></div>` : ''}
@@ -6934,24 +7026,63 @@
   }
 
   function renderQueueTab() {
+    const pendingSteps = getPendingManualSteps();
+    const liveBridge = hasLiveGameBridge();
+
     if (!STATE.queue.length) {
+      if (pendingSteps.length > 0) {
+        const pendingCards = pendingSteps.map((st) => `
+          <div class="rio-card" style="border-color:rgba(240,168,60,0.65);">
+            <div class="rio-row">
+              <strong>${esc(humanCategoryLabel(st.category || 'equip'))} · ${esc(st.heroName)} · ${esc(humanSlotLabel(st.slotKey))}</strong>
+              <span class="rio-badge warn">${L('Manual no jogo', 'Manual in game')}</span>
+            </div>
+            <div class="rio-sub" style="margin:3px 0;">${esc(st.fromLabel)} → <strong>${esc(st.toLabel)}</strong></div>
+            <div class="rio-row">
+              <span class="rio-sub">${L('Aplique no jogo e marque como feito', 'Apply in game and mark done')}</span>
+              <button class="rio-btn pri" data-act="mark-step-done" data-id="${esc(st.id)}">${L('Marcar feito', 'Mark done')}</button>
+            </div>
+          </div>
+        `).join('');
+        return `
+          <div class="rio-card" style="border-color:var(--rio-warn);background:rgba(46,33,18,0.42);">
+            <div class="rio-row" style="margin-bottom:4px;">
+              <strong style="color:#ffd486;">${L(`Checklist pendente no jogo (${pendingSteps.length})`, `Pending in-game checklist (${pendingSteps.length})`)}</strong>
+              <button class="rio-btn pri" data-act="mark-all-done">${L('Concluir todos', 'Complete all')}</button>
+            </div>
+            <div class="rio-sub">${L(
+              'Estes itens ja foram aprovados, mas exigem troca manual no jogo (Auto-equipar desligado ou sem mutacao direta segura).',
+              'These items were approved and require manual swap in game (Auto-equip off or no safe direct mutation).'
+            )}</div>
+            <div style="margin-top:6px;">
+              <button class="rio-btn" data-act="tab" data-tab="optimize">${L('Ir para Otimizar', 'Go to Optimize')}</button>
+            </div>
+          </div>
+          ${pendingCards}
+          ${renderLastExecutionLogCard()}
+        `;
+      }
       return `${renderLastExecutionLogCard()}<div class="rio-card">
-        <div style="font-weight:700;margin-bottom:4px;">${L('Fila de Aprovacao vazia', 'Approval Queue empty')}</div>
-        <div class="rio-sub">${L(
-          'Use "Aprovar e Trocar Time Completo" ou envie itens individuais. "Auto-equipar" e apenas opt-in explicito por acao/lote (nunca automatico no load).',
-          'Use "Approve & Swap Full Team" or send individual items. "Auto-equip" is strictly explicit opt-in per action/batch (never automatic on load).'
+        <div style="font-weight:700;margin-bottom:4px;">${L('Nenhum item pendente na Fila', 'No pending items in Queue')}</div>
+        <div class="rio-sub" style="margin-bottom:6px;">${L(
+          '1) Clique em "Revisar e Trocar Time Completo" na aba Otimizar -> 2) Revise e aplique aqui na aba Fila. "Auto-equipar" e apenas opt-in explicito apos aprovacao (nunca no load).',
+          '1) Click "Review & Swap Full Team" in Optimize -> 2) Review and apply here in Queue. "Auto-equip" is strictly explicit opt-in after approval (never on load).'
         )}</div>
+        <button class="rio-btn pri" data-act="tab" data-tab="optimize">${L('Ir para Otimizar', 'Go to Optimize')}</button>
       </div>`;
     }
+
     const allAuto = STATE.queue.every((q) => q.autoEquip === true);
+    const autoCount = liveBridge ? STATE.queue.filter((q) => q.autoEquip === true).length : 0;
+    const manualCount = STATE.queue.length - autoCount;
     const totalCost = STATE.queue.reduce((acc, q) => acc + num(q.costZeny, 0), 0);
     const totalDelta = STATE.queue.reduce((acc, q) => acc + num(q.netGainDeltaPerHour, 0), 0);
     const confirmBanner = STATE.pendingFullTeamConfirm
       ? `<div class="rio-card" style="border-color:var(--rio-gold);background:rgba(230,184,76,0.14);">
           <strong style="color:var(--rio-gold-hi);">${L('Revise antes de aplicar', 'Review before applying')}</strong>
           <div class="rio-sub" style="margin-top:2px;">${L(
-            'Nada foi alterado ainda. Revise as trocas abaixo e clique em "Aprovar e Executar".',
-            'Nothing has been changed yet. Review the swaps below and click "Approve & Execute".'
+            'Nada foi alterado ainda. Confira o que sera automatico vs. manual e clique em "Aplicar selecionados / lote".',
+            'Nothing has been changed yet. Check what is auto vs. manual and click "Apply selected / batch".'
           )}</div>
         </div>`
       : '';
@@ -6959,13 +7090,17 @@
     const rows = STATE.queue.map((q) => {
       const confCls = q.confidence === 'high' ? 'ok' : (q.confidence === 'medium' ? 'warn' : 'err');
       const gapText = q.milestoneGapDeltaPt ? (getLang() === 'en' ? q.milestoneGapDeltaEn : q.milestoneGapDeltaPt) : '';
+      const willAuto = q.autoEquip === true && liveBridge;
+      const execBadge = willAuto
+        ? `<span class="rio-badge ok">${L('Auto no jogo', 'Auto in game')}</span>`
+        : `<span class="rio-badge warn">${L('Manual no jogo', 'Manual in game')}</span>`;
       return `<div class="rio-card">
         <div class="rio-row">
           <strong>${esc(humanCategoryLabel(q.category || 'equip'))} · ${esc(q.heroName)} · ${esc(humanSlotLabel(q.slotKey))}</strong>
           <button class="rio-btn danger" data-act="q-remove" data-id="${esc(q.id)}">x</button>
         </div>
         <div style="margin:3px 0;">
-          <div><span class="rio-sub">${L('Troca:', 'Swap:')}</span> ${esc(q.fromLabel)} → <strong>${esc(q.toLabel)}</strong></div>
+          <div><span class="rio-sub">${L('Troca:', 'Swap:')}</span> ${esc(q.fromLabel)} → <strong>${esc(q.toLabel)}</strong> ${execBadge}</div>
           ${gapText ? `<div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(gapText)}</div>` : ''}
           <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${esc(q.estimatedGainLabel || `${fmtSigned(q.netGainDeltaPerHour, 0)}/h`)}</span> · <span class="rio-badge ${confCls}">${L('Confianca:', 'Confidence:')} ${esc(humanConfidenceLabel(q.confidence || 'high'))}</span></div>
         </div>
@@ -6974,7 +7109,7 @@
             <input type="checkbox" data-act="q-auto" data-id="${esc(q.id)}" ${q.autoEquip ? 'checked' : ''} />
             <span>${L('Auto-equipar (opt-in)', 'Auto-equip (opt-in)')}</span>
           </label>
-          <button class="rio-btn pri" data-act="q-exec-one" data-id="${esc(q.id)}" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aprovar item', 'Approve item')}</button>
+          <button class="rio-btn pri" data-act="q-exec-one" data-id="${esc(q.id)}" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aplicar no jogo', 'Apply in game')}</button>
         </div>
       </div>`;
     }).join('');
@@ -6983,10 +7118,15 @@
       ${confirmBanner}
       <div class="rio-card">
         <div class="rio-row">
-          <strong>${L('Lote atomico:', 'Atomic batch:')} ${STATE.queue.length}</strong>
+          <strong>${L('Itens em revisao:', 'Items in review:')} ${STATE.queue.length}</strong>
           <span class="rio-delta">${fmtSigned(totalDelta, 0)}/h</span>
         </div>
-        <div class="rio-sub" style="margin:3px 0 6px;">${L('Custo total:', 'Total cost:')} <strong>${fmtInt(totalCost)} zeny</strong></div>
+        <div class="rio-sub" style="margin:3px 0;">
+          <span class="rio-badge ok">${L('Auto:', 'Auto:')} ${autoCount}</span>
+          <span class="rio-badge warn">${L('Manual (checklist):', 'Manual (checklist):')} ${manualCount}</span>
+          · ${L('Custo total:', 'Total cost:')} <strong>${fmtInt(totalCost)} zeny</strong>
+        </div>
+        ${!liveBridge ? `<div class="rio-sub" style="margin-bottom:5px;color:#ffd486;">${L('Sem mutacao direta segura no jogo — os itens aprovados viram checklist passo a passo.', 'No safe direct game mutation — approved items become a step-by-step checklist.')}</div>` : ''}
         <div class="rio-row" style="margin-bottom:6px;">
           <label class="rio-check">
             <input type="checkbox" data-act="q-auto-batch" ${allAuto ? 'checked' : ''} />
@@ -6994,7 +7134,7 @@
           </label>
         </div>
         <div class="rio-row">
-          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Confirmar e Executar Lote Atomico', 'Confirm & Execute Atomic Batch')}</button>
+          <button class="rio-btn pri" data-act="q-exec" ${STATE.approvalRunning ? 'disabled' : ''}>${L('Aplicar selecionados / lote', 'Apply selected / batch')}</button>
           <button class="rio-btn danger" data-act="q-clear">${L('Limpar fila', 'Clear queue')}</button>
         </div>
       </div>
@@ -7013,33 +7153,39 @@
       const rows = CANONICAL_EQUIP_SLOTS.map((slot) => {
         const cur = resolveEquipEntry(hero, slot, invMap);
         const safety = cur.item ? classifyItemSafety(cur.item, minRefine) : { eligible: true, vetoReason: '' };
-        const badge = safety.vetoReason ? `<span class="rio-badge ${safety.vetoReason === 'matFav' ? 'err' : 'warn'}">${esc(safety.vetoReason)}</span>` : '';
+        const badge = safety.vetoReason ? `<span class="rio-badge ${safety.vetoReason === 'matFav' ? 'err' : 'warn'}">${esc(humanVetoLabel(safety.vetoReason, minRefine))}</span>` : '';
         return `<div class="rio-row" style="border-top:1px solid rgba(58,74,120,0.35);padding:2px 0;">
           <span title="${esc(slot)}">${esc(humanSlotLabel(slot))}</span>
           <span>${esc(formatItemLabel(cur.item))} ${badge}</span>
         </div>`;
       }).join('');
       return `<div class="rio-card">
-        <div style="font-weight:700;margin-bottom:3px;">${esc((hero && hero.name) || `Hero #${idx + 1}`)} <span class="rio-badge">${esc(resolveEffectiveHeroRole(hero, idx))}</span></div>
+        <div style="font-weight:700;margin-bottom:3px;">${esc((hero && hero.name) || `Hero #${idx + 1}`)} <span class="rio-badge">${esc(humanRoleLabel(resolveEffectiveHeroRole(hero, idx)))}</span></div>
         ${rows}
       </div>`;
     }).join('');
 
     return `
+      <div class="rio-card" style="padding:6px 9px;background:rgba(13,18,36,0.72);">
+        <div class="rio-sub" style="color:var(--rio-text);">${L(
+          'Protege seus itens importantes antes de qualquer sugestao ou troca do otimizador.',
+          'Protects your important items before any optimizer suggestion or swap.'
+        )}</div>
+      </div>
       <div class="rio-card">
         <div class="rio-row">
-          <label for="rio-min-ref"><strong>minRefineProtect</strong></label>
+          <label for="rio-min-ref" title="minRefineProtect"><strong>${L('Proteger refino a partir de (+)', 'Protect refine from (+)')}</strong></label>
           <input id="rio-min-ref" class="rio-input" type="number" min="0" max="20" style="width:68px;" data-act="min-refine" value="${minRefine}" />
         </div>
         <div class="rio-sub" style="margin-top:4px;">${L(
-          'Precedencia: 1) matFav (hard veto) > 2) minRefineProtect / aegis > 3) identified === false (quarentena).',
-          'Precedence: 1) matFav (hard veto) > 2) minRefineProtect / aegis > 3) identified === false (quarantine).'
+          'Ordem de protecao: 1) Favorito (matFav) > 2) Protegido por refino / Aegis > 3) Nao identificado.',
+          'Protection order: 1) Favorite (matFav) > 2) Refine / Aegis protected > 3) Unidentified.'
         )}</div>
         <div class="rio-row" style="margin-top:6px;">
-          <span class="rio-badge err">matFav: ${invSummary.matFavCount}</span>
-          <span class="rio-badge warn">Ref+${minRefine}: ${invSummary.refineProtectedCount}</span>
-          <span class="rio-badge warn">Aegis: ${invSummary.aegisCount}</span>
-          <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${invSummary.quarantineCount}</span>
+          <span class="rio-badge err">${L('Favorito (matFav):', 'Favorite (matFav):')} ${invSummary.matFavCount}</span>
+          <span class="rio-badge warn">${L(`Protegido +${minRefine}:`, `Protected +${minRefine}:`)} ${invSummary.refineProtectedCount}</span>
+          <span class="rio-badge warn">${L('Aegis:', 'Aegis:')} ${invSummary.aegisCount}</span>
+          <span class="rio-badge warn">${L('Nao identificado:', 'Unidentified:')} ${invSummary.quarantineCount}</span>
         </div>
       </div>
       ${heroesHtml || `<div class="rio-card"><span class="rio-sub">${L('Nenhum heroi carregado.', 'No heroes loaded.')}</span></div>`}
@@ -7112,8 +7258,9 @@
   function renderNow() {
     if (STATE.disposed || !document.body) return;
     const root = ensureRoot();
+    const totalPending = getQueueTotalPendingCount();
     if (!STATE.panelOpen) {
-      const qBadge = STATE.queue.length ? ` · ${L('Fila', 'Queue')}: ${STATE.queue.length}` : '';
+      const qBadge = totalPending ? ` · ${L('Fila', 'Queue')}: ${totalPending}` : '';
       root.innerHTML = `<button class="rio-pill" data-act="toggle-panel">RagnaIdle v${VERSION}${qBadge}</button>`
         + (STATE.toast ? `<div class="rio-toast ${esc(STATE.toast.kind)}">${esc(STATE.toast.message)}</div>` : '');
       bindEvents(root);
@@ -7156,7 +7303,7 @@
         <div class="rio-tabs">
           <button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button>
           <button class="rio-tab ${STATE.activeTab === 'quartets' ? 'active' : ''}" data-act="tab" data-tab="quartets">${L('Quartetos', 'Quartets')}</button>
-          <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${STATE.queue.length})</button>
+          <button class="rio-tab ${STATE.activeTab === 'queue' ? 'active' : ''}" data-act="tab" data-tab="queue">${L('Fila', 'Queue')} (${totalPending})</button>
           <button class="rio-tab ${STATE.activeTab === 'rules' ? 'active' : ''}" data-act="tab" data-tab="rules">${L('Regras', 'Rules')}</button>
           <button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" data-act="tab" data-tab="diag">${L('Diag.', 'Diag.')}</button>
         </div>
@@ -7265,6 +7412,10 @@
           executeSingleApprovalItemAtomic(t.getAttribute('data-id'));
         } else if (act === 'q-exec') {
           executeApprovalBatchAtomic();
+        } else if (act === 'mark-step-done') {
+          markManualStepDone(t.getAttribute('data-id'));
+        } else if (act === 'mark-all-done') {
+          markAllManualStepsDone();
         } else if (act === 'copy-drift') {
           copyDriftDiagnostic();
         } else if (act === 'accept-fp') {
@@ -7598,6 +7749,11 @@
       getLastExecutionLog: () => STATE.lastExecutionLog,
       getExecutionLogs: () => EXECUTION_LOG_RING.getAll(),
       getQueue: () => STATE.queue.slice(),
+      getPendingManualSteps,
+      getQueueTotalPendingCount,
+      markManualStepDone,
+      markAllManualStepsDone,
+      humanVetoLabel,
       getState: () => ({
         profileId: getProfileId(),
         saveSeq: STATE.saveSeq,
