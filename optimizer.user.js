@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.5
+// @version      0.1.6
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.5';
+  const VERSION = '0.1.6';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -308,7 +308,18 @@
         burstWeight: 1.30,
         sustainedWeight: 1.25,
         ascensionBonusWeight: 1.45,
-        supportUptimeBonus: 1.22,
+        supportUptimeBonus: 1.45,
+        // Multiplicative support buff stacking on DPS carries in WB (0, 1, 2, 3 supports)
+        supportStackOnDps: [1.00, 1.55, 2.35, 3.55],
+        // Extra aura multiplier per distinct support class beyond the 1st
+        uniqueSupportBonus: 0.10,
+        // Hypercarry funnel bonus when 2+ supports funnel buffs onto a single DPS carry
+        hypercarryFunnelBonus: 1.18,
+        // Share factor when multiple DPS compete for limited buff/debuff windows (index = dpsCount)
+        dpsShareFactors: [0.00, 1.00, 0.78, 0.64, 0.56],
+        // Personal damage weight of support & tank roles in WB
+        supportPersonalDpsFactor: 0.60,
+        tankPersonalDpsFactor: 0.65,
       },
       covil: {
         labelPt: 'Covil',
@@ -794,7 +805,7 @@
     lastQuartets: null,
     lastSimulation: null,
     simFilter: 'all',
-    expandedSimCats: { equip: true, gems: false, cards: false, skills: false, stats: false, characters: true },
+    expandedSimCats: { equip: false, gems: false, cards: false, skills: false, stats: false, characters: false },
     queue: [],
     executionMode: 'readonly_sim',
     lastExecutionLog: null,
@@ -2141,6 +2152,145 @@
     };
   }
 
+  function humanSlotLabel(slotKey) {
+    const k = String(slotKey || '');
+    const map = {
+      rightHand: L('Arma', 'Weapon'),
+      leftHand: L('Mao Esq. / Escudo', 'Off-hand / Shield'),
+      armor: L('Armadura', 'Armor'),
+      garment: L('Capa', 'Garment'),
+      shoes: L('Botas', 'Shoes'),
+      headTop: L('Elmo (Topo)', 'Head (Top)'),
+      headMid: L('Cabeca (Meio)', 'Head (Mid)'),
+      headLow: L('Cabeca (Baixo)', 'Head (Low)'),
+      acc1: L('Acessorio 1', 'Accessory 1'),
+      acc2: L('Acessorio 2', 'Accessory 2'),
+      'acc1+acc2': L('Par de Acessorios', 'Accessory Pair'),
+      party4: L('Formacao (4 herois)', 'Party (4 heroes)'),
+      loadout: 'Skills',
+      stats: L('Atributos', 'Stats'),
+    };
+    return map[k] || k;
+  }
+
+  function humanRoleLabel(role) {
+    const r = normalizeRole(role);
+    if (r === 'tank') return 'Tank';
+    if (r === 'support') return L('Suporte', 'Support');
+    return 'DPS';
+  }
+
+  function humanConfidenceLabel(level) {
+    const lv = String(level || 'medium').toLowerCase();
+    if (lv === 'high') return L('Alta', 'High');
+    if (lv === 'low') return L('Parcial', 'Partial');
+    return L('Estimada', 'Estimated');
+  }
+
+  function humanCategoryLabel(cat) {
+    const map = {
+      equip: L('Equipamentos', 'Equipment'),
+      gems: L('Gemas', 'Gems'),
+      cards: L('Cartas', 'Cards'),
+      skills: 'Skills',
+      stats: L('Atributos', 'Attributes'),
+      characters: L('Troca de Time', 'Team Swap'),
+    };
+    return map[cat] || cat;
+  }
+
+  function classifyFormationStrategy(members) {
+    const list = Array.isArray(members) ? members.filter(Boolean) : [];
+    const dps = list.filter((h) => normalizeRole(h.role) === 'dps').length;
+    const sup = list.filter((h) => normalizeRole(h.role) === 'support').length;
+    const tank = list.filter((h) => normalizeRole(h.role) === 'tank').length;
+    if (dps === 1 && sup >= 2 && tank === 0) {
+      return {
+        pt: `Hypercarry (1 DPS + ${sup} Suportes)`,
+        en: `Hypercarry (1 DPS + ${sup} Supports)`,
+      };
+    }
+    if (dps === 2 && sup === 2 && tank === 0) {
+      return { pt: 'Duplo DPS + 2 Suportes', en: 'Dual DPS + 2 Supports' };
+    }
+    if (tank >= 1 && sup >= 1 && dps >= 1) {
+      return {
+        pt: `Equilibrado (${tank} Tank · ${sup} Sup · ${dps} DPS)`,
+        en: `Balanced (${tank} Tank · ${sup} Sup · ${dps} DPS)`,
+      };
+    }
+    const parts = [];
+    if (dps > 0) parts.push(`${dps} DPS`);
+    if (sup > 0) parts.push(`${sup} Sup`);
+    if (tank > 0) parts.push(`${tank} Tank`);
+    const label = parts.join(' · ') || '-';
+    return { pt: label, en: label };
+  }
+
+  function buildHumanWhyReason(mode, beforeMembers, bestMembers, beforeEval, afterEval) {
+    const bestList = Array.isArray(bestMembers) ? bestMembers.filter(Boolean) : [];
+    const dpsList = bestList.filter((h) => normalizeRole(h.role) === 'dps');
+    const supCount = bestList.filter((h) => normalizeRole(h.role) === 'support').length;
+    const tankCount = bestList.filter((h) => normalizeRole(h.role) === 'tank').length;
+    const beforeDps = mode === 'wb' ? beforeEval.teamWbDps : beforeEval.teamModeDps;
+    const afterDps = mode === 'wb' ? afterEval.teamWbDps : afterEval.teamModeDps;
+    const gainPct = beforeDps > 0 ? Math.round(((afterDps - beforeDps) / beforeDps) * 100) : 0;
+    const buffPct = afterEval.formulaBreakdown ? num(afterEval.formulaBreakdown.supportBuffPct, 0) : 0;
+
+    if (mode === 'wb') {
+      if (dpsList.length === 1 && supCount >= 2 && tankCount === 0) {
+        const carryName = dpsList[0].name;
+        if (gainPct > 0) {
+          return {
+            pt: `No WB, ${supCount} suportes empilham buffs (+${buffPct}%) no seu principal DPS (${carryName}) sem precisar de Tank — gerando +${gainPct}% mais dano total.`,
+            en: `In WB, ${supCount} supports stack buffs (+${buffPct}%) onto your main DPS (${carryName}) without needing a Tank — delivering +${gainPct}% total damage.`,
+          };
+        }
+        return {
+          pt: `Seu time ja usa Hypercarry no WB: ${supCount} suportes concentrando buffs (+${buffPct}%) em ${carryName}.`,
+          en: `Your party already runs WB Hypercarry: ${supCount} supports funneling buffs (+${buffPct}%) into ${carryName}.`,
+        };
+      }
+      if (gainPct > 0) {
+        return {
+          pt: `Esta formacao aproveita melhor os buffs de suporte (+${buffPct}%) no Boss — gerando +${gainPct}% mais dano no WB.`,
+          en: `This formation gets more value from support buffs (+${buffPct}%) on the Boss — yielding +${gainPct}% WB damage.`,
+        };
+      }
+      return {
+        pt: `Seu time atual ja esta no melhor equilibrio de buffs e dano disponivel para o WB.`,
+        en: `Your current party is already the best available balance of buffs and damage for WB.`,
+      };
+    }
+
+    if (mode === 'torre' || mode === 'abismo') {
+      const mName = mode === 'torre' ? 'Torre' : 'Abismo';
+      const mNameEn = mode === 'torre' ? 'Tower' : 'Abyss';
+      const wipeAfter = Math.round(num(afterEval.wipeRiskPct, 0));
+      if (tankCount >= 1 && supCount >= 1) {
+        return {
+          pt: `Na ${mName}, manter Tank + Suporte reduz o risco de wipe para ${wipeAfter}% enquanto os buffs elevam o dano do grupo.`,
+          en: `In ${mNameEn}, keeping Tank + Support lowers wipe risk to ${wipeAfter}% while buffs boost party damage.`,
+        };
+      }
+      return {
+        pt: `Foque em sobrevivencia na ${mName}: risco estimado de wipe em ${wipeAfter}%.`,
+        en: `Focus on survivability in ${mNameEn}: estimated wipe risk is ${wipeAfter}%.`,
+      };
+    }
+
+    if (gainPct > 0) {
+      return {
+        pt: `No Covil, esta combinacao limpa mais rapido (+${gainPct}% DPS) com bom retorno de XP, Zeny e itens.`,
+        en: `In Lair, this lineup clears faster (+${gainPct}% DPS) with strong XP, Zeny and drop returns.`,
+      };
+    }
+    return {
+      pt: `Seu time atual ja esta entre os melhores para farmar o Covil com os herois criados.`,
+      en: `Your current party is already among the best Lair farming setups with your created heroes.`,
+    };
+  }
+
   function evaluateFormationMetrics(team, mode, targetNum, perHeroBonusPctMap) {
     const list = Array.isArray(team) ? team.filter(Boolean) : [];
     const safeMode = BALANCE_CONFIG.modes[mode] ? mode : 'covil';
@@ -2149,21 +2299,43 @@
     const targetCount = Math.max(1, Math.min(50, Math.round(num(targetNum, 1))));
     const bonusMap = isPlainObject(perHeroBonusPctMap) ? perHeroBonusPctMap : {};
 
-    const hasTank = list.some((h) => normalizeRole(h.role) === 'tank');
-    const hasSupport = list.some((h) => normalizeRole(h.role) === 'support');
+    const tankCount = list.filter((h) => normalizeRole(h.role) === 'tank').length;
+    const supportCount = list.filter((h) => normalizeRole(h.role) === 'support').length;
     const dpsCount = list.filter((h) => normalizeRole(h.role) === 'dps').length;
+    const hasTank = tankCount > 0;
+    const hasSupport = supportCount > 0;
 
+    // Count distinct support classes for WB aura stacking
+    const uniqueSupportClasses = new Set(
+      list.filter((h) => normalizeRole(h.role) === 'support').map((h) => h.classId || h.heroId)
+    ).size;
+
+    // WB Hypercarry model: multiplicative buff stacking on DPS carries, NO tank penalty in WB
+    const supStackArr = Array.isArray(wbCfg.supportStackOnDps) ? wbCfg.supportStackOnDps : [1.00, 1.55, 2.35, 3.55];
+    const wbSupportStack = supStackArr[Math.min(supStackArr.length - 1, supportCount)] || 1.0;
+    const wbUniqueSupMul = 1 + Math.max(0, uniqueSupportClasses - 1) * num(wbCfg.uniqueSupportBonus, 0.10);
+    const wbFunnelMul = (dpsCount === 1 && supportCount >= 2) ? num(wbCfg.hypercarryFunnelBonus, 1.18) : 1.0;
+    const dpsShareArr = Array.isArray(wbCfg.dpsShareFactors) ? wbCfg.dpsShareFactors : [0.00, 1.00, 0.78, 0.64, 0.56];
+    const wbDpsShareMul = dpsShareArr[Math.min(dpsShareArr.length - 1, dpsCount)] || 0.56;
+    const wbCarryTotalMul = wbSupportStack * wbUniqueSupMul * wbFunnelMul * wbDpsShareMul;
+    const wbSupportBuffPct = Math.round((wbSupportStack * wbUniqueSupMul * wbFunnelMul - 1) * 100);
+    const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (safeMode === 'wb' ? (1 + Math.max(0, targetCount - 1) * 0.18) : 1.0);
+    const wbSupPersonal = num(wbCfg.supportPersonalDpsFactor, 0.60);
+    const wbTankPersonal = num(wbCfg.tankPersonalDpsFactor, 0.65);
+
+    // Non-WB synergy (Torre/Abismo keep Tank+Support survival priority; Covil scales smoothly with supports)
     const tankMul = hasTank ? 1.08 : 0.94;
     const dpsMul = dpsCount >= 1 ? 1.05 : 0.85;
-    const modeSupportMul = hasSupport ? (safeMode === 'wb' ? wbCfg.supportUptimeBonus : 1.18) : 1.0;
-    const wbSupportMul = hasSupport ? wbCfg.supportUptimeBonus : 1.0;
-
-    const synergyMul = tankMul * modeSupportMul * dpsMul;
-    const wbSynergyMul = tankMul * wbSupportMul * dpsMul;
+    const modeSupportMul = safeMode === 'covil'
+      ? (1 + supportCount * 0.18)
+      : (1 + supportCount * 0.16);
+    const synergyMul = safeMode === 'wb'
+      ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul)
+      : (tankMul * modeSupportMul * dpsMul);
 
     let modeBonusMul = 1.0;
     if (safeMode === 'wb') {
-      modeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85) * (1 + Math.max(0, targetCount - 1) * 0.18);
+      modeBonusMul = wbModeBonusMul;
     } else if (safeMode === 'torre') {
       modeBonusMul = mCfg.clearSpeedWeight * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.12);
     } else if (safeMode === 'abismo') {
@@ -2172,7 +2344,6 @@
     } else {
       modeBonusMul = 1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.15;
     }
-    const wbModeBonusMul = (wbCfg.burstWeight + wbCfg.sustainedWeight * 0.85);
 
     let sumSurv = 0;
     let sumFarm = 0;
@@ -2182,10 +2353,23 @@
 
     for (let i = 0; i < list.length; i++) {
       const h = list[i];
+      const role = normalizeRole(h.role);
       const bonusPct = Math.min(60, Math.max(0, num(bonusMap[h.heroId], 0)));
       const baseHeroDps = Math.max(0, num(h.burst, 0)) * (1 + bonusPct / 100);
-      const effectiveModeDps = Math.round(baseHeroDps * synergyMul * modeBonusMul);
-      const effectiveWbDps = Math.round(baseHeroDps * wbSynergyMul * wbModeBonusMul);
+
+      let effectiveWbDps = 0;
+      if (role === 'dps') {
+        effectiveWbDps = Math.round(baseHeroDps * wbCarryTotalMul * wbModeBonusMul);
+      } else if (role === 'support') {
+        effectiveWbDps = Math.round(baseHeroDps * wbSupPersonal * wbModeBonusMul);
+      } else {
+        effectiveWbDps = Math.round(baseHeroDps * wbTankPersonal * wbModeBonusMul);
+      }
+
+      const effectiveModeDps = safeMode === 'wb'
+        ? effectiveWbDps
+        : Math.round(baseHeroDps * synergyMul * modeBonusMul);
+
       teamModeDps += effectiveModeDps;
       teamWbDps += effectiveWbDps;
       sumSurv += num(h.survival, 0) * (1 + bonusPct / 200);
@@ -2193,10 +2377,11 @@
       heroBreakdown.push({
         heroId: h.heroId,
         name: h.name,
-        role: normalizeRole(h.role),
+        role,
         bonusPct,
         effectiveModeDps,
         effectiveWbDps,
+        supportBuffPct: role === 'support' ? wbSupportBuffPct : 0,
       });
     }
 
@@ -2231,6 +2416,8 @@
       metricLabel = `${fmtInt(netPerHour)}/h`;
     }
 
+    const strategy = classifyFormationStrategy(list);
+
     return {
       mode: safeMode,
       targetCount,
@@ -2241,19 +2428,26 @@
       netPerHour,
       teamModeDps,
       teamWbDps,
+      strategy,
       heroBreakdown,
       formulaBreakdown: {
         hasTank,
         hasSupport,
+        tankCount,
+        supportCount,
+        uniqueSupportClasses,
         dpsCount,
-        tankMul,
-        dpsMul,
-        supportMul: modeSupportMul,
+        tankMul: safeMode === 'wb' ? 1.0 : tankMul,
+        dpsMul: safeMode === 'wb' ? wbDpsShareMul : dpsMul,
+        supportMul: safeMode === 'wb' ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul) : modeSupportMul,
+        supportBuffPct: wbSupportBuffPct,
         synergyMul,
         modeBonusMul,
-        wbSynergyMul,
+        wbSynergyMul: wbSupportStack * wbUniqueSupMul * wbFunnelMul,
         wbModeBonusMul,
         targetCount,
+        strategyPt: strategy.pt,
+        strategyEn: strategy.en,
       },
     };
   }
@@ -3373,7 +3567,7 @@
     const currentTeamSlots = [];
     for (let i = 0; i < currentParty.length && currentTeamSlots.length < PARTY_SIZE; i++) {
       const m = currentParty[i];
-      const hb = evalBeforeRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0 };
+      const hb = evalBeforeRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0, supportBuffPct: 0 };
       currentTeamSlots.push({
         slotNum: currentTeamSlots.length + 1,
         created: true,
@@ -3385,6 +3579,7 @@
         classId: m.classId || '',
         dpsEst: hb.effectiveModeDps,
         wbDpsEst: hb.effectiveWbDps,
+        supportBuffPct: hb.supportBuffPct || 0,
       });
     }
 
@@ -3392,7 +3587,7 @@
     const proposedTeamSlots = [];
     for (let i = 0; i < bestMembers.length && proposedTeamSlots.length < PARTY_SIZE; i++) {
       const m = bestMembers[i];
-      const hb = afterEvalRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0 };
+      const hb = afterEvalRes.heroBreakdown[i] || { effectiveModeDps: 0, effectiveWbDps: 0, supportBuffPct: 0 };
       proposedTeamSlots.push({
         slotNum: proposedTeamSlots.length + 1,
         created: true,
@@ -3404,6 +3599,7 @@
         classId: m.classId || '',
         dpsEst: hb.effectiveModeDps,
         wbDpsEst: hb.effectiveWbDps,
+        supportBuffPct: hb.supportBuffPct || 0,
       });
     }
     const uncreatedList = (quartetSim.uncreatedClasses || []).map((u) => Object.assign({}, u, { defaultRole: normalizeRole(u.defaultRole) }));
@@ -3420,8 +3616,33 @@
         classId: u.classId || '',
         dpsEst: 0,
         wbDpsEst: 0,
+        supportBuffPct: 0,
       });
     }
+
+    // Build Top 3 formations comparison
+    const bestTopScore = (quartetSim.top && quartetSim.top[0]) ? Math.max(1, num(quartetSim.top[0].teamModeDps, 1)) : 1;
+    const topFormations = (quartetSim.top || []).slice(0, 3).map((t, idx) => {
+      const st = classifyFormationStrategy(t.members);
+      const tdps = num(t.teamModeDps, 0);
+      const deltaVsBestPct = idx === 0 ? 0 : (((tdps - bestTopScore) / bestTopScore) * 100);
+      return {
+        rank: idx + 1,
+        strategyPt: st.pt,
+        strategyEn: st.en,
+        dpsCount: (t.members || []).filter((m) => normalizeRole(m.role) === 'dps').length,
+        supportCount: (t.members || []).filter((m) => normalizeRole(m.role) === 'support').length,
+        tankCount: (t.members || []).filter((m) => normalizeRole(m.role) === 'tank').length,
+        members: (t.members || []).map((m) => ({ heroId: m.heroId, name: m.name, role: normalizeRole(m.role) })),
+        teamModeDps: tdps,
+        teamWbDps: num(t.teamWbDps, 0),
+        metricLabel: t.metricLabel,
+        deltaVsBestPct,
+      };
+    });
+
+    const strategy = classifyFormationStrategy(bestMembers);
+    const whyReason = buildHumanWhyReason(mode, currentParty, bestMembers, evalBeforeRes, afterEvalRes);
 
     // Atomic full-team package ordering: characters -> equip -> gems -> cards -> skills -> stats
     const pkgOrder = ['characters', 'equip', 'gems', 'cards', 'skills', 'stats'];
@@ -3439,6 +3660,9 @@
       targetCount: targetNum,
       preset: getPreset(),
       partySize: PARTY_SIZE,
+      strategy,
+      whyReason,
+      topFormations,
       before: {
         metricLabel: beforeScore,
         netPerHour: equipPlan.baseline.netPerHour,
@@ -4064,29 +4288,30 @@
     const log = STATE.lastExecutionLog;
     if (!log) return '';
     const modeLabel = log.executionModeUsed === 'dispatching_to_game'
-      ? L('Enviando comando de troca ao jogo', 'Dispatching swap command to game')
-      : L('Simulacao / Read-only', 'Simulation / Read-only');
+      ? L('Aplicando trocas no jogo', 'Applying swaps in game')
+      : L('Checklist manual (nada alterado sozinho)', 'Manual checklist (nothing changed automatically)');
     const stepRows = (log.steps || []).slice(0, 12).map((st) => {
       const badgeCls = st.status === 'ok' ? 'ok' : (st.status === 'pending_in_game' ? 'warn' : 'err');
-      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Pendente no jogo', 'Pending in game') : L('Falhou', 'Failed'));
-      const detail = getLang() === 'en' ? st.detailEn : st.detailPt;
+      const badgeTxt = st.status === 'ok' ? 'OK' : (st.status === 'pending_in_game' ? L('Aplicar no jogo', 'Apply in game') : L('Falhou', 'Failed'));
+      const detail = st.status === 'pending_in_game'
+        ? L('Checklist pronto — aplique esta troca no jogo', 'Checklist ready — apply this swap in game')
+        : (getLang() === 'en' ? st.detailEn : st.detailPt);
       return `<div class="rio-mono" style="border-top:1px solid rgba(58,74,120,0.35);padding:3px 0;">
         <span class="rio-badge ${badgeCls}">${esc(badgeTxt)}</span>
-        <strong>${esc(st.heroName)} · ${esc(st.slotKey)}</strong> — ${esc(detail)}
+        <strong>${esc(st.heroName)} · ${esc(humanSlotLabel(st.slotKey))}</strong> — ${esc(detail)}
       </div>`;
     }).join('');
     return `<div class="rio-exec-log">
       <div class="rio-row" style="margin-bottom:4px;">
-        <strong>${L('Ultima execucao', 'Last execution')}</strong>
+        <strong>${L('Resumo da ultima revisao', 'Last review summary')}</strong>
         <button class="rio-btn" data-act="clear-exec-log">${L('Limpar', 'Clear')}</button>
       </div>
-      <div class="rio-mono" style="margin-bottom:4px;">
-        ${esc(log.timestamp)} · ${esc(modeLabel)}<br/>
-        seq: ${esc(log.saveSeqBefore)} → ${esc(log.saveSeqAfter)} · ep: ${esc(log.worldEpochBefore)} → ${esc(log.worldEpochAfter)}<br/>
+      <div class="rio-sub" style="margin-bottom:4px;">
+        ${esc(modeLabel)} ·
         <span class="rio-badge ok">OK: ${num(log.okCount, 0)}</span>
         <span class="rio-badge warn">${L('Pendente:', 'Pending:')} ${num(log.pendingInGameCount, 0)}</span>
         <span class="rio-badge err">${L('Falhou:', 'Failed:')} ${num(log.failedCount, 0)}</span>
-        ${num(log.blockedByConfidenceOrDriftCount, 0) > 0 ? `<span class="rio-badge warn">${L('Bloq. conf./drift:', 'Blocked conf./drift:')} ${num(log.blockedByConfidenceOrDriftCount, 0)}</span>` : ''}
+        ${num(log.blockedByConfidenceOrDriftCount, 0) > 0 ? `<span class="rio-badge warn">${L('Bloq.:', 'Blocked:')} ${num(log.blockedByConfidenceOrDriftCount, 0)}</span>` : ''}
       </div>
       <div class="rio-list">${stepRows}</div>
     </div>`;
@@ -4123,41 +4348,44 @@
     };
 
     const modeLabels = {
+      wb: L('WB / Boss', 'WB / Boss'),
       torre: L('Torre', 'Tower'),
-      wb: L('WB / Cla', 'WB / Guild'),
       covil: L('Covil', 'Lair'),
       abismo: L('Abismo', 'Abyss'),
     };
-    const modePillsHtml = ['torre', 'wb', 'covil', 'abismo'].map((mKey) =>
+    const modePillsHtml = ['wb', 'torre', 'covil', 'abismo'].map((mKey) =>
       `<button class="rio-mode-pill ${mode === mKey ? 'active' : ''}" data-act="mode-pill" data-mode="${mKey}">${modeLabels[mKey]}</button>`
     ).join('');
 
-    const teamSlotsHtml = (sim.proposedTeamSlots || []).map((sl) => `
+    const strategyText = sim.strategy
+      ? (getLang() === 'en' ? sim.strategy.en : sim.strategy.pt)
+      : '';
+    const whyText = sim.whyReason
+      ? (getLang() === 'en' ? sim.whyReason.en : sim.whyReason.pt)
+      : '';
+
+    const teamSlotsHtml = (sim.proposedTeamSlots || []).map((sl) => {
+      let roleNote = `${fmtInt(sl.dpsEst)} DPS/s`;
+      if (!sl.created) {
+        roleNote = `<span style="color:#ffd486;">${L('Classe nao criada', 'Class not created')}</span>`;
+      } else if (sl.role === 'support') {
+        roleNote = num(sl.supportBuffPct, 0) > 0
+          ? `${L('Buffs p/ DPS + dano', 'DPS buffs + dmg')} (${fmtInt(sl.dpsEst)}/s)`
+          : `${L('Suporte', 'Support')} (${fmtInt(sl.dpsEst)}/s)`;
+      }
+      return `
       <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}">
         <div class="rio-row">
           <strong style="font-size:10.5px;">#${sl.slotNum} ${esc(sl.name)}</strong>
-          <span class="rio-badge">${esc(sl.role)}${sl.roleLocked ? ' 🔒' : ''}</span>
+          <span class="rio-badge">${esc(humanRoleLabel(sl.role))}${sl.roleLocked ? ' 🔒' : ''}</span>
         </div>
-        <div class="rio-sub" style="margin-top:2px;">
-          ${sl.created
-            ? `${L('DPS est.:', 'Est. DPS:')} ${fmtInt(sl.dpsEst)}/s`
-            : `<span style="color:#ffd486;">${L('Nao criada (indisponivel p/ swap)', 'Uncreated (unavailable for swap)')}</span>`}
-        </div>
-      </div>
-    `).join('');
+        <div class="rio-sub" style="margin-top:2px;">${roleNote}</div>
+      </div>`;
+    }).join('');
 
     const wbGapText = dps.wbMilestoneGap
       ? (getLang() === 'en' ? dps.wbMilestoneGap.gapTextEn : dps.wbMilestoneGap.gapTextPt)
       : '-';
-
-    const catLabels = {
-      equip: L('Equipamentos (10 slots)', 'Equipment (10 slots)'),
-      gems: L('Gemas', 'Gems'),
-      cards: L('Cartas', 'Cards'),
-      skills: L('Skills / Rotacao', 'Skills / Rotation'),
-      stats: L('Atributos', 'Attributes'),
-      characters: L('Personagens (Grupo 4)', 'Characters (Party 4)'),
-    };
 
     const grouped = sim.groupedByCategory || {};
     const expanded = STATE.expandedSimCats || {};
@@ -4170,53 +4398,79 @@
             const queued = STATE.queue.some((q) => q.id === it.id);
             const confCls = it.confidence === 'high' ? 'ok' : (it.confidence === 'medium' ? 'warn' : 'err');
             const unmappedTip = (it.unmappedFields || []).length ? ` title="${esc(it.unmappedFields.join(', '))}"` : '';
-            const dpsTip = num(it.estimatedDpsDelta, 0) > 0 ? ` · +${fmtInt(it.estimatedDpsDelta)} DPS/s` : '';
+            const dpsTip = num(it.estimatedDpsDelta, 0) > 0 ? `+${fmtInt(it.estimatedDpsDelta)} DPS/s` : esc(it.estimatedGainLabel);
             return `<div class="rio-card" style="margin-bottom:6px;">
               <div class="rio-row">
-                <strong>${esc(it.heroName)} · ${esc(it.slotKey)}</strong>
-                <span class="rio-delta">${esc(it.estimatedGainLabel)}${dpsTip}</span>
+                <strong>${esc(it.heroName)} · ${esc(humanSlotLabel(it.slotKey))}</strong>
+                <span class="rio-delta">${dpsTip}</span>
               </div>
               <div style="margin:3px 0;">
-                <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(it.fromLabel)}</strong> → <strong>${esc(it.toLabel)}</strong></div>
-                <div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(getLang() === 'en' ? it.milestoneGapDeltaEn : it.milestoneGapDeltaPt)}</div>
-                <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(it.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Conf:', 'Conf:')} ${esc(it.confidence)}</span></div>
+                <div><span class="rio-sub">${L('Troca:', 'Swap:')}</span> ${esc(it.fromLabel)} → <strong>${esc(it.toLabel)}</strong></div>
+                <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(it.costSummary)} · <span class="rio-badge ${confCls}"${unmappedTip}>${L('Confianca:', 'Confidence:')} ${esc(humanConfidenceLabel(it.confidence))}</span></div>
               </div>
               <div class="rio-row">
-                <span class="rio-badge">${L('Requer aprovacao', 'Approval required')}</span>
-                <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Enviar p/ Fila', 'Send to Queue')}</button>
+                <span class="rio-sub">${esc(getLang() === 'en' ? it.milestoneGapDeltaEn : it.milestoneGapDeltaPt)}</span>
+                <button class="rio-btn ${queued ? '' : 'pri'}" data-act="enqueue-sim" data-id="${esc(it.id)}" ${queued ? 'disabled' : ''}>${queued ? L('Na Fila', 'Queued') : L('Adicionar', 'Add')}</button>
               </div>
             </div>`;
           }).join('')
-        : `<div class="rio-sub" style="padding:2px 2px 6px;">${L('Sem alteracoes acima da histerese nesta categoria.', 'No changes above hysteresis in this category.')}</div>`;
+        : `<div class="rio-sub" style="padding:2px 2px 6px;">${L('Nada para trocar aqui agora.', 'Nothing to change here right now.')}</div>`;
       return `<details class="rio-details" ${isOpen ? 'open' : ''}>
         <summary>
-          <span>${catLabels[cat]} (${list.length})</span>
-          <span class="${subGainH > 0 ? 'rio-delta' : 'rio-sub'}">${subGainH > 0 ? fmtSigned(subGainH, 0) + '/h' : '-'}</span>
+          <span>${humanCategoryLabel(cat)} (${list.length})</span>
+          <span class="${subGainH > 0 ? 'rio-delta' : 'rio-sub'}">${subGainH > 0 ? fmtSigned(subGainH, 0) + '/h' : '—'}</span>
         </summary>
         <div class="rio-details-body">${body}</div>
       </details>`;
     }).join('');
 
-    const pkgCount = (sim.fullTeamPackageIds || []).length;
-    const uncreatedCount = (sim.uncreatedClasses || []).length;
-    const createdCount = Math.max(0, sim.classCatalogCount - uncreatedCount);
+    const topFormations = Array.isArray(sim.topFormations) ? sim.topFormations : [];
+    const topCompareHtml = topFormations.length > 1
+      ? `<details class="rio-details" style="margin-bottom:7px;">
+          <summary>
+            <span>${L('Outras combinacoes testadas (Top 3)', 'Other lineups tested (Top 3)')}</span>
+            <span class="rio-sub">${L('Comparar', 'Compare')}</span>
+          </summary>
+          <div class="rio-details-body">${topFormations.map((tf) => {
+            const stName = getLang() === 'en' ? tf.strategyEn : tf.strategyPt;
+            const deltaTxt = tf.rank === 1
+              ? L('Melhor', 'Best')
+              : `${tf.deltaVsBestPct.toFixed(1)}%`;
+            const membersTxt = (tf.members || []).map((m) => `${esc(m.name)} (${esc(humanRoleLabel(m.role))})`).join(' · ');
+            return `<div class="rio-card" style="margin-bottom:5px;${tf.rank === 1 ? 'border-color:var(--rio-gold);' : ''}">
+              <div class="rio-row">
+                <strong>#${tf.rank} ${esc(stName)}</strong>
+                <span class="${tf.rank === 1 ? 'rio-delta' : 'rio-sub'}">${fmtInt(tf.teamModeDps)} DPS/s · ${esc(deltaTxt)}</span>
+              </div>
+              <div class="rio-sub" style="margin-top:2px;">${membersTxt}</div>
+            </div>`;
+          }).join('')}</div>
+        </details>`
+      : '';
 
+    const pkgCount = (sim.fullTeamPackageIds || []).length;
     const curTeamInline = (sim.currentTeamSlots || []).map((sl) =>
-      `${esc(sl.name)} <span class="rio-badge">${esc(sl.role)}</span>`
+      `${esc(sl.name)} <span class="rio-badge">${esc(humanRoleLabel(sl.role))}</span>`
     ).join(' · ');
 
-    const mb = sim.mathBreakdown && sim.mathBreakdown.after;
-    const mathLineHtml = mb
-      ? `<div class="rio-sub" style="margin-bottom:5px;">${L(
-          `Formula: soma 4 herois (sinergia x${mb.synergyMul.toFixed(2)} · modo x${mb.modeBonusMul.toFixed(2)} · ${mb.targetCount} alvo(s)) = ${fmtInt(dps.after.modeDps)} DPS/s`,
-          `Formula: sum 4 heroes (synergy x${mb.synergyMul.toFixed(2)} · mode x${mb.modeBonusMul.toFixed(2)} · ${mb.targetCount} target(s)) = ${fmtInt(dps.after.modeDps)} DPS/s`
-        )}</div>`
-      : '';
+    const headlineGain = dps.deltaAbs > 0
+      ? L(`+${dps.deltaPct.toFixed(0)}% de dano em ${modeLabels[mode]}`, `+${dps.deltaPct.toFixed(0)}% damage in ${modeLabels[mode]}`)
+      : L('Seu time atual ja e o melhor', 'Your current team is already the best');
+
+    const wbStripHtml = mode !== 'wb'
+      ? `<div class="rio-wb-strip">
+          <div class="rio-row">
+            <strong>${L('No WB (1 alvo):', 'In WB (1 target):')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
+            <span class="rio-delta">${fmtSigned(dps.wbDeltaAbs, 0)} (${fmtSigned(dps.wbDeltaPct, 1)}%)</span>
+          </div>
+          <div class="rio-sub" style="margin-top:2px;color:#ffe7ad;">${esc(wbGapText)}</div>
+        </div>`
+      : `<div class="rio-sub" style="margin-bottom:5px;color:#ffe7ad;">${esc(wbGapText)}</div>`;
 
     const targetNumUi = Math.max(1, Math.min(50, Math.round(num(target, 1))));
     const targetTooltip = L(
-      'Quantidade de alvos simultaneos (ex.: 1 = Boss solo / WB, 3 = grupo elite, 5 = farm em area no Covil)',
-      'Simultaneous target count (e.g., 1 = solo Boss / WB, 3 = elite pack, 5 = AoE farm in Lair)'
+      'Quantos inimigos voce enfrenta ao mesmo tempo (1 = Boss solo, 3 = grupo medio, 5 = farm em area).',
+      'How many enemies you face at once (1 = solo Boss, 3 = medium pack, 5 = AoE farm).'
     );
     const targetPresetChips = [
       { val: '1', label: '1 (Boss)' },
@@ -4228,65 +4482,52 @@
 
     return `
       <div class="rio-hero-card">
-        <div class="rio-row" style="margin-bottom:5px;">
-          <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Melhor Time · Simulador de Dano', 'Best Team · Damage Simulator')}</strong>
-          <span class="rio-badge ${mode === 'wb' ? 'ok' : ''}">${esc(modeLabels[mode] || mode)}</span>
+        <div class="rio-row" style="margin-bottom:4px;">
+          <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Onde voce vai jogar?', 'Where are you playing?')}</strong>
+          <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
         </div>
         <div class="rio-mode-pills">${modePillsHtml}</div>
-        <div class="rio-row" style="margin-bottom:5px;">
+        <div class="rio-row" style="margin-bottom:6px;">
           <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" title="${esc(targetTooltip)}">
-            <span class="rio-sub">${L('Alvos (qtd.):', 'Targets (qty):')}</span>
-            <input class="rio-input" style="width:46px;" type="number" min="1" max="50" data-act="target" value="${esc(String(targetNumUi))}" title="${esc(targetTooltip)}" />
+            <span class="rio-sub">${L('Alvos:', 'Targets:')}</span>
+            <input class="rio-input" style="width:42px;" type="number" min="1" max="50" data-act="target" value="${esc(String(targetNumUi))}" title="${esc(targetTooltip)}" />
             ${targetPresetChips}
           </div>
-          <div style="display:flex;align-items:center;gap:4px;">
-            <select class="rio-select" data-act="preset">
-              <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Balanceado', 'Balanced')}</option>
-              <option value="dps" ${preset === 'dps' ? 'selected' : ''}>DPS</option>
-              <option value="farm" ${preset === 'farm' ? 'selected' : ''}>Farm</option>
-            </select>
-            <button class="rio-btn" data-act="refresh">${L('Recalcular', 'Recalculate')}</button>
-          </div>
+          <select class="rio-select" data-act="preset">
+            <option value="balanced" ${preset === 'balanced' ? 'selected' : ''}>${L('Foco: Equilibrado', 'Focus: Balanced')}</option>
+            <option value="dps" ${preset === 'dps' ? 'selected' : ''}>${L('Foco: Dano', 'Focus: Damage')}</option>
+            <option value="farm" ${preset === 'farm' ? 'selected' : ''}>${L('Foco: Farm', 'Focus: Farm')}</option>
+          </select>
+        </div>
+        <div class="rio-row" style="margin-bottom:5px;">
+          <span class="rio-badge ok">${esc(strategyText)}</span>
+          <strong style="font-size:11px;color:${dps.deltaAbs > 0 ? '#8af0ab' : 'var(--rio-gold-hi)'};">${esc(headlineGain)}</strong>
+        </div>
+        <div style="background:rgba(13,18,36,0.68);border-left:3px solid var(--rio-gold);border-radius:4px;padding:5px 7px;margin-bottom:6px;font-size:10.5px;color:var(--rio-text);">
+          <strong>${L('Por que este time?', 'Why this team?')}</strong> ${esc(whyText)}
         </div>
         <div class="rio-dps-grid">
           <div class="rio-dps-box">
-            <div class="rio-sub">${L('Atual (Antes)', 'Current (Before)')}</div>
+            <div class="rio-sub">${L('Seu time atual', 'Current team')}</div>
             <div class="rio-dps-val">${fmtInt(dps.before.modeDps)} <span style="font-size:10px;font-weight:600;color:var(--rio-muted);">DPS/s</span></div>
-            <div class="rio-sub">${fmtInt(sim.before.netPerHour)}/h</div>
           </div>
           <div class="rio-dps-box after">
-            <div class="rio-sub">${L('Proposto (Depois)', 'Proposed (After)')}</div>
+            <div class="rio-sub">${L('Time recomendado', 'Recommended team')}</div>
             <div class="rio-dps-val">${fmtInt(dps.after.modeDps)} <span style="font-size:10px;font-weight:600;">DPS/s</span></div>
             <div class="rio-delta" style="font-size:10px;">${fmtSigned(dps.deltaAbs, 0)} DPS/s (${fmtSigned(dps.deltaPct, 1)}%)</div>
           </div>
         </div>
-        ${mathLineHtml}
-        <div class="rio-wb-strip">
-          <div class="rio-row">
-            <strong>${L('WB / Boss de Cla (1 alvo):', 'WB / Guild Boss (1 target):')} ${fmtInt(dps.before.wbDps)} → ${fmtInt(dps.after.wbDps)} DPS/s</strong>
-            <span class="rio-delta">${fmtSigned(dps.wbDeltaAbs, 0)} (${fmtSigned(dps.wbDeltaPct, 1)}%)</span>
-          </div>
-          <div class="rio-sub" style="margin-top:2px;color:#ffe7ad;">${esc(wbGapText)}</div>
-        </div>
-        <div class="rio-sub" style="margin-bottom:3px;">${L(`Marco (${modeLabels[mode]}):`, `Milestone (${modeLabels[mode]}):`)} ${esc(sim.after.milestoneGapLabel)}</div>
-        <div class="rio-sub" style="margin-bottom:3px;"><strong>${L('Formacao Atual:', 'Current Party:')}</strong> ${curTeamInline || '-'}</div>
-        <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Melhor Formacao Candidata (4 herois):', 'Best Candidate Formation (4 heroes):')}</strong></div>
+        ${wbStripHtml}
+        <div class="rio-sub" style="margin-bottom:3px;"><strong>${L('Seu time atual:', 'Current team:')}</strong> ${curTeamInline || '-'}</div>
+        <div class="rio-sub" style="margin-bottom:2px;"><strong>${L('Time recomendado (4 herois):', 'Recommended team (4 heroes):')}</strong></div>
         <div class="rio-team-grid">${teamSlotsHtml}</div>
-        <div class="rio-sub" style="margin-bottom:6px;">${L(`Classes criadas: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} indisponivel(is) p/ swap imediato)`, `Created classes: ${createdCount}/${sim.classCatalogCount} (${uncreatedCount} unavailable for immediate swap)`)}</div>
         <button class="rio-btn hero-cta" data-act="queue-full-team" ${STATE.approvalRunning ? 'disabled' : ''}>
-          ${L(`Aprovar e Trocar Time Completo (${pkgCount} acoes)`, `Approve & Swap Full Team (${pkgCount} actions)`)}
+          ${L(`Revisar e Trocar Time Completo (${pkgCount} mudancas)`, `Review & Swap Full Team (${pkgCount} changes)`)}
         </button>
-        <div class="rio-sub" style="margin-top:4px;text-align:center;">
-          ${L('Envia o pacote para a Fila de Aprovacao (sem mutacao automatica no load).', 'Sends the package to the Approval Queue (no automatic mutation on load).')}
-        </div>
       </div>
-      <div class="rio-row" style="margin-bottom:6px;">
-        <span class="rio-badge">Inv: ${inv.total}${inv.sweeping ? '...' : ''}</span>
-        <span class="rio-badge err">matFav: ${inv.matFavCount}</span>
-        <span class="rio-badge warn">Ref+${plan.minRefineProtect}/Aegis: ${inv.refineProtectedCount + inv.aegisCount}</span>
-        <span class="rio-badge warn">${L('Quar:', 'Quar:')} ${inv.quarantineCount}</span>
-      </div>
+      ${topCompareHtml}
       ${renderLastExecutionLogCard()}
+      <div class="rio-sub" style="font-weight:700;margin:4px 0 5px;">${L('O que vai mudar (toque para abrir):', 'What will change (click to expand):')}</div>
       ${groupedHtml}
     `;
   }
@@ -4389,10 +4630,10 @@
     const totalDelta = STATE.queue.reduce((acc, q) => acc + num(q.netGainDeltaPerHour, 0), 0);
     const confirmBanner = STATE.pendingFullTeamConfirm
       ? `<div class="rio-card" style="border-color:var(--rio-gold);background:rgba(230,184,76,0.14);">
-          <strong style="color:var(--rio-gold-hi);">${L('Confirmacao obrigatoria: Pacote do Time Completo', 'Required confirmation: Full Team Package')}</strong>
+          <strong style="color:var(--rio-gold-hi);">${L('Revise antes de aplicar', 'Review before applying')}</strong>
           <div class="rio-sub" style="margin-top:2px;">${L(
-            'Nenhuma troca foi executada ainda. Revise os itens abaixo e clique em "Confirmar e Executar Lote Atomico" ou aprove item por item.',
-            'No swap has been executed yet. Review the items below and click "Confirm & Execute Atomic Batch" or approve item by item.'
+            'Nada foi alterado ainda. Revise as trocas abaixo e clique em "Aprovar e Executar".',
+            'Nothing has been changed yet. Review the swaps below and click "Approve & Execute".'
           )}</div>
         </div>`
       : '';
@@ -4402,13 +4643,13 @@
       const gapText = q.milestoneGapDeltaPt ? (getLang() === 'en' ? q.milestoneGapDeltaEn : q.milestoneGapDeltaPt) : '';
       return `<div class="rio-card">
         <div class="rio-row">
-          <strong>[${esc(q.category || 'equip')}] ${esc(q.heroName)} · ${esc(q.slotKey)}</strong>
+          <strong>${esc(humanCategoryLabel(q.category || 'equip'))} · ${esc(q.heroName)} · ${esc(humanSlotLabel(q.slotKey))}</strong>
           <button class="rio-btn danger" data-act="q-remove" data-id="${esc(q.id)}">x</button>
         </div>
         <div style="margin:3px 0;">
-          <div><span class="rio-sub">${L('De -> Para:', 'From -> To:')}</span> <strong>${esc(q.fromLabel)}</strong> → <strong>${esc(q.toLabel)}</strong></div>
+          <div><span class="rio-sub">${L('Troca:', 'Swap:')}</span> ${esc(q.fromLabel)} → <strong>${esc(q.toLabel)}</strong></div>
           ${gapText ? `<div><span class="rio-sub">${L('Marco:', 'Milestone:')}</span> ${esc(gapText)}</div>` : ''}
-          <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${esc(q.estimatedGainLabel || `${fmtSigned(q.netGainDeltaPerHour, 0)}/h`)}</span> · <span class="rio-badge ${confCls}">${esc(q.confidence || 'high')}</span></div>
+          <div><span class="rio-sub">${L('Custo:', 'Cost:')}</span> ${esc(q.costSummary)} · <span class="rio-delta">${esc(q.estimatedGainLabel || `${fmtSigned(q.netGainDeltaPerHour, 0)}/h`)}</span> · <span class="rio-badge ${confCls}">${L('Confianca:', 'Confidence:')} ${esc(humanConfidenceLabel(q.confidence || 'high'))}</span></div>
         </div>
         <div class="rio-row">
           <label class="rio-check">
@@ -4456,7 +4697,7 @@
         const safety = cur.item ? classifyItemSafety(cur.item, minRefine) : { eligible: true, vetoReason: '' };
         const badge = safety.vetoReason ? `<span class="rio-badge ${safety.vetoReason === 'matFav' ? 'err' : 'warn'}">${esc(safety.vetoReason)}</span>` : '';
         return `<div class="rio-row" style="border-top:1px solid rgba(58,74,120,0.35);padding:2px 0;">
-          <span class="rio-mono">${esc(slot)}</span>
+          <span title="${esc(slot)}">${esc(humanSlotLabel(slot))}</span>
           <span>${esc(formatItemLabel(cur.item))} ${badge}</span>
         </div>`;
       }).join('');
@@ -4559,16 +4800,16 @@
     else bodyHtml = safeSection('ui.optimize', renderOptimizeTab, '<div class="rio-card">Optimize error</div>');
 
     const toastHtml = STATE.toast ? `<div class="rio-toast ${esc(STATE.toast.kind)}">${esc(STATE.toast.message)}</div>` : '';
-    const modeBadgeHtml = STATE.executionMode === 'dispatching_to_game'
-      ? `<span class="rio-badge warn">${L('Enviando comando de troca ao jogo', 'Dispatching swap command to game')}</span>`
-      : `<span class="rio-badge">${L('Simulacao / Read-only', 'Simulation / Read-only')}</span>`;
+    const hdrSubText = STATE.executionMode === 'dispatching_to_game'
+      ? L(`Perfil: ${getProfileId()} · Aplicando trocas no jogo...`, `Profile: ${getProfileId()} · Applying swaps in game...`)
+      : L(`Perfil: ${getProfileId()} · Modo seguro (nada muda sozinho)`, `Profile: ${getProfileId()} · Safe mode (nothing changes automatically)`);
 
     root.innerHTML = `
       <div class="rio-panel">
         <div class="rio-hdr">
           <div>
-            <div class="rio-title">RagnaIdle Optimizer v${VERSION}</div>
-            <div class="rio-sub">100% local · ${esc(getProfileId())} · LEGACY_AUTO=${String(LEGACY_AUTO)} · ${modeBadgeHtml}</div>
+            <div class="rio-title">${L('Otimizador RagnaIdle', 'RagnaIdle Optimizer')} <span style="font-size:10px;font-weight:500;color:var(--rio-muted);">v${VERSION}</span></div>
+            <div class="rio-sub">${esc(hdrSubText)}</div>
           </div>
           <div style="display:flex;gap:5px;">
             <button class="rio-btn" data-act="lang">${getLang() === 'en' ? 'EN' : 'PT-BR'}</button>

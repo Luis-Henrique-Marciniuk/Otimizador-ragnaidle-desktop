@@ -1,25 +1,25 @@
 {
     "schemaVersion":  1,
-    "version":  "0.1.5",
-    "tag":  "v0.1.5",
-    "optimizerVersion":  "0.1.5",
+    "version":  "0.1.6",
+    "tag":  "v0.1.6",
+    "optimizerVersion":  "0.1.6",
     "hotReload":  true,
-    "createdAt":  "2026-12-25T00:27:59Z",
+    "createdAt":  "2026-12-25T02:10:46Z",
     "files":  {
                   "optimizer.user.js":  {
-                                            "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.5/optimizer.user.js",
-                                            "sha256":  "114744387fc3da8f32a9b6a1b13996232ef6bff5fd869208a167040c6e981037",
-                                            "size":  208454
+                                            "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.6/optimizer.user.js",
+                                            "sha256":  "41ae9eaface55f3b7a4597f117f348dff7a7e44c0e967c13fb15224877606271",
+                                            "size":  219456
                                         },
                   "RagnaIdleOptimizer.exe":  {
-                                                 "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.5/RagnaIdleOptimizer.exe",
-                                                 "sha256":  "3bbcaebfed7d1f1c30c1983164766c8d49b59c1bc5ec700d3d4788c6d128bc82",
+                                                 "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.6/RagnaIdleOptimizer.exe",
+                                                 "sha256":  "11c98136a9d2b8d29c9231722448bc344d123887b889e9e7e8bd592187b851c9",
                                                  "size":  169984
                                              },
                   "RagnaIdleOptimizer-win-x64.zip":  {
-                                                         "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.5/RagnaIdleOptimizer-win-x64.zip",
-                                                         "sha256":  "ef27e113036377d28686799b357a6c9c68be5ded5a7e7690965da3b39b095e09",
-                                                         "size":  377048
+                                                         "url":  "https://github.com/Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop/releases/download/v0.1.6/RagnaIdleOptimizer-win-x64.zip",
+                                                         "sha256":  "9dac6496ea1c2344c70b6f1021f8220b5b5ceed8e0ccc2acb39d442806b81705",
+                                                         "size":  380429
                                                      }
               }
 }

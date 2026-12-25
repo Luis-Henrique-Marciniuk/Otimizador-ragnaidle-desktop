@@ -22,14 +22,16 @@ Combina shell nativo **C# (.NET Framework 4.8 + Microsoft WebView2)** gerando **
 - Cache local usado apenas como resiliência/fallback **somente em falha de rede/offline/5xx**, sempre validado contra assinatura `RS256` (`EmbeddedPublicKeyXml`), `expiresAt`, `saveUuidHash` e ausência em `revoked.json`. Qualquer resposta HTTP 404 ou arquivo local inválido/corrompido/de outra chave/revogado é automaticamente purgado e falha fechado (zero override local de URL, zero fluxo manual de licença, zero flags de bypass).
 - O `optimizer.user.js` exige um nonce criptográfico de sessão emitido exclusivamente pelo shell C# após validação no Fluxo B; em estado bloqueado, executa teardown completo (DOM, estilos, timers, listeners e `__rioDebug`), mantendo o **jogo 100% aberto e jogável** e exibindo somente **"Copiar ID para ativação"** (`saveUuidHash`) e **"Revalidar"** (PT-BR / EN).
 
-## Card Hero "Melhor Time", Simulações Detalhadas (Antes → Depois) e Fila de Aprovação
+## Card Hero "Melhor Time", Hypercarry WB e Interface Humanizada
 
 - **Taxonomia estrita de 3 papéis:** **`dps`**, **`tank`** e **`support`** (sem categoria `flex`). Respeita mapeamentos/overrides explícitos de classe e herói (`roleLocks`, ex.: Genetic/Bioquímico classificado como `dps`), preservando `partySize = 4` e o catálogo de 16 classes do RagnaIdle.
-- **Card Hero "Melhor Time" + Simulador de Dano (no topo da aba Otimizar):**
-  - Seletor rápido dos 4 modos obrigatórios (**Torre**, **WB / Boss de Clã**, **Covil**, **Abismo**) e campo autoexplicativo **Alvos (qtd.)** com tooltip e presets rápidos (**`1 (Boss)`**, **`3`**, **`5 (Farm)`**).
-  - Comparativo matematicamente consistente de dano estimado **Atual (Antes)** vs. **Proposto (Depois)** em **DPS/s** (delta absoluto, `%` e fórmula explícita `soma 4 heróis × sinergia × bônus de modo`), com faixa destacada para **WB / Boss de Clã (1 alvo)** e `milestoneGap`.
-  - **Formação Atual vs. Melhor Formação Candidata:** avalia todas as classes criadas no save v3 (não apenas os 4 ativos), respeita `roleLocks` por `hero.id` e marca classes ainda não criadas como indisponíveis para troca imediata.
-  - Botão principal **"Aprovar e Trocar Time Completo (N ações)"**: reflete o total real de ações (troca de quarteto + equipamentos/gemas/cartas/skills/atributos) e envia para a **Fila de Aprovação** com confirmação explícita.
+- **Modelo Hypercarry no WB / Boss de Clã:** empilha buffs multiplicativos de suportes no DPS principal (`supportStackOnDps` para 0/1/2/3 suportes + bônus por classes de suporte distintas + `hypercarryFunnelBonus`, sem penalizar ausência de Tank no WB), permitindo que composições como **3 Suportes + 1 DPS** vençam formações equilibradas quando maximizam o dano total. Na **Torre** e no **Abismo**, Tank e Suporte continuam essenciais para reduzir risco de wipe.
+- **Interface humanizada e intuitiva (PT-BR / EN):**
+  - Seletor direto **"Onde você vai jogar?"** (**WB / Boss**, **Torre**, **Covil**, **Abismo**) e campo autoexplicativo **Alvos** (`1 (Boss)`, `3`, `5 (Farm)`).
+  - Card Hero com nome da estratégia (ex.: `Hypercarry (1 DPS + 3 Suportes)`), explicação curta **"Por que este time?"**, comparativo **Seu time atual** vs. **Time recomendado** em **DPS/s** (com soma matemática exata dos 4 heróis) e comparativo expansível **Outras combinações testadas (Top 3)**.
+  - Categorias de mudança recolhidas por padrão (**"O que vai mudar (toque para abrir)"**), nomes de slots em português claro (**Arma**, **Capa**, **Armadura**, **Acessório 1**, etc.) e confiança legível (**Alta** / **Estimada** / **Parcial**).
+  - Dados técnicos (`saveSeq`, `worldEpoch`, `schemaFingerprint`, `LEGACY_AUTO`) ficam organizados na aba **Diag.** e contadores de proteção (`matFav`, `minRefineProtect`, `aegis`, quarentena) na aba **Regras**.
+  - Botão principal **"Revisar e Trocar Time Completo (N mudanças)"**: envia o pacote completo para a **Fila de Aprovação** com confirmação explícita (zero mutação automática no load).
 - **Resumo expansível por categoria (6 domínios, Antes → Depois):**
   - **Equipamentos** (10 slots `rightHand`..`acc2` + par `acc1`/`acc2`, refino/ascension)
   - **Gemas** (encaixe, remoção, troca, tier/nível)
