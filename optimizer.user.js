@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      0.1.8
+// @version      0.1.9
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '0.1.8';
+  const VERSION = '0.1.9';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -53,6 +53,7 @@
     activeTab: 'rio.activeTab',
     driftLog: 'rio.driftLog',
     actionHistory: 'rio.actionHistory',
+    combatTelemetryPrefix: 'rio.combatTelemetry::',
     profileConfigPrefix: 'rio.profileConfig::',
   };
 
@@ -62,6 +63,7 @@
     history: 50,
     calibration: 30,
     executionLog: 20,
+    combatTelemetry: 30,
   };
 
   const CANONICAL_EQUIP_SLOTS = [
@@ -384,7 +386,75 @@
         wipePenaltyWeight: 2.00,
       },
     },
+    // Explicit provenance table: documents what comes from save v3 vs official Wiki/Builder vs simulation approximation.
+    formulaProvenance: [
+      {
+        key: 'awakening',
+        source: 'wiki_official',
+        confidence: 'high',
+        pt: 'Despertar ☆0-☆10 (+8%/estrela) multiplicando atributos base, afixos aninhados e carga dos arquetipos.',
+        en: 'Awakening ☆0-☆10 (+8%/star) scaling base stats, nested affixes, and archetype channel fill.',
+      },
+      {
+        key: 'nestedAffixes',
+        source: 'save_v3',
+        confidence: 'high',
+        pt: 'Afixos aninhados lidos do save v3 (dot_mastery, buff_pot, guard_mastery, ele_mastery, combo_mastery, red_geral, dmg_red, ele_*, crit, critdmg, atk_pct, matk_pct, hp_pct, cdr).',
+        en: 'Nested affixes read directly from v3 save (dot_mastery, buff_pot, guard_mastery, ele_mastery, combo_mastery, red_geral, dmg_red, ele_*, crit, critdmg, atk_pct, matk_pct, hp_pct, cdr).',
+      },
+      {
+        key: 'equip10Slots',
+        source: 'save_v3',
+        confidence: 'high',
+        pt: '10 slots canonicos (rightHand..acc2) + avaliacao em par acc1/acc2 com hard veto em matFav, minRefineProtect e quarentena de nao identificados.',
+        en: '10 canonical slots (rightHand..acc2) + pairwise acc1/acc2 evaluation with matFav veto, minRefineProtect, and unidentified quarantine.',
+      },
+      {
+        key: 'gemsAndCards',
+        source: 'save_v3',
+        confidence: 'medium',
+        pt: 'Gemas e cartas lidas do save v3 (equipadas + inventario em chunks de 256); custo de remocao/troca usa aproximacao quando ausente no save.',
+        en: 'Gems and cards read from v3 save (equipped + 256-chunk inventory); removal/swap costs use simulation approximation when absent from save.',
+      },
+      {
+        key: 'ascensionNodes',
+        source: 'save_v3',
+        confidence: 'high',
+        pt: 'Nos de ascensao da conta (save.ascension) e do heroi (rc_*, sz_*, lethal, slayer, bulwark, endure, greed, fortune, packlord, attune, regency, sentinel) somados fora do teto do arquetipo.',
+        en: 'Account-level (save.ascension) and hero ascension nodes (rc_*, sz_*, lethal, slayer, bulwark, endure, greed, fortune, packlord, attune, regency, sentinel) applied outside archetype channel cap.',
+      },
+      {
+        key: 'sixArchetypes',
+        source: 'wiki_official',
+        confidence: 'high',
+        pt: 'Os 6 Arquetipos oficiais (Alcateia 630%, Harmonia 580%, Regencia 520%, Letalidade 930%, Sentinela 960%, Encadear 500%) com piso 40 / teto 130 nos atributos distribuidos; apenas o maior canal ativo aplica.',
+        en: 'Official 6 Archetypes (Pack 630%, Harmony 580%, Regency 520%, Lethality 930%, Sentinel 960%, Chain 500%) with floor 40 / cap 130 on distributed stats; only highest active channel applies.',
+      },
+      {
+        key: 'partyVsSelfBuffs',
+        source: 'wiki_official',
+        confidence: 'medium',
+        pt: 'Buffs de grupo (PA_GOSPEL, AB_CLEMENTIA, AB_EXPIATIO, AB_SECRAMENT, AB_EPICLESIS, MI_WINDWALK_MI, MI_TALENT, CG_MARIONETTE) empilham no DPS; self-buffs ficam individuais. Curva exata de uptime e aproximada.',
+        en: 'Party buffs stack onto DPS carries while self-buffs remain individual. Exact uptime curves are simulated approximations.',
+      },
+      {
+        key: 'targetAndModeScaling',
+        source: 'simulation_approx',
+        confidence: 'medium',
+        pt: 'Escalonamento por quantidade de alvos (1..50), ameaca por andar da Torre, stacking Hypercarry no WB, custo/h do Covil e mitigacao por camada do Abismo.',
+        en: 'Target count scaling (1..50), Tower floor threat, WB Hypercarry stacking, Lair net/h upkeep, and Abyss depth mitigation curve.',
+      },
+      {
+        key: 'ehpAndWipeModel',
+        source: 'simulation_approx',
+        confidence: 'medium',
+        pt: 'Modelo de EHP/risco de wipe combinando HP, DEF, MDEF, red_geral, dmg_red, guard_mastery, res. elemental, bulwark/endure, Sentinela e telemetria local de mortes/wipes.',
+        en: 'EHP/wipe risk model combining HP, DEF, MDEF, red_geral, dmg_red, guard_mastery, elemental res, bulwark/endure, Sentinel, and local death/wipe telemetry.',
+      },
+    ],
   };
+
+  const FORMULA_PROVENANCE = BALANCE_CONFIG.formulaProvenance;
 
   // ------------------------------------------------------- Bounded Ring Buffer
   function createRingBuffer(maxSize, initialItems) {
@@ -440,6 +510,170 @@
   const DRIFT_RING = createRingBuffer(RING_LIMITS.drift, lsGet(STORAGE_KEYS.driftLog, []));
   const ACTION_HISTORY_RING = createRingBuffer(RING_LIMITS.history, lsGet(STORAGE_KEYS.actionHistory, []));
   const EXECUTION_LOG_RING = createRingBuffer(RING_LIMITS.executionLog);
+  const COMBAT_TELEMETRY_RING = createRingBuffer(RING_LIMITS.combatTelemetry);
+  let combatTelemetryHydratedProfile = '';
+
+  function getCombatTelemetryStorageKey() {
+    return `${STORAGE_KEYS.combatTelemetryPrefix}${getProfileId()}`;
+  }
+
+  function hydrateCombatTelemetryIfNeeded() {
+    const pid = getProfileId();
+    if (combatTelemetryHydratedProfile === pid) return;
+    combatTelemetryHydratedProfile = pid;
+    COMBAT_TELEMETRY_RING.clear();
+    const saved = lsGet(getCombatTelemetryStorageKey(), []);
+    if (Array.isArray(saved)) {
+      saved.slice(-RING_LIMITS.combatTelemetry).forEach((ev) => {
+        if (ev && typeof ev === 'object') COMBAT_TELEMETRY_RING.push(ev);
+      });
+    }
+  }
+
+  const DEATH_CAUSE_CODES = ['burst_physical', 'magic_elemental', 'dot_bleed', 'sustain_heal_gap', 'frontline_break'];
+
+  function getCombatTelemetry(modeOpt) {
+    hydrateCombatTelemetryIfNeeded();
+    const all = COMBAT_TELEMETRY_RING.getAll();
+    if (!modeOpt) return all;
+    const m = String(modeOpt).toLowerCase();
+    return all.filter((e) => e && String(e.mode || '').toLowerCase() === m);
+  }
+
+  function getCombatTelemetrySig() {
+    hydrateCombatTelemetryIfNeeded();
+    const all = COMBAT_TELEMETRY_RING.getAll();
+    if (!all.length) return 'none';
+    const compact = all.slice(-12).map((e) => `${e.mode}:${e.target}:${e.outcome}:${e.causeHint || 'auto'}:${e.source || 'u'}`).join(',');
+    return fastHash(`${all.length}|${compact}`);
+  }
+
+  function invalidateSimCaches() {
+    quartetCache.clear();
+    if (typeof contentMatrixCache !== 'undefined' && contentMatrixCache) {
+      contentMatrixCache.clear();
+    }
+  }
+
+  function recordCombatEvent(evt) {
+    hydrateCombatTelemetryIfNeeded();
+    const e = evt && typeof evt === 'object' ? evt : {};
+    const mode = BALANCE_CONFIG.modes[String(e.mode || '').toLowerCase()]
+      ? String(e.mode).toLowerCase()
+      : getMode();
+    const rawOutcome = String(e.outcome || 'wipe').toLowerCase();
+    const outcome = (rawOutcome === 'death' || rawOutcome === 'wipe' || rawOutcome === 'timeout' || rawOutcome === 'clear')
+      ? rawOutcome
+      : 'wipe';
+    const rawCause = String(e.causeHint || 'auto').toLowerCase();
+    const causeHint = (rawCause === 'auto' || DEATH_CAUSE_CODES.indexOf(rawCause) >= 0) ? rawCause : 'auto';
+    const source = e.source === 'save_v3' ? 'save_v3' : 'user_logged';
+    const target = String(e.target !== undefined ? e.target : getTarget()).trim().slice(0, 32) || '1';
+    const entry = {
+      id: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+      ts: new Date().toISOString(),
+      mode,
+      target,
+      map: String(e.map || STATE.currentMap || '').slice(0, 64),
+      outcome,
+      causeHint,
+      source,
+      saveSeq: STATE.saveSeq,
+      worldEpoch: STATE.worldEpoch,
+    };
+    COMBAT_TELEMETRY_RING.push(entry);
+    lsSet(getCombatTelemetryStorageKey(), COMBAT_TELEMETRY_RING.getAll());
+    invalidateSimCaches();
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget(), force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
+    if (source === 'user_logged') {
+      showToast(
+        L(
+          `Morte/wipe registrada localmente (${BALANCE_CONFIG.modes[mode].labelPt}). Plano de Sobrevivencia calculado.`,
+          `Death/wipe logged locally (${BALANCE_CONFIG.modes[mode].labelEn}). Survival Plan calculated.`
+        ),
+        'warn'
+      );
+    }
+    scheduleRender();
+    return entry;
+  }
+
+  function clearCombatEvents(modeOpt) {
+    hydrateCombatTelemetryIfNeeded();
+    if (!modeOpt) {
+      COMBAT_TELEMETRY_RING.clear();
+    } else {
+      const m = String(modeOpt).toLowerCase();
+      const kept = COMBAT_TELEMETRY_RING.getAll().filter((e) => e && String(e.mode || '').toLowerCase() !== m);
+      COMBAT_TELEMETRY_RING.clear();
+      kept.forEach((k) => COMBAT_TELEMETRY_RING.push(k));
+    }
+    lsSet(getCombatTelemetryStorageKey(), COMBAT_TELEMETRY_RING.getAll());
+    invalidateSimCaches();
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget(), force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
+    showToast(L('Registros locais de morte/wipe limpos.', 'Local death/wipe logs cleared.'), 'ok');
+    scheduleRender();
+    return COMBAT_TELEMETRY_RING.size();
+  }
+
+  let lastObservedSaveWipeSig = '';
+  function observeCombatTelemetryFromSave(save) {
+    if (!save || typeof save !== 'object') return false;
+    hydrateCombatTelemetryIfNeeded();
+    const meta = extractSaveMeta(save);
+    const sigParts = [];
+    const lc = isPlainObject(save.lastCombat) ? save.lastCombat : null;
+    if (lc && (lc.wiped || lc.defeat || lc.outcome === 'wipe' || lc.outcome === 'death' || lc.outcome === 'timeout')) {
+      sigParts.push(`lc:${lc.mode || getMode()}:${lc.outcome || 'wipe'}:${lc.cause || 'auto'}:${lc.ts || meta.saveSeq || ''}`);
+    }
+    const abyss = isPlainObject(save.abyss) ? save.abyss : null;
+    if (abyss && (num(abyss.wipes, 0) > 0 || num(abyss.deaths, 0) > 0 || num(abyss.timeouts, 0) > 0)) {
+      sigParts.push(`ab:${num(abyss.wipes, 0)}:${num(abyss.deaths, 0)}:${num(abyss.timeouts, 0)}`);
+    }
+    const tower = isPlainObject(save.tower) ? save.tower : null;
+    if (tower && (num(tower.wipes, 0) > 0 || num(tower.deaths, 0) > 0)) {
+      sigParts.push(`tw:${num(tower.wipes, 0)}:${num(tower.deaths, 0)}`);
+    }
+    if (num(save.wipeCount, 0) > 0 || num(save.deaths, 0) > 0) {
+      sigParts.push(`wc:${num(save.wipeCount, 0)}:${num(save.deaths, 0)}`);
+    }
+    const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+    const deadHeroes = heroes.filter((h) => h && isPlainObject(h.stats) && num(h.stats.maxHp, 0) > 0 && h.stats.hp === 0);
+    if (deadHeroes.length > 0) {
+      sigParts.push(`hp0:${deadHeroes.length}:${meta.saveSeq || ''}`);
+    }
+    if (!sigParts.length) return false;
+    const sig = sigParts.join('|');
+    if (sig === lastObservedSaveWipeSig) return false;
+    lastObservedSaveWipeSig = sig;
+
+    const detectedMode = (lc && BALANCE_CONFIG.modes[String(lc.mode || '').toLowerCase()])
+      ? String(lc.mode).toLowerCase()
+      : (abyss && (num(abyss.wipes, 0) > 0 || num(abyss.deaths, 0) > 0 || num(abyss.timeouts, 0) > 0)
+        ? 'abismo'
+        : (tower && (num(tower.wipes, 0) > 0 || num(tower.deaths, 0) > 0) ? 'torre' : getMode()));
+    const detectedOutcome = (lc && lc.outcome) ? String(lc.outcome).toLowerCase()
+      : (abyss && num(abyss.timeouts, 0) > 0 ? 'timeout' : 'wipe');
+    const detectedCause = (lc && lc.cause && DEATH_CAUSE_CODES.indexOf(String(lc.cause).toLowerCase()) >= 0)
+      ? String(lc.cause).toLowerCase()
+      : 'auto';
+
+    recordCombatEvent({
+      mode: detectedMode,
+      target: getTarget(),
+      map: meta.currentMap,
+      outcome: detectedOutcome,
+      causeHint: detectedCause,
+      source: 'save_v3',
+    });
+    return true;
+  }
 
   function recordError(section, err, extra) {
     // Strictly isolated: never calls console.error or leaks to game Sentry.
@@ -712,7 +946,7 @@
     PROFILE_CONFIG = deepMerge(createDefaultProfileConfig(), incoming);
     window.__rioLang = normalizeLang(PROFILE_CONFIG.lang);
     lsSet(getProfileConfigStorageKey(), PROFILE_CONFIG);
-    quartetCache.clear();
+    invalidateSimCaches();
     scheduleRender();
     return true;
   }
@@ -739,10 +973,11 @@
   function setPreset(preset) {
     const p = BALANCE_CONFIG.presets[preset] ? preset : BALANCE_CONFIG.defaultPreset;
     patchProfileConfig({ preset: p });
-    quartetCache.clear();
+    invalidateSimCaches();
     if (STATE.save) {
       STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(STATE.save), null);
       STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
     }
     scheduleRender();
     return p;
@@ -758,6 +993,7 @@
     patchProfileConfig({ mode: m });
     if (STATE.save) {
       STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { mode: m, force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: false }), null);
     }
     scheduleRender();
     return m;
@@ -770,8 +1006,10 @@
   function setTarget(target) {
     const t = String(target || '1').trim().slice(0, 64) || '1';
     patchProfileConfig({ target: t });
+    invalidateSimCaches();
     if (STATE.save) {
       STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { target: t, force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
     }
     scheduleRender();
     return t;
@@ -819,7 +1057,11 @@
       delete next[id];
     }
     patchProfileConfig({ roleLocks: next });
-    quartetCache.clear();
+    invalidateSimCaches();
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
     scheduleRender();
   }
 
@@ -845,6 +1087,8 @@
     lastPlan: null,
     lastQuartets: null,
     lastSimulation: null,
+    lastContentMatrix: null,
+    selectedPlanView: 'dps',
     simFilter: 'all',
     expandedSimCats: { equip: false, gems: false, cards: false, skills: false, stats: false, characters: false },
     selectedHeroDetailId: '',
@@ -1857,7 +2101,7 @@
     return { nativeKey, uid: null, item: null };
   }
 
-  function scoreItemForHero(hero, heroIdx, item, canonicalSlot, currentMap) {
+  function scoreItemForHero(hero, heroIdx, item, canonicalSlot, currentMap, saveOpt) {
     if (!item || typeof item !== 'object') {
       return { score: 0, zenyPct: 0, expPct: 0, dropPct: 0, unmapped: [] };
     }
@@ -1867,7 +2111,7 @@
     const presetCfg = eff.presets[getPreset()] || eff.presets.balanced;
     const slotW = num(eff.slotWeights && eff.slotWeights[canonicalSlot], 1.0);
     const loadout = parseLoadoutScale(hero);
-    const asc = parseAscensionBonus(hero);
+    const asc = parseAscensionBonus(hero, saveOpt || STATE.save);
     const parsed = extractItemStatsAndConfidence(item);
     const st = parsed.stats;
     const ref = getItemRefine(item);
@@ -2538,7 +2782,7 @@
     return Object.assign({}, chosen, { hintPt, hintEn });
   }
 
-  function evaluateSingleHeroForMode(hero, idx, mode, targetNum, invMap, currentMap) {
+  function evaluateSingleHeroForMode(hero, idx, mode, targetNum, invMap, currentMap, saveOpt) {
     const role = resolveEffectiveHeroRole(hero, idx);
     const created = isHeroCreated(hero);
     const classId = matchHeroClassId(hero);
@@ -2558,35 +2802,84 @@
         survival: 0,
         farm: 0,
         burst: 0,
+        ehp: 0,
+        hp: 0,
+        def: 0,
+        mdef: 0,
+        vit: 0,
+        redGeralPct: 0,
+        dmgRedPct: 0,
+        guardMastery: 0,
+        eleResPct: 0,
+        hasHealSkill: false,
+        hasShield: false,
       };
     }
 
     const st = (hero && isPlainObject(hero.stats)) ? hero.stats : {};
-    const asc = parseAscensionBonus(hero);
+    const dist = getHeroDistributedStats(hero);
+    const asc = parseAscensionBonus(hero, saveOpt || STATE.save);
     const loadout = parseLoadoutScale(hero);
-    const archetype = evaluateHeroArchetype(hero, idx, invMap);
+    const archetype = evaluateHeroArchetype(hero, idx, invMap, saveOpt || STATE.save);
     const archScale = archetype && archetype.active ? Math.sqrt(Math.max(1, archetype.multiplier)) : 1.0;
     const lvl = Math.max(1, num(hero.level || hero.baseLevel, 1));
+    const awkPerStar = num(BALANCE_CONFIG.archetypes && BALANCE_CONFIG.archetypes.awakeningPerStar, 0.08);
     let gearScore = 0;
     let zenyPct = 0;
     let expPct = 0;
     let dropPct = 0;
+    let gearHp = 0;
+    let gearHpPct = 0;
+    let gearDef = 0;
+    let gearMdef = 0;
+    let redGeralPct = 0;
+    let dmgRedPct = 0;
+    let guardMastery = 0;
+    let eleResPct = 0;
+    let hasShield = false;
 
     for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
       const slot = CANONICAL_EQUIP_SLOTS[s];
       const item = resolveEquipEntry(hero, slot, invMap).item;
       if (!item) continue;
-      const sc = scoreItemForHero(hero, idx, item, slot, currentMap);
+      if (slot === 'leftHand') hasShield = true;
+      const sc = scoreItemForHero(hero, idx, item, slot, currentMap, saveOpt || STATE.save);
       gearScore += sc.score;
       zenyPct += sc.zenyPct;
       expPct += sc.expPct;
       dropPct += sc.dropPct;
+      const parsed = extractItemStatsAndConfidence(item).stats;
+      const awkMul = 1 + getItemAwakening(item) * awkPerStar;
+      gearHp += num(parsed.hp, 0) * awkMul;
+      gearHpPct += num(parsed.hp_pct, 0) * awkMul;
+      gearDef += num(parsed.def, 0) * awkMul;
+      gearMdef += num(parsed.mdef, 0) * awkMul;
+      redGeralPct += num(parsed.red_geral, 0) * awkMul;
+      dmgRedPct += (num(parsed.dmg_red, 0) + num(parsed.dmgred, 0)) * awkMul;
+      guardMastery += num(parsed.guard_mastery, 0) * awkMul;
+      Object.keys(parsed).forEach((pk) => {
+        if (/^(res_|ele_res|elem_res)/.test(pk)) eleResPct += num(parsed[pk], 0) * awkMul;
+      });
     }
 
+    const skillCodes = collectHeroSkillCodes(hero);
+    let hasHealSkill = false;
+    skillCodes.forEach((sk) => {
+      if (/(HEAL|SANCTUARY|EPICLESIS|GOSPEL|RECOVERY|COLUCEO|HIGHNESS|RENEWAL)/.test(sk)) hasHealSkill = true;
+    });
+
+    const vit = num(dist.vit, num(st.vit, 0));
+    const totalHp = Math.max(500, (num(st.maxHp, 0) || num(st.hp, 0) || (900 + lvl * 35 + vit * 48)) + gearHp) * (1 + Math.min(250, gearHpPct) / 100);
+    const totalDef = Math.max(0, num(st.def, 0) + gearDef + vit * 1.4);
+    const totalMdef = Math.max(0, num(st.mdef, 0) + gearMdef + num(dist.int, num(st.int, 0)) * 0.9);
+    const cappedDr = Math.min(0.75, (redGeralPct + dmgRedPct + guardMastery * 1.2 + eleResPct * 0.35 + (asc.survival * 0.04)) / 100);
+    const sentinelaMul = (archetype && archetype.active && archetype.id === 'sentinela') ? Math.min(2.2, archScale * 0.85) : 1.0;
+    const ehp = Math.round((totalHp * (1 + totalDef / 300 + totalMdef / 350) / Math.max(0.25, 1 - cappedDr)) * sentinelaMul);
+
     const baseAtk = num(st.atk, 0) + num(st.matk, 0) + lvl * 6;
-    const baseDef = num(st.def, 0) + num(st.mdef, 0) + num(st.hp, 0) * 0.04 + lvl * 4;
+    const baseDef = totalDef + totalMdef + totalHp * 0.04 + lvl * 4;
     const burst = (baseAtk * loadout.combatMul + gearScore * 0.8 + asc.burst) * (role === 'dps' ? 1.25 : 1.0) * archScale;
-    const survival = (baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0))
+    const survival = (baseDef + gearScore * 0.35 + asc.survival + (role === 'tank' ? 180 : 0) + (role === 'support' ? 120 : 0) + redGeralPct * 8 + dmgRedPct * 8 + guardMastery * 10)
       * (archetype && archetype.active && archetype.id === 'sentinela' ? archScale : 1.0);
     const farm = gearScore + zenyPct * 2.5 + expPct * 1.8 + dropPct * 2.2 + asc.farm;
 
@@ -2606,6 +2899,17 @@
       survival,
       farm,
       burst,
+      ehp,
+      hp: Math.round(totalHp),
+      def: Math.round(totalDef),
+      mdef: Math.round(totalMdef),
+      vit: Math.round(vit),
+      redGeralPct: Math.round(redGeralPct),
+      dmgRedPct: Math.round(dmgRedPct),
+      guardMastery: Math.round(guardMastery),
+      eleResPct: Math.round(eleResPct),
+      hasHealSkill,
+      hasShield,
     };
   }
 
@@ -2748,9 +3052,10 @@
     };
   }
 
-  function evaluateFormationMetrics(team, mode, targetNum, perHeroBonusPctMap) {
+  function evaluateFormationMetrics(team, mode, targetNum, perHeroBonusPctMap, objective) {
     const list = Array.isArray(team) ? team.filter(Boolean) : [];
     const safeMode = BALANCE_CONFIG.modes[mode] ? mode : 'covil';
+    const objMode = objective === 'survival_adaptive' ? 'survival_adaptive' : 'dps_first';
     const mCfg = BALANCE_CONFIG.modes[safeMode];
     const wbCfg = BALANCE_CONFIG.modes.wb;
     const targetCount = Math.max(1, Math.min(50, Math.round(num(targetNum, 1))));
@@ -2806,6 +3111,7 @@
 
     let sumSurv = 0;
     let sumFarm = 0;
+    let teamEhp = 0;
     let teamModeDps = 0;
     let teamWbDps = 0;
     const heroBreakdown = [];
@@ -2832,6 +3138,7 @@
       teamModeDps += effectiveModeDps;
       teamWbDps += effectiveWbDps;
       sumSurv += num(h.survival, 0) * (1 + bonusPct / 200);
+      teamEhp += Math.max(0, num(h.ehp, 0));
       sumFarm += num(h.farm, 0) * (1 + bonusPct / 100);
       heroBreakdown.push({
         heroId: h.heroId,
@@ -2854,14 +3161,19 @@
       threat = mCfg.baseFloorThreat + targetCount * mCfg.threatPerFloor;
       const survMargin = (sumSurv * (hasTank ? 1.25 : 0.88) * (hasSupport ? 1.22 : 0.90)) / Math.max(1, threat);
       wipeRiskPct = Math.max(0, Math.min(99, (1.35 - survMargin) * 65));
-      score = (survMargin * 260 * mCfg.survivalWeight) + teamModeDps - (wipeRiskPct * 8 * mCfg.wipePenaltyWeight);
-      metricLabel = `Wipe: ${wipeRiskPct.toFixed(0)}% · ${fmtInt(teamModeDps)} DPS/s`;
+      // DPS-first: rank by effective DPS/s first; survival_adaptive blends mitigation + wipe penalty
+      score = objMode === 'survival_adaptive'
+        ? (survMargin * 260 * mCfg.survivalWeight) + teamModeDps - (wipeRiskPct * 8 * mCfg.wipePenaltyWeight)
+        : teamModeDps;
+      metricLabel = `${fmtInt(teamModeDps)} DPS/s · Wipe: ${wipeRiskPct.toFixed(0)}%`;
     } else if (safeMode === 'abismo') {
       threat = mCfg.baseDepthThreat + targetCount * mCfg.threatPerDepth;
       const mitMargin = (sumSurv * (hasTank ? 1.30 : 0.85) * (hasSupport ? 1.25 : 0.88)) / Math.max(1, threat);
       wipeRiskPct = Math.max(0, Math.min(99, (1.45 - mitMargin) * 68));
-      score = (mitMargin * 280 * mCfg.mitigationWeight) + teamModeDps - (wipeRiskPct * 9 * mCfg.wipePenaltyWeight);
-      metricLabel = `Abismo ${targetCount} · Wipe: ${wipeRiskPct.toFixed(0)}%`;
+      score = objMode === 'survival_adaptive'
+        ? (mitMargin * 280 * mCfg.mitigationWeight) + teamModeDps - (wipeRiskPct * 9 * mCfg.wipePenaltyWeight)
+        : teamModeDps;
+      metricLabel = `${fmtInt(teamModeDps)} DPS/s · Wipe: ${wipeRiskPct.toFixed(0)}%`;
     } else if (safeMode === 'wb') {
       score = teamModeDps;
       metricLabel = `DPS est.: ${fmtInt(teamModeDps)}`;
@@ -2871,17 +3183,19 @@
       const gross = (covil.baseKillsPerHour + sumFarm * covil.scoreToKillsFactor) * (covil.zenyPerKill + covil.expValuePerKill + covil.materialValuePerKill) * presetCfg.zenyWeight * (1 + Math.min(8, Math.max(0, targetCount - 1)) * 0.08);
       const upkeep = (covil.potionCostPerHour + covil.afkCompraCostPerHour) * presetCfg.potionBias;
       netPerHour = (gross - upkeep) * getCalibrationFactor();
-      score = netPerHour;
-      metricLabel = `${fmtInt(netPerHour)}/h`;
+      score = objMode === 'dps_first' ? (teamModeDps + Math.max(0, netPerHour) * 0.0001) : netPerHour;
+      metricLabel = `${fmtInt(teamModeDps)} DPS/s · ${fmtInt(netPerHour)}/h`;
     }
 
     const strategy = classifyFormationStrategy(list);
 
     return {
       mode: safeMode,
+      objective: objMode,
       targetCount,
       score,
       wipeRiskPct,
+      teamEhp: Math.round(teamEhp),
       metricLabel,
       threat,
       netPerHour,
@@ -3045,9 +3359,10 @@
   function simulateQuartets(save, opts) {
     const o = opts || {};
     const mode = BALANCE_CONFIG.modes[o.mode] ? o.mode : getMode();
+    const objective = o.objective === 'survival_adaptive' ? 'survival_adaptive' : 'dps_first';
     const target = String(o.target !== undefined ? o.target : getTarget());
     const targetNum = Math.max(1, num(target, 1));
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}`;
 
     if (!o.force && quartetCache.has(cacheKey)) {
       return quartetCache.get(cacheKey);
@@ -3057,7 +3372,7 @@
     const currentMap = extractSaveMeta(save).currentMap;
     const rawHeroes = Array.isArray(save && save.heroes) ? save.heroes.slice(0, MAX_ROSTER) : [];
     const roster = rawHeroes.map((h, i) => {
-      const ev = evaluateSingleHeroForMode(h, i, mode, targetNum, invMap, currentMap);
+      const ev = evaluateSingleHeroForMode(h, i, mode, targetNum, invMap, currentMap, save);
       ev.classId = matchHeroClassId(h);
       return ev;
     });
@@ -3099,11 +3414,12 @@
     const cur = [];
     function combine(start) {
       if (cur.length === needSize) {
-        const evalRes = evaluateFormationMetrics(cur, mode, targetNum, null);
+        const evalRes = evaluateFormationMetrics(cur, mode, targetNum, null, objective);
         results.push({
           members: cur.slice(),
           score: evalRes.score,
           wipeRiskPct: evalRes.wipeRiskPct,
+          teamEhp: evalRes.teamEhp,
           metricLabel: evalRes.metricLabel,
           teamModeDps: evalRes.teamModeDps,
           teamWbDps: evalRes.teamWbDps,
@@ -3123,8 +3439,8 @@
 
     const currentParty = resolveCurrentActiveParty(save, roster);
     const currentEval = currentParty.length
-      ? evaluateFormationMetrics(currentParty, mode, targetNum, null)
-      : { score: 0, wipeRiskPct: 0, metricLabel: '-', teamModeDps: 0, teamWbDps: 0, heroBreakdown: [], formulaBreakdown: null };
+      ? evaluateFormationMetrics(currentParty, mode, targetNum, null, objective)
+      : { score: 0, wipeRiskPct: 0, teamEhp: 0, metricLabel: '-', teamModeDps: 0, teamWbDps: 0, heroBreakdown: [], formulaBreakdown: null };
     const best = results[0] || null;
     const fromTo = {
       fromNames: currentParty.map((m) => m.name),
@@ -3144,6 +3460,7 @@
 
     const payload = {
       mode,
+      objective,
       target,
       partySize: PARTY_SIZE,
       classCatalogCount: RAGNAIDLE_CLASSES.length,
@@ -3330,6 +3647,14 @@
       missingFields: report.missingFields,
       invalidValues: report.invalidValues,
       fingerprintDiff: report.diff,
+      formulaProvenance: FORMULA_PROVENANCE,
+      combatTelemetrySummary: {
+        totalEvents: getCombatTelemetry().length,
+        byMode: ['wb', 'torre', 'covil', 'abismo'].reduce((acc, mk) => {
+          acc[mk] = getCombatTelemetry(mk).filter((e) => e.outcome !== 'clear').length;
+          return acc;
+        }, {}),
+      },
       schemaKeysOnly: {
         topSaveKeys: STATE.save && isPlainObject(STATE.save) ? Object.keys(STATE.save).slice(0, 40) : [],
         sampleHeroKeys: STATE.save && Array.isArray(STATE.save.heroes) && isPlainObject(STATE.save.heroes[0]) ? Object.keys(STATE.save.heroes[0]).slice(0, 40) : [],
@@ -4155,6 +4480,7 @@
 
     const report = {
       mode,
+      objective: 'dps_first',
       target: String(targetNum),
       targetCount: targetNum,
       preset: getPreset(),
@@ -4166,12 +4492,15 @@
         metricLabel: beforeScore,
         netPerHour: equipPlan.baseline.netPerHour,
         wipeRiskPct: beforeWipe,
+        teamEhp: evalBeforeRes.teamEhp || 0,
         milestoneGapLabel: gapBefore.label,
       },
       after: {
         metricLabel: afterEvalRes.metricLabel,
         netPerHour: equipPlan.baseline.netPerHour + totalDeltaH,
         totalDeltaPerHour: totalDeltaH,
+        wipeRiskPct: afterEvalRes.wipeRiskPct || 0,
+        teamEhp: afterEvalRes.teamEhp || 0,
         milestoneGapLabel: quartetSim.milestoneGap ? (getLang() === 'en' ? quartetSim.milestoneGap.gapTextEn : quartetSim.milestoneGap.gapTextPt) : '-',
       },
       dps: {
@@ -4196,28 +4525,630 @@
       fullTeamPackageIds,
       items,
       uncreatedClasses: uncreatedList,
+      formulaProvenance: FORMULA_PROVENANCE,
       generatedAt: new Date().toISOString(),
     };
-    STATE.lastSimulation = report;
+
+    // Adaptive DPS -> Survival fallback pass (runs whenever local wipe/death occurred OR predicted wipe risk exceeds threshold)
+    const survivalPlan = safeSection('adaptiveSurvival', () => buildAdaptiveSurvivalPlan(save, {
+      mode,
+      targetNum,
+      dpsReport: report,
+      quartetSim,
+      invMap,
+      equippedUids,
+      freeGems,
+      freeCards,
+      currentMap,
+      minRefine,
+      baselineNet: equipPlan.baseline.netPerHour,
+      gapBefore,
+    }), {
+      triggered: false,
+      triggerReason: '',
+      probableCause: null,
+      safetyTargetPct: 25,
+      dpsBefore: dpsAfter.modeDps,
+      dpsAfter: dpsAfter.modeDps,
+      dpsLostAbs: 0,
+      dpsLostPct: 0,
+      ehpBefore: afterEvalRes.teamEhp || 0,
+      ehpAfter: afterEvalRes.teamEhp || 0,
+      ehpGainPct: 0,
+      wipeRiskBefore: afterEvalRes.wipeRiskPct || 0,
+      wipeRiskAfter: afterEvalRes.wipeRiskPct || 0,
+      proposedTeamSlots,
+      swaps: [],
+      fullPackageIds: [],
+    });
+    report.survivalPlan = survivalPlan;
+
+    if (!o.skipStateAssign) {
+      STATE.lastSimulation = report;
+    }
     return report;
   }
 
-  function queueFullTeamSwapPackage() {
+  // ------------------------ Death-Cause Classifier & Adaptive Survival Pass
+  const DEATH_CAUSE_META = {
+    frontline_break: {
+      labelPt: 'Quebra de linha de frente',
+      labelEn: 'Frontline break',
+      advicePt: 'Falta Tank/escudo (leftHand), VIT ou guard_mastery para segurar o aggro inicial.',
+      adviceEn: 'Missing Tank/shield (leftHand), VIT, or guard_mastery to hold initial aggro.',
+    },
+    sustain_heal_gap: {
+      labelPt: 'Falta de sustain / cura',
+      labelEn: 'Sustain / healing gap',
+      advicePt: 'Inclua Suporte com cura/buff de grupo (AB_HEALPARTY, AB_EPICLESIS, PA_GOSPEL) ou mais CDR/buff_pot.',
+      adviceEn: 'Add Support with party heal/buff (AB_HEALPARTY, AB_EPICLESIS, PA_GOSPEL) or more CDR/buff_pot.',
+    },
+    magic_elemental: {
+      labelPt: 'Dano magico / elemental',
+      labelEn: 'Magic / elemental damage',
+      advicePt: 'MDEF ou resistencia elemental baixa. Priorize pecas/cartas/gemas de MDEF e res. elemental.',
+      adviceEn: 'Low MDEF or elemental resistance. Prioritize MDEF and elemental res gear/cards/gems.',
+    },
+    dot_bleed: {
+      labelPt: 'DoT / sangramento continuo',
+      labelEn: 'Sustained DoT / bleed',
+      advicePt: 'Baixa reducao geral (red_geral / dmg_red). Troque primeiro pecas de baixo ganho DPS por mitigacao percentual.',
+      adviceEn: 'Low flat/pct mitigation (red_geral / dmg_red). Swap lowest DPS-margin slots for % reduction first.',
+    },
+    burst_physical: {
+      labelPt: 'Burst fisico alto',
+      labelEn: 'High physical burst',
+      advicePt: 'HP/DEF insuficientes para o pico de dano fisico. Adicione hp_pct, DEF, dmg_red e VIT com menor perda de DPS.',
+      adviceEn: 'Insufficient HP/DEF for incoming physical spikes. Add hp_pct, DEF, dmg_red, and VIT with minimal DPS loss.',
+    },
+  };
+
+  function classifyDeathCause(save, mode, targetNum, recentEvents, teamMembers, invMap) {
+    const events = Array.isArray(recentEvents) ? recentEvents : [];
+    const list = Array.isArray(teamMembers) ? teamMembers.filter(Boolean) : [];
+    const failures = events.filter((e) => e && (e.outcome === 'death' || e.outcome === 'wipe' || e.outcome === 'timeout'));
+    const explicit = failures.slice().reverse().find((e) => e.causeHint && e.causeHint !== 'auto' && DEATH_CAUSE_META[e.causeHint]);
+
+    const tankCount = list.filter((m) => normalizeRole(m.role) === 'tank').length;
+    const supportCount = list.filter((m) => normalizeRole(m.role) === 'support').length;
+    const hasHeal = list.some((m) => m.hasHealSkill || m.hasPartyBuff);
+    const hasShield = list.some((m) => m.hasShield);
+    const avgDef = list.length ? list.reduce((a, m) => a + num(m.def, 0), 0) / list.length : 0;
+    const avgMdef = list.length ? list.reduce((a, m) => a + num(m.mdef, 0), 0) / list.length : 0;
+    const avgRed = list.length ? list.reduce((a, m) => a + num(m.redGeralPct, 0) + num(m.dmgRedPct, 0), 0) / list.length : 0;
+    const avgGuard = list.length ? list.reduce((a, m) => a + num(m.guardMastery, 0), 0) / list.length : 0;
+    const avgEleRes = list.length ? list.reduce((a, m) => a + num(m.eleResPct, 0), 0) / list.length : 0;
+    const hasTimeout = failures.some((e) => e.outcome === 'timeout');
+
+    let code = 'burst_physical';
+    let confidence = 'medium';
+    let source = 'heuristic_model';
+    let evidencePt = `DEF media ${Math.round(avgDef)} · MDEF media ${Math.round(avgMdef)} · red/dmg_red ${Math.round(avgRed)}%`;
+    let evidenceEn = `Avg DEF ${Math.round(avgDef)} · Avg MDEF ${Math.round(avgMdef)} · red/dmg_red ${Math.round(avgRed)}%`;
+
+    if (explicit) {
+      code = explicit.causeHint;
+      confidence = 'high';
+      source = explicit.source || 'user_logged';
+      evidencePt = source === 'save_v3' ? 'Reportado pelo save v3 local' : 'Informado localmente no registro de wipe';
+      evidenceEn = source === 'save_v3' ? 'Reported by local v3 save' : 'Logged locally in wipe tracker';
+    } else if (tankCount === 0 || (!hasShield && avgGuard < 5 && (mode === 'abismo' || mode === 'torre'))) {
+      code = 'frontline_break';
+      evidencePt = `${tankCount} Tank(s), escudo=${hasShield ? 'sim' : 'nao'}, guard_mastery=${Math.round(avgGuard)}`;
+      evidenceEn = `${tankCount} Tank(s), shield=${hasShield ? 'yes' : 'no'}, guard_mastery=${Math.round(avgGuard)}`;
+    } else if (supportCount === 0 || !hasHeal || hasTimeout) {
+      code = 'sustain_heal_gap';
+      evidencePt = `${supportCount} Suporte(s), cura/buff=${hasHeal ? 'sim' : 'nao'}${hasTimeout ? ', timeout detectado' : ''}`;
+      evidenceEn = `${supportCount} Support(s), heal/buff=${hasHeal ? 'yes' : 'no'}${hasTimeout ? ', timeout detected' : ''}`;
+    } else if (avgMdef < avgDef * 0.72 || avgEleRes < 15) {
+      code = 'magic_elemental';
+      evidencePt = `MDEF (${Math.round(avgMdef)}) abaixo de DEF (${Math.round(avgDef)}) / res. elem. ${Math.round(avgEleRes)}%`;
+      evidenceEn = `MDEF (${Math.round(avgMdef)}) below DEF (${Math.round(avgDef)}) / elem. res ${Math.round(avgEleRes)}%`;
+    } else if (avgRed < 15) {
+      code = 'dot_bleed';
+      evidencePt = `Reducao percentual total (red_geral + dmg_red) baixa: ${Math.round(avgRed)}%`;
+      evidenceEn = `Low combined % mitigation (red_geral + dmg_red): ${Math.round(avgRed)}%`;
+    }
+
+    const meta = DEATH_CAUSE_META[code] || DEATH_CAUSE_META.burst_physical;
+    return {
+      code,
+      labelPt: meta.labelPt,
+      labelEn: meta.labelEn,
+      advicePt: meta.advicePt,
+      adviceEn: meta.adviceEn,
+      evidencePt,
+      evidenceEn,
+      confidence,
+      source,
+    };
+  }
+
+  function scoreItemDefensiveValue(item, slot, causeCode) {
+    if (!item || typeof item !== 'object') return 0;
+    const parsed = extractItemStatsAndConfidence(item).stats;
+    const awkMul = 1 + getItemAwakening(item) * num(BALANCE_CONFIG.archetypes.awakeningPerStar, 0.08);
+    const hp = num(parsed.hp, 0) * awkMul;
+    const hpPct = num(parsed.hp_pct, 0) * awkMul;
+    const def = num(parsed.def, 0) * awkMul;
+    const mdef = num(parsed.mdef, 0) * awkMul;
+    const vit = num(parsed.vit, 0) * awkMul;
+    const redGeral = num(parsed.red_geral, 0) * awkMul;
+    const dmgRed = (num(parsed.dmg_red, 0) + num(parsed.dmgred, 0)) * awkMul;
+    const guard = num(parsed.guard_mastery, 0) * awkMul;
+    const buffPot = num(parsed.buff_pot, 0) * awkMul;
+    const cdr = num(parsed.cdr, 0) * awkMul;
+    let eleRes = 0;
+    Object.keys(parsed).forEach((pk) => {
+      if (/^(res_|ele_res|elem_res)/.test(pk)) eleRes += num(parsed[pk], 0) * awkMul;
+    });
+    const refDef = getItemRefine(item) * (slot === 'armor' || slot === 'leftHand' || slot === 'garment' || slot === 'shoes' ? 8 : 3);
+    const shieldBonus = slot === 'leftHand' ? 45 : 0;
+
+    let wDef = 2.0, wMdef = 2.0, wHpPct = 24, wRed = 30, wGuard = 28, wEle = 22, wVit = 9, wSup = 8;
+    if (causeCode === 'magic_elemental') { wMdef = 4.2; wEle = 46; wRed = 28; }
+    else if (causeCode === 'dot_bleed') { wRed = 52; wHpPct = 30; wSup = 18; }
+    else if (causeCode === 'frontline_break') { wGuard = 48; wVit = 16; wDef = 3.2; wHpPct = 30; }
+    else if (causeCode === 'sustain_heal_gap') { wSup = 34; wHpPct = 26; wRed = 26; }
+    else { wDef = 3.8; wHpPct = 32; wRed = 34; }
+
+    return Math.round(
+      hp * 0.08 + hpPct * wHpPct + def * wDef + mdef * wMdef + vit * wVit
+      + (redGeral + dmgRed) * wRed + guard * wGuard + eleRes * wEle
+      + (buffPot + cdr) * wSup + refDef + shieldBonus
+    );
+  }
+
+  function buildAdaptiveSurvivalPlan(save, ctx) {
+    const mode = ctx.mode;
+    const targetNum = ctx.targetNum;
+    const dpsReport = ctx.dpsReport;
+    const quartetSim = ctx.quartetSim;
+    const invMap = ctx.invMap || INVENTORY_INDEX.map;
+    const equippedUids = ctx.equippedUids || collectEquippedUids(save);
+    const minRefine = num(ctx.minRefine, getMinRefineProtect());
+    const currentMap = ctx.currentMap || '';
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
+
+    const dpsMembers = (quartetSim.top && quartetSim.top[0] && Array.isArray(quartetSim.top[0].members))
+      ? quartetSim.top[0].members
+      : (quartetSim.currentParty || []);
+    const dpsEval = evaluateFormationMetrics(dpsMembers, mode, targetNum, null, 'dps_first');
+    const dpsBefore = Math.max(0, num(dpsReport.dps && dpsReport.dps.after ? dpsReport.dps.after.modeDps : dpsEval.teamModeDps, dpsEval.teamModeDps));
+    const ehpBefore = Math.max(1, num(dpsEval.teamEhp, 1));
+    const wipeRiskBefore = num(dpsEval.wipeRiskPct, 0);
+
+    const recentModeEvents = getCombatTelemetry(mode);
+    const failures = recentModeEvents.filter((e) => e && (e.outcome === 'death' || e.outcome === 'wipe' || e.outcome === 'timeout'));
+    const hasLoggedFailure = failures.length > 0;
+    const defaultThreshold = mode === 'torre' ? 20 : (mode === 'abismo' ? 25 : 40);
+    // Calibrate empirical wipe risk floor when the player actually wiped/died locally
+    // (the static threat formula may underestimate specific boss mechanics/bursts).
+    const effectiveWipeBefore = hasLoggedFailure
+      ? Math.max(wipeRiskBefore, Math.min(92, 42 + failures.length * 10))
+      : wipeRiskBefore;
+    const triggered = hasLoggedFailure || (mode === 'abismo' && wipeRiskBefore > 25) || (mode === 'torre' && wipeRiskBefore > 20);
+    const safetyTargetPct = hasLoggedFailure ? Math.min(15, defaultThreshold) : defaultThreshold;
+
+    const emptyResult = {
+      triggered: false,
+      triggerReason: '',
+      probableCause: null,
+      safetyTargetPct,
+      dpsBefore,
+      dpsAfter: dpsBefore,
+      dpsLostAbs: 0,
+      dpsLostPct: 0,
+      ehpBefore,
+      ehpAfter: ehpBefore,
+      ehpGainPct: 0,
+      wipeRiskBefore: Math.round(effectiveWipeBefore),
+      wipeRiskAfter: Math.round(effectiveWipeBefore),
+      proposedTeamSlots: dpsReport.proposedTeamSlots || [],
+      swaps: [],
+      fullPackageIds: [],
+    };
+    if (!triggered) return emptyResult;
+
+    const probableCause = classifyDeathCause(save, mode, targetNum, recentModeEvents, dpsMembers, invMap);
+    const triggerReason = hasLoggedFailure
+      ? L(`${failures.length} morte(s)/wipe(s) registrada(s) em ${BALANCE_CONFIG.modes[mode].labelPt}`, `${failures.length} death(s)/wipe(s) logged in ${BALANCE_CONFIG.modes[mode].labelEn}`)
+      : L(`Risco previsto de wipe alto (${Math.round(effectiveWipeBefore)}% > meta ${safetyTargetPct}%)`, `Predicted wipe risk high (${Math.round(effectiveWipeBefore)}% > target ${safetyTargetPct}%)`);
+
+    // Gather defensive reallocation candidates ranked by LOWEST marginal DPS loss per % EHP gained
+    const cands = [];
+    const freeEquip = [];
+    invMap.forEach((meta, uid) => {
+      if (equippedUids.has(uid)) return;
+      if (!classifyItemSafety(meta.item, minRefine).eligible) return;
+      freeEquip.push(meta);
+    });
+
+    const usedUids = new Set();
+    const usedGemUids = new Set();
+    const usedCardUids = new Set();
+    for (let bi = 0; bi < dpsMembers.length; bi++) {
+      const m = dpsMembers[bi];
+      const h = m.heroIndex;
+      const hero = heroes[h];
+      if (!hero || !isHeroCreated(hero)) continue;
+      const heroId = getHeroId(hero, h);
+      const heroName = String(hero.name || hero.job || `Hero #${h + 1}`);
+
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const cur = resolveEquipEntry(hero, slot, invMap);
+        if (cur.item && !classifyItemSafety(cur.item, minRefine).eligible) continue;
+        const curDef = cur.item ? scoreItemDefensiveValue(cur.item, slot, probableCause.code) : 0;
+        const curOff = cur.item ? scoreItemForHero(hero, h, cur.item, slot, currentMap, save).score : 0;
+
+        let best = null;
+        for (let i = 0; i < freeEquip.length; i++) {
+          const fm = freeEquip[i];
+          if (usedUids.has(fm.uid)) continue;
+          if (!itemMatchesSlot(fm.item, slot)) continue;
+          const nextDef = scoreItemDefensiveValue(fm.item, slot, probableCause.code);
+          const defGain = nextDef - curDef;
+          if (defGain <= 12) continue;
+          const nextOff = scoreItemForHero(hero, h, fm.item, slot, currentMap, save).score;
+          const dpsLossPctRaw = Math.max(0, ((curOff - nextOff) / Math.max(1, curOff + 100)) * 6);
+          const ehpGainEstPct = Math.max(1.5, Math.min(40, (defGain / Math.max(100, curDef + 160)) * 28));
+          const ratio = Math.max(0.2, dpsLossPctRaw) / ehpGainEstPct;
+          if (!best || ratio < best.ratio) {
+            best = { fm, defGain, dpsLossPctRaw, ehpGainEstPct, ratio };
+          }
+        }
+        if (best) {
+          usedUids.add(best.fm.uid);
+          const dpsLostEst = Math.round(dpsBefore * (best.dpsLossPctRaw / 100));
+          cands.push({
+            id: `surv:equip:${h}:${slot}:${best.fm.uid}`,
+            category: 'equip',
+            kind: 'single_slot',
+            heroIndex: h,
+            heroId,
+            heroName,
+            slotKey: slot,
+            nativeSlotKey: cur.nativeKey,
+            fromUid: cur.uid || null,
+            fromLabel: formatItemLabel(cur.item),
+            toUid: best.fm.uid,
+            toLabel: formatItemLabel(best.fm.item),
+            costZeny: computeSwapCostZeny(cur.item, best.fm.item),
+            costSummary: L('Troca defensiva (minima perda DPS)', 'Defensive swap (min DPS loss)'),
+            dpsLostAbs: dpsLostEst,
+            dpsLostPct: Number(best.dpsLossPctRaw.toFixed(1)),
+            ehpGainPct: Number(best.ehpGainEstPct.toFixed(1)),
+            efficiencyRatio: best.ratio,
+            netGainDeltaPerHour: 0,
+            netGainDeltaPct: 0,
+            estimatedGainLabel: `-${fmtInt(dpsLostEst)} DPS/s · +${best.ehpGainEstPct.toFixed(1)}% EHP`,
+            confidence: 'medium',
+            confidenceScore: 0.78,
+            unmappedFields: [],
+            saveSeq: STATE.saveSeq,
+            worldEpoch: STATE.worldEpoch,
+            executableImmediate: true,
+            autoEquip: false,
+          });
+        }
+      }
+
+      // Defensive gems & cards from inventory (deduplicated per uid)
+      const freeGems = Array.isArray(ctx.freeGems) ? ctx.freeGems : [];
+      if (freeGems.length) {
+        const bestGem = freeGems
+          .filter((g) => !usedGemUids.has(g.uid))
+          .map((g) => ({ g, dv: scoreItemDefensiveValue(g.item, 'armor', probableCause.code) }))
+          .sort((a, b) => b.dv - a.dv)[0];
+        if (bestGem && bestGem.dv > 0) {
+          usedGemUids.add(bestGem.g.uid);
+          const ehpG = Math.min(14, Math.max(2.5, bestGem.dv / 25));
+          const dpsL = Math.round(dpsBefore * 0.008);
+          cands.push({
+            id: `surv:gem:${h}:${bestGem.g.uid}`,
+            category: 'gems',
+            heroIndex: h,
+            heroId,
+            heroName,
+            slotKey: 'armor',
+            fromUid: null,
+            fromLabel: L('Slot defensivo / ofensivo', 'Current gem slot'),
+            toUid: bestGem.g.uid,
+            toLabel: formatItemLabel(bestGem.g.item),
+            costZeny: 0,
+            costSummary: L('1 gema defensiva livre', '1 free defensive gem'),
+            dpsLostAbs: dpsL,
+            dpsLostPct: 0.8,
+            ehpGainPct: Number(ehpG.toFixed(1)),
+            efficiencyRatio: 0.8 / ehpG,
+            netGainDeltaPerHour: 0,
+            netGainDeltaPct: 0,
+            estimatedGainLabel: `-${fmtInt(dpsL)} DPS/s · +${ehpG.toFixed(1)}% EHP`,
+            confidence: 'medium',
+            confidenceScore: 0.72,
+            unmappedFields: ['gem.removalCost'],
+            saveSeq: STATE.saveSeq,
+            worldEpoch: STATE.worldEpoch,
+            executableImmediate: true,
+            autoEquip: false,
+          });
+        }
+      }
+
+      const freeCards = Array.isArray(ctx.freeCards) ? ctx.freeCards : [];
+      if (freeCards.length) {
+        const bestCard = freeCards
+          .filter((cd) => !usedCardUids.has(cd.uid))
+          .map((cd) => ({ cd, dv: scoreItemDefensiveValue(cd.item, 'armor', probableCause.code) }))
+          .sort((a, b) => b.dv - a.dv)[0];
+        if (bestCard && bestCard.dv > 0) {
+          usedCardUids.add(bestCard.cd.uid);
+          const ehpG = Math.min(18, Math.max(3.0, bestCard.dv / 22));
+          const dpsL = Math.round(dpsBefore * 0.012);
+          cands.push({
+            id: `surv:card:${h}:${bestCard.cd.uid}`,
+            category: 'cards',
+            heroIndex: h,
+            heroId,
+            heroName,
+            slotKey: 'armor',
+            fromUid: null,
+            fromLabel: L('Carta atual', 'Current card'),
+            toUid: bestCard.cd.uid,
+            toLabel: formatItemLabel(bestCard.cd.item),
+            costZeny: 25000,
+            costSummary: L('25.000 zeny (troca de carta)', '25,000 zeny (card swap)'),
+            dpsLostAbs: dpsL,
+            dpsLostPct: 1.2,
+            ehpGainPct: Number(ehpG.toFixed(1)),
+            efficiencyRatio: 1.2 / ehpG,
+            netGainDeltaPerHour: 0,
+            netGainDeltaPct: 0,
+            estimatedGainLabel: `-${fmtInt(dpsL)} DPS/s · +${ehpG.toFixed(1)}% EHP`,
+            confidence: 'medium',
+            confidenceScore: 0.70,
+            unmappedFields: ['card.removalCost'],
+            saveSeq: STATE.saveSeq,
+            worldEpoch: STATE.worldEpoch,
+            executableImmediate: true,
+            autoEquip: false,
+          });
+        }
+      }
+
+      // Minimal attribute shift toward VIT/DEF/MDEF (preserves archetype floor 40 note)
+      if (normalizeRole(m.role) !== 'tank') {
+        const ehpG = probableCause.code === 'magic_elemental' ? 10.0 : 12.0;
+        const dpsL = Math.round(dpsBefore * 0.025);
+        cands.push({
+          id: `surv:stat:${h}:${probableCause.code}`,
+          category: 'stats',
+          heroIndex: h,
+          heroId,
+          heroName,
+          slotKey: 'stats',
+          fromUid: null,
+          fromLabel: L('Distribuicao DPS maxima', 'Max DPS stat spread'),
+          toUid: null,
+          toLabel: probableCause.code === 'magic_elemental'
+            ? L('Mover excesso p/ INT/VIT (mantenha piso >=40)', 'Shift excess to INT/VIT (keep floor >=40)')
+            : L('Mover excesso p/ VIT/DEF (mantenha piso >=40)', 'Shift excess to VIT/DEF (keep floor >=40)'),
+          costZeny: 0,
+          costSummary: L('Reajuste de atributos', 'Stat reallocation'),
+          dpsLostAbs: dpsL,
+          dpsLostPct: 2.5,
+          ehpGainPct: ehpG,
+          efficiencyRatio: 2.5 / ehpG,
+          netGainDeltaPerHour: 0,
+          netGainDeltaPct: 0,
+          estimatedGainLabel: `-${fmtInt(dpsL)} DPS/s · +${ehpG.toFixed(1)}% EHP`,
+          confidence: 'medium',
+          confidenceScore: 0.75,
+          unmappedFields: ['stats.respecCost'],
+          saveSeq: STATE.saveSeq,
+          worldEpoch: STATE.worldEpoch,
+          executableImmediate: true,
+          autoEquip: false,
+        });
+      }
+    }
+
+    // Optional single-slot formation swap if frontline_break / sustain_heal_gap needs a Tank/Support from created roster
+    let proposedMembers = dpsMembers.slice();
+    const roster = Array.isArray(quartetSim.roster) ? quartetSim.roster.filter((x) => x.created) : [];
+    const curIds = new Set(dpsMembers.map((x) => x.heroId));
+    const needRole = probableCause.code === 'frontline_break'
+      ? 'tank'
+      : (probableCause.code === 'sustain_heal_gap' ? 'support' : '');
+    if (needRole && !dpsMembers.some((x) => normalizeRole(x.role) === needRole)) {
+      const benchCand = roster
+        .filter((x) => !curIds.has(x.heroId) && normalizeRole(x.role) === needRole)
+        .sort((a, b) => num(b.survival, 0) - num(a.survival, 0))[0];
+      if (benchCand) {
+        const dropTarget = dpsMembers
+          .slice()
+          .sort((a, b) => num(a.burst, 0) - num(b.burst, 0))[0];
+        if (dropTarget) {
+          const altTeam = dpsMembers.map((x) => x.heroId === dropTarget.heroId ? benchCand : x);
+          const altEval = evaluateFormationMetrics(altTeam, mode, targetNum, null, 'survival_adaptive');
+          const dpsLostAbs = Math.max(0, dpsBefore - num(altEval.teamModeDps, 0));
+          const dpsLostPct = dpsBefore > 0 ? (dpsLostAbs / dpsBefore) * 100 : 0;
+          const ehpGainEst = Math.max(8, (((num(altEval.teamEhp, ehpBefore) - ehpBefore) / Math.max(1, ehpBefore)) * 100));
+          cands.push({
+            id: `surv:char:${dropTarget.heroId}:${benchCand.heroId}`,
+            category: 'characters',
+            heroIndex: 0,
+            heroId: 'party_4',
+            heroName: L('Grupo (4 herois)', 'Party (4 heroes)'),
+            slotKey: 'party4',
+            fromUid: null,
+            fromLabel: `${dropTarget.name} [${dropTarget.role}]`,
+            toUid: null,
+            toPartyNames: altTeam.map((x) => x.name),
+            toLabel: `${benchCand.name} [${benchCand.role}]`,
+            costZeny: 0,
+            costSummary: L('Substituicao minima no time', 'Minimal party substitution'),
+            dpsLostAbs,
+            dpsLostPct: Number(dpsLostPct.toFixed(1)),
+            ehpGainPct: Number(ehpGainEst.toFixed(1)),
+            efficiencyRatio: Math.max(0.2, dpsLostPct) / Math.max(1, ehpGainEst),
+            netGainDeltaPerHour: 0,
+            netGainDeltaPct: 0,
+            estimatedGainLabel: `-${fmtInt(dpsLostAbs)} DPS/s · +${ehpGainEst.toFixed(1)}% EHP`,
+            confidence: 'medium',
+            confidenceScore: 0.80,
+            unmappedFields: [],
+            saveSeq: STATE.saveSeq,
+            worldEpoch: STATE.worldEpoch,
+            executableImmediate: true,
+            autoEquip: false,
+            _altTeam: altTeam,
+          });
+        }
+      }
+    }
+
+    // Sort by minimum DPS lost per % EHP gained
+    cands.sort((a, b) => a.efficiencyRatio - b.efficiencyRatio);
+
+    const chosen = [];
+    let curWipe = effectiveWipeBefore;
+    let totalDpsLostAbs = 0;
+    let totalEhpGainPct = 0;
+    for (let i = 0; i < cands.length && chosen.length < 8; i++) {
+      if (chosen.length >= 1 && curWipe <= safetyTargetPct) break;
+      const c = cands[i];
+      if (c._altTeam) {
+        proposedMembers = c._altTeam;
+      }
+      const cleanSwap = Object.assign({}, c);
+      delete cleanSwap._altTeam;
+      chosen.push(cleanSwap);
+      totalDpsLostAbs += num(c.dpsLostAbs, 0);
+      totalEhpGainPct += num(c.ehpGainPct, 0);
+      curWipe = Math.max(2, effectiveWipeBefore - totalEhpGainPct * 0.95);
+    }
+
+    const dpsAfter = Math.max(0, dpsBefore - totalDpsLostAbs);
+    const dpsLostPct = dpsBefore > 0 ? (totalDpsLostAbs / dpsBefore) * 100 : 0;
+    const ehpAfter = Math.round(ehpBefore * (1 + totalEhpGainPct / 100));
+    const survEvalAfter = evaluateFormationMetrics(proposedMembers, mode, targetNum, null, 'survival_adaptive');
+    const proposedTeamSlots = proposedMembers.map((m, idx) => {
+      const hb = survEvalAfter.heroBreakdown[idx] || { effectiveModeDps: 0, effectiveWbDps: 0, supportBuffPct: 0 };
+      return {
+        slotNum: idx + 1,
+        created: true,
+        eligibleForImmediateSwap: true,
+        heroId: m.heroId,
+        name: m.name,
+        role: normalizeRole(m.role),
+        classId: m.classId || '',
+        dpsEst: hb.effectiveModeDps,
+        wbDpsEst: hb.effectiveWbDps,
+        supportBuffPct: hb.supportBuffPct || 0,
+      };
+    });
+
+    return {
+      triggered: true,
+      triggerReason,
+      probableCause,
+      safetyTargetPct,
+      dpsBefore,
+      dpsAfter,
+      dpsLostAbs: totalDpsLostAbs,
+      dpsLostPct: Number(dpsLostPct.toFixed(1)),
+      ehpBefore,
+      ehpAfter,
+      ehpGainPct: Number(totalEhpGainPct.toFixed(1)),
+      wipeRiskBefore: Math.round(effectiveWipeBefore),
+      wipeRiskAfter: Math.round(Math.min(effectiveWipeBefore, curWipe)),
+      proposedTeamSlots,
+      swaps: chosen,
+      fullPackageIds: chosen.map((s) => s.id),
+    };
+  }
+
+  // ---------------------------- Real-Time 4-Content Ranking Matrix
+  const contentMatrixCache = new Map();
+
+  function buildContentMatrix(save, opts) {
+    if (!save) return { cacheKey: '', computedAt: new Date().toISOString(), rows: [] };
+    const o = opts || {};
+    const target = String(o.target !== undefined ? o.target : getTarget());
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}`;
+    if (!o.force && contentMatrixCache.has(cacheKey)) {
+      return contentMatrixCache.get(cacheKey);
+    }
+
+    const modeOrder = ['wb', 'torre', 'covil', 'abismo'];
+    const rows = modeOrder.map((mKey) => {
+      const mCfg = BALANCE_CONFIG.modes[mKey];
+      const sim = buildDetailedSimulationReport(save, { mode: mKey, target, force: !!o.force, skipStateAssign: true });
+      const sp = sim.survivalPlan || { triggered: false, dpsAfter: 0, wipeRiskAfter: 0 };
+      const slots = (sim.proposedTeamSlots || []).filter((s) => s.created);
+      return {
+        mode: mKey,
+        labelPt: mCfg.labelPt,
+        labelEn: mCfg.labelEn,
+        target,
+        strategyPt: sim.strategy ? sim.strategy.pt : '-',
+        strategyEn: sim.strategy ? sim.strategy.en : '-',
+        teamNames: slots.map((s) => s.name),
+        teamRoles: slots.map((s) => normalizeRole(s.role)),
+        dpsBefore: sim.dps && sim.dps.before ? sim.dps.before.modeDps : 0,
+        dpsAfter: sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0,
+        dpsDeltaPct: sim.dps ? num(sim.dps.deltaPct, 0) : 0,
+        wipeRiskPct: Math.round(num(sim.after && sim.after.wipeRiskPct, 0)),
+        survivalTriggered: !!sp.triggered,
+        survivalDpsAfter: sp.triggered ? num(sp.dpsAfter, 0) : (sim.dps && sim.dps.after ? sim.dps.after.modeDps : 0),
+        survivalWipeAfter: sp.triggered ? num(sp.wipeRiskAfter, 0) : Math.round(num(sim.after && sim.after.wipeRiskPct, 0)),
+        recommendedPlan: sp.triggered ? 'survival' : 'dps',
+        pendingChangesCount: (sim.fullTeamPackageIds || []).length,
+      };
+    });
+
+    const matrix = { cacheKey, computedAt: new Date().toISOString(), rows };
+    if (contentMatrixCache.size >= 8) {
+      contentMatrixCache.delete(contentMatrixCache.keys().next().value);
+    }
+    contentMatrixCache.set(cacheKey, matrix);
+    STATE.lastContentMatrix = matrix;
+    return matrix;
+  }
+
+  function queueFullTeamSwapPackage(planType) {
     if (!STATE.save) {
       showToast(L('Nenhum save v3 ativo encontrado.', 'No active v3 save found.'), 'warn');
       return { queued: 0, totalInQueue: STATE.queue.length };
     }
+    const useSurvival = planType === 'survival';
     const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { mode: getMode(), target: getTarget() });
     STATE.lastSimulation = sim;
-    const ids = Array.isArray(sim.fullTeamPackageIds) ? sim.fullTeamPackageIds : [];
     let queued = 0;
-    for (let i = 0; i < ids.length; i++) {
-      const it = sim.items.find((x) => x.id === ids[i]);
-      if (!it || it.executableImmediate === false) continue;
-      if (!STATE.queue.some((q) => q.id === it.id)) {
-        // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
-        STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
-        queued++;
+
+    if (useSurvival && sim.survivalPlan && Array.isArray(sim.survivalPlan.swaps) && sim.survivalPlan.swaps.length > 0) {
+      const swaps = sim.survivalPlan.swaps;
+      for (let i = 0; i < swaps.length; i++) {
+        const it = swaps[i];
+        if (!it || it.executableImmediate === false) continue;
+        if (!STATE.queue.some((q) => q.id === it.id)) {
+          // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
+          STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+          queued++;
+        }
+      }
+    } else {
+      const ids = Array.isArray(sim.fullTeamPackageIds) ? sim.fullTeamPackageIds : [];
+      for (let i = 0; i < ids.length; i++) {
+        const it = sim.items.find((x) => x.id === ids[i]);
+        if (!it || it.executableImmediate === false) continue;
+        if (!STATE.queue.some((q) => q.id === it.id)) {
+          // Mandatory explicit confirmation: ALWAYS autoEquip=false when queued.
+          STATE.queue.push(Object.assign({}, it, { autoEquip: false, queuedAt: new Date().toISOString() }));
+          queued++;
+        }
       }
     }
     if (queued === 0 && STATE.queue.length === 0) {
@@ -4237,8 +5168,8 @@
     postApprovalState();
     showToast(
       L(
-        `Pacote do Time Completo pronto (${STATE.queue.length} etapa(s)). Confirme na Fila de Aprovacao.`,
-        `Full Team package ready (${STATE.queue.length} step(s)). Confirm in the Approval Queue.`
+        `Pacote ${useSurvival ? 'de Sobrevivencia' : 'do Time Completo'} pronto (${STATE.queue.length} etapa(s)). Confirme na Fila de Aprovacao.`,
+        `${useSurvival ? 'Survival Plan' : 'Full Team'} package ready (${STATE.queue.length} step(s)). Confirm in the Approval Queue.`
       ),
       'ok'
     );
@@ -4740,6 +5671,17 @@
   background: rgba(13, 18, 36, 0.85); border: 1px solid var(--rio-border); border-radius: 8px;
   padding: 8px 9px; margin-bottom: 8px;
 }
+#${ROOT_ID} .rio-plan-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 7px 0; }
+#${ROOT_ID} .rio-plan-box {
+  background: rgba(13, 18, 36, 0.78); border: 1px solid var(--rio-border); border-radius: 8px; padding: 7px 8px;
+}
+#${ROOT_ID} .rio-plan-box.surv { border-color: rgba(240, 168, 60, 0.72); background: rgba(46, 33, 18, 0.42); }
+#${ROOT_ID} .rio-matrix-row {
+  display: grid; grid-template-columns: 74px 1fr auto; gap: 6px; align-items: center;
+  padding: 5px 6px; border-top: 1px solid rgba(58, 74, 120, 0.35); cursor: pointer;
+}
+#${ROOT_ID} .rio-matrix-row:hover { background: rgba(230, 184, 76, 0.09); }
+#${ROOT_ID} .rio-matrix-row.active { background: rgba(230, 184, 76, 0.16); border-left: 2px solid var(--rio-gold); }
 `;
     document.head.appendChild(style);
   }
@@ -5044,6 +5986,89 @@
       ${moreCount > 0 ? `<div class="rio-sub" style="margin-top:2px;color:var(--rio-gold-hi);">+${moreCount} ${L('outras mudanca(s) na lista abaixo.', 'more change(s) in the list below.')}</div>` : ''}
     </div>`;
 
+    const matrix = STATE.lastContentMatrix || buildContentMatrix(STATE.save, { target });
+    const modeTelemetry = getCombatTelemetry(mode).filter((e) => e.outcome !== 'clear');
+    const sp = sim.survivalPlan || { triggered: false, swaps: [] };
+
+    const survivalCompareHtml = sp.triggered && sp.probableCause
+      ? `<div class="rio-card" style="border-color:var(--rio-warn);background:rgba(40,28,16,0.42);margin-bottom:8px;">
+          <div class="rio-row" style="margin-bottom:4px;">
+            <strong style="color:#ffd486;">${L('Fallback Adaptativo de Sobrevivencia', 'Adaptive Survival Fallback')}</strong>
+            <span class="rio-badge warn">${esc(getLang() === 'en' ? sp.probableCause.labelEn : sp.probableCause.labelPt)}</span>
+          </div>
+          <div class="rio-sub" style="margin-bottom:4px;color:#ffe6b5;">
+            ${esc(sp.triggerReason)} — ${esc(getLang() === 'en' ? sp.probableCause.adviceEn : sp.probableCause.advicePt)}
+          </div>
+          <div class="rio-sub" style="margin-bottom:5px;color:#c9d6f4;">
+            <em>${L('Evidencia:', 'Evidence:')}</em> ${esc(getLang() === 'en' ? sp.probableCause.evidenceEn : sp.probableCause.evidencePt)}
+          </div>
+          <div class="rio-plan-grid">
+            <div class="rio-plan-box">
+              <div class="rio-sub" style="font-weight:700;color:var(--rio-gold-hi);">${L('Plano DPS Maximo', 'Max DPS Plan')}</div>
+              <div style="font-size:13px;font-weight:800;margin:2px 0;">${fmtInt(sp.dpsBefore)} <span class="rio-sub">DPS/s</span></div>
+              <div class="rio-sub">${L('Wipe est.:', 'Est. wipe:')} <strong style="color:#ffb3ba;">${sp.wipeRiskBefore}%</strong></div>
+            </div>
+            <div class="rio-plan-box surv">
+              <div class="rio-sub" style="font-weight:700;color:#ffd486;">${L('Plano de Sobrevivencia', 'Survival Plan')}</div>
+              <div style="font-size:13px;font-weight:800;color:#8af0ab;margin:2px 0;">${fmtInt(sp.dpsAfter)} <span class="rio-sub">DPS/s</span></div>
+              <div class="rio-sub"><strong>-${fmtInt(sp.dpsLostAbs)} DPS/s (-${sp.dpsLostPct}%)</strong> → <strong style="color:#8af0ab;">+${sp.ehpGainPct}% EHP</strong></div>
+              <div class="rio-sub">${L('Wipe:', 'Wipe:')} ${sp.wipeRiskBefore}% → <strong style="color:#8af0ab;">${sp.wipeRiskAfter}%</strong></div>
+            </div>
+          </div>
+          <div class="rio-list" style="max-height:85px;margin:4px 0 6px;">
+            ${(sp.swaps || []).slice(0, 4).map((sw) => `<div class="rio-sub">• <strong>${esc(sw.heroName)} · ${esc(humanSlotLabel(sw.slotKey))}:</strong> ${esc(sw.fromLabel)} → ${esc(sw.toLabel)} <span style="color:#ffd486;">(${esc(sw.estimatedGainLabel)})</span></div>`).join('')}
+          </div>
+          <button class="rio-btn pri" style="width:100%;" data-act="queue-survival-plan" ${STATE.approvalRunning ? 'disabled' : ''}>
+            ${L(`Revisar Plano de Sobrevivencia (${(sp.swaps || []).length} ajustes)`, `Review Survival Plan (${(sp.swaps || []).length} adjustments)`)}
+          </button>
+        </div>`
+      : '';
+
+    const wipeTrackerHtml = `<div class="rio-card" style="padding:6px 8px;margin-bottom:7px;">
+      <div class="rio-row" style="gap:4px;">
+        <span class="rio-sub" style="font-weight:700;">${L('Telemetria local de wipe:', 'Local wipe log:')} <span class="rio-badge ${modeTelemetry.length ? 'warn' : 'ok'}">${modeTelemetry.length}</span></span>
+        <div style="display:flex;gap:4px;align-items:center;">
+          <select id="rio-wipe-cause" class="rio-select" style="padding:2px 4px;font-size:10px;">
+            <option value="auto">${L('Causa: Auto', 'Cause: Auto')}</option>
+            <option value="burst_physical">${L('Burst fisico', 'Physical burst')}</option>
+            <option value="magic_elemental">${L('Magico / Elem.', 'Magic / Elem.')}</option>
+            <option value="dot_bleed">${L('DoT / Sangr.', 'DoT / Bleed')}</option>
+            <option value="sustain_heal_gap">${L('Falta cura', 'Heal gap')}</option>
+            <option value="frontline_break">${L('Quebra frontline', 'Frontline break')}</option>
+          </select>
+          <button class="rio-btn danger" style="padding:2px 6px;font-size:10px;" data-act="log-wipe">${L('Morri aqui', 'Logged wipe')}</button>
+          ${modeTelemetry.length ? `<button class="rio-btn" style="padding:2px 5px;font-size:10px;" data-act="clear-wipe">${L('Limpar', 'Clear')}</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+
+    const matrixRowsHtml = (matrix && Array.isArray(matrix.rows))
+      ? matrix.rows.map((row) => {
+          const isCur = row.mode === mode;
+          const mLabel = getLang() === 'en' ? row.labelEn : row.labelPt;
+          const stBadge = row.survivalTriggered
+            ? `<span class="rio-badge warn">${L('Sobrev.', 'Surv.')} ${row.survivalWipeAfter}%</span>`
+            : `<span class="rio-badge ok">DPS Máx</span>`;
+          return `<div class="rio-matrix-row ${isCur ? 'active' : ''}" data-act="mode-pill" data-mode="${esc(row.mode)}">
+            <strong style="font-size:10.5px;">${esc(mLabel)}</strong>
+            <div style="min-width:0;">
+              <div class="rio-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(row.teamNames.join(', ') || '-')}</div>
+              <div style="font-size:10px;color:#8af0ab;font-weight:700;">${fmtInt(row.dpsBefore)} → ${fmtInt(row.dpsAfter)} DPS/s</div>
+            </div>
+            <div style="text-align:right;">${stBadge}<div class="rio-sub">${row.pendingChangesCount} ${L('mud.', 'chg')}</div></div>
+          </div>`;
+        }).join('')
+      : '';
+    const matrixCardHtml = matrixRowsHtml
+      ? `<div class="rio-card" style="padding:6px 0 4px;margin-bottom:8px;">
+          <div class="rio-row" style="padding:0 9px 5px;">
+            <strong style="font-size:11px;color:var(--rio-gold-hi);">${L('Matriz por Conteudo (Tempo Real)', 'Content Matrix (Real-Time)')}</strong>
+            <span class="rio-sub">${L('Clique p/ abrir modo', 'Click row to switch')}</span>
+          </div>
+          ${matrixRowsHtml}
+        </div>`
+      : '';
+
     return `
       <div class="rio-hero-card">
         <div class="rio-row" style="margin-bottom:4px;">
@@ -5094,6 +6119,9 @@
           ${L('Validar no Simulador Oficial (1 clique)', 'Validate in Official Builder (1 click)')}
         </button>
       </div>
+      ${wipeTrackerHtml}
+      ${survivalCompareHtml}
+      ${matrixCardHtml}
       ${topCompareHtml}
       ${renderLastExecutionLogCard()}
       <div class="rio-sub" style="font-weight:700;margin:4px 0 5px;">${L('O que vai mudar (toque para abrir):', 'What will change (click to expand):')}</div>
@@ -5334,6 +6362,23 @@
         <strong>${L('Historico de acoes', 'Action history')} (${ACTION_HISTORY_RING.size()}/${ACTION_HISTORY_RING.capacity()})</strong>
         <div class="rio-list">${history.length ? history.map((h) => `<div class="rio-mono">[${esc(h.status)}] ${esc(h.detail)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
       </div>
+      <details class="rio-details" style="margin-bottom:8px;">
+        <summary>
+          <span>${L('Auditoria de Formulas (Save v3 / Wiki / Aprox.)', 'Formula Audit (Save v3 / Wiki / Approx.)')}</span>
+          <span class="rio-badge">${FORMULA_PROVENANCE.length}</span>
+        </summary>
+        <div class="rio-details-body" style="padding-bottom:6px;">
+          ${FORMULA_PROVENANCE.map((fp) => {
+            const srcBadge = fp.source === 'save_v3' ? 'ok' : (fp.source === 'wiki_official' ? '' : 'warn');
+            const srcTxt = fp.source === 'save_v3' ? 'save_v3' : (fp.source === 'wiki_official' ? 'wiki' : 'aprox.');
+            return `<div class="rio-mono" style="border-top:1px solid rgba(58,74,120,0.35);padding:3px 0;">
+              <span class="rio-badge ${srcBadge}">${srcTxt}</span>
+              <span class="rio-badge">${esc(fp.confidence)}</span>
+              <strong>${esc(fp.key)}</strong> — ${esc(getLang() === 'en' ? fp.en : fp.pt)}
+            </div>`;
+          }).join('')}
+        </div>
+      </details>
       ${renderLastExecutionLogCard()}
       <div class="rio-card">
         <strong>${L('Erros internos (sem Sentry)', 'Internal errors (no Sentry)')} (${ERROR_RING.size()}/${ERROR_RING.capacity()})</strong>
@@ -5439,7 +6484,9 @@
         } else if (act === 'lang') {
           setLang(getLang() === 'en' ? 'pt-BR' : 'en', false);
         } else if (act === 'refresh') {
+          invalidateSimCaches();
           refreshCycle(true);
+          showToast(L('Matriz e builds recalculadas em tempo real.', 'Matrix and builds recalculated in real time.'), 'ok');
         } else if (act === 'sim-filter') {
           STATE.simFilter = String(t.getAttribute('data-cat') || 'all');
           scheduleRender();
@@ -5448,7 +6495,15 @@
         } else if (act === 'target-preset') {
           setTarget(String(t.getAttribute('data-val') || '1'));
         } else if (act === 'queue-full-team') {
-          queueFullTeamSwapPackage();
+          queueFullTeamSwapPackage('dps');
+        } else if (act === 'queue-survival-plan') {
+          queueFullTeamSwapPackage('survival');
+        } else if (act === 'log-wipe') {
+          const sel = root.querySelector('#rio-wipe-cause');
+          const causeHint = sel ? String(sel.value || 'auto') : 'auto';
+          recordCombatEvent({ mode: getMode(), target: getTarget(), outcome: 'wipe', causeHint, source: 'user_logged' });
+        } else if (act === 'clear-wipe') {
+          clearCombatEvents(getMode());
         } else if (act === 'open-official-builder') {
           openOfficialBuilderForTeam();
         } else if (act === 'inspect-hero') {
@@ -5496,15 +6551,18 @@
     const read = readSaveReadOnly(!!force);
     if (read.dirty || force) {
       if (read.save) {
+        observeCombatTelemetryFromSave(read.save);
         recordCalibrationObservation(read.save);
         scheduleInventoryIndexUpdate(read.save);
         safeSection('detectSchemaDrift', () => detectSchemaDrift(read.save));
         STATE.lastPlan = safeSection('analyze', () => analyzeEquipOptimizations(read.save), null);
         STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(read.save, { force: !!force }), null);
+        STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(read.save, { force: !!force }), null);
       } else {
         cancelInventorySweep();
         STATE.lastPlan = null;
         STATE.lastSimulation = null;
+        STATE.lastContentMatrix = null;
       }
       scheduleRender();
     }
@@ -5726,9 +6784,12 @@
     STATE.save = null;
     STATE.lastPlan = null;
     STATE.lastSimulation = null;
+    STATE.lastContentMatrix = null;
     STATE.lastQuartets = null;
     try { EXECUTION_LOG_RING.clear(); } catch (_) { /* ignore */ }
+    try { COMBAT_TELEMETRY_RING.clear(); } catch (_) { /* ignore */ }
     try { quartetCache.clear(); } catch (_) { /* ignore */ }
+    try { contentMatrixCache.clear(); } catch (_) { /* ignore */ }
     try { INVENTORY_INDEX.map.clear(); } catch (_) { /* ignore */ }
     const el = document.getElementById(ROOT_ID);
     if (el) el.remove();
@@ -5753,8 +6814,10 @@
       MAX_ROSTER,
       INVENTORY_CHUNK_SIZE,
       BALANCE_CONFIG,
+      FORMULA_PROVENANCE,
       CANONICAL_EQUIP_SLOTS,
       RAGNAIDLE_CLASSES,
+      DEATH_CAUSE_CODES,
       getProfileConfig: () => deepMerge({}, PROFILE_CONFIG),
       getEffectiveBalanceConfig,
       getCalibrationFactor,
@@ -5770,6 +6833,12 @@
       analyzeEquipOptimizations,
       simulateQuartets,
       buildDetailedSimulationReport,
+      buildContentMatrix,
+      recordCombatEvent,
+      clearCombatEvents,
+      getCombatTelemetry,
+      classifyDeathCause,
+      buildAdaptiveSurvivalPlan,
       evaluateHeroArchetype,
       buildOfficialBuilderPayload,
       encodeOfficialBuilderUrlAsync,
@@ -5782,6 +6851,7 @@
       enqueueSimulationItem,
       enqueueSimulationBatch,
       queueFullTeamSwapPackage,
+      queueSurvivalPlanPackage: () => queueFullTeamSwapPackage('survival'),
       executeSingleApprovalItemAtomic,
       toggleQueueItemAutoEquip,
       toggleQueueBatchAutoEquip,
