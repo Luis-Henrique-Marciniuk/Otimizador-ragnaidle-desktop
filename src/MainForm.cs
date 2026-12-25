@@ -35,6 +35,7 @@ namespace RagnaIdleDesktop
         private readonly HubPillButton _addTabBtn;
         private readonly HubPillButton _hotReloadBtn;
         private readonly HubPillButton _reloadBtn;
+        private readonly HubPillButton _checkUpdateBtn;
         private readonly HubPillButton _autoUpdateBtn;
         private readonly HubPillButton _langBtn;
         private readonly HubPillButton _queueBtn;
@@ -423,6 +424,7 @@ namespace RagnaIdleDesktop
 
             ProfileManager.EnsureProfileSaved(_primaryProfileName);
             CleanupOldExecutable();
+            Updater.CleanupOldBinaryBackup(_appDir);
 
             Width = 1320;
             Height = 840;
@@ -470,6 +472,14 @@ namespace RagnaIdleDesktop
             _autoUpdateBtn = new HubPillButton("", _uiBoldFont, 32, 11, 124);
             _autoUpdateBtn.Click += OnToggleAutoUpdateClick;
 
+            _checkUpdateBtn = new HubPillButton("Verificar atualizacao", _uiBoldFont, 32, 11, 140);
+            _checkUpdateBtn.SetPalette(
+                Color.FromArgb(46, 38, 18),
+                Color.FromArgb(64, 52, 24),
+                Color.FromArgb(186, 146, 56),
+                ColGold);
+            _checkUpdateBtn.Click += async delegate { await CheckUpdateInteractiveAsync(); };
+
             _langBtn = new HubPillButton("PT-BR", _uiBoldFont, 32, 11, 58);
             _langBtn.SetPalette(
                 Color.FromArgb(24, 52, 86),
@@ -492,6 +502,7 @@ namespace RagnaIdleDesktop
 
             _controlsFlow.Controls.Add(_hotReloadBtn);
             _controlsFlow.Controls.Add(_reloadBtn);
+            _controlsFlow.Controls.Add(_checkUpdateBtn);
             _controlsFlow.Controls.Add(_autoUpdateBtn);
             _controlsFlow.Controls.Add(_langBtn);
             _controlsFlow.Controls.Add(_queueBtn);
@@ -741,6 +752,7 @@ namespace RagnaIdleDesktop
 
             _hotReloadBtn.Text = I18n.T(_lang, "btn.hotreload");
             _reloadBtn.Text = I18n.T(_lang, "btn.reload");
+            _checkUpdateBtn.Text = I18n.T(_lang, "btn.checkUpd");
             _langBtn.Text = I18n.T(_lang, "btn.lang");
             _exitBtn.Text = I18n.T(_lang, "btn.exit");
             _updateReloadNowBtn.Text = I18n.T(_lang, "upd.btn.reloadNow");
@@ -750,6 +762,7 @@ namespace RagnaIdleDesktop
 
             _toolTip.SetToolTip(_hotReloadBtn, I18n.T(_lang, "tip.hotreload"));
             _toolTip.SetToolTip(_reloadBtn, I18n.T(_lang, "tip.reload"));
+            _toolTip.SetToolTip(_checkUpdateBtn, I18n.T(_lang, "tip.checkUpd"));
             _toolTip.SetToolTip(_autoUpdateBtn, I18n.T(_lang, "tip.autoupdate"));
             _toolTip.SetToolTip(_langBtn, I18n.T(_lang, "tip.lang"));
             _toolTip.SetToolTip(_exitBtn, I18n.T(_lang, "tip.exit"));
@@ -1094,7 +1107,20 @@ namespace RagnaIdleDesktop
             }
             else
             {
-                _updateBannerLabel.Text = I18n.Format(_lang, "upd.banner.exeReady", "v" + _pendingExeVersion.TrimStart('v', 'V'));
+                _updateBannerLabel.Text = I18n.Format(
+                    _lang,
+                    "upd.banner.exeReady",
+                    "v" + Updater.AppVersion.TrimStart('v', 'V'),
+                    "v" + _pendingExeVersion.TrimStart('v', 'V'));
+            }
+        }
+
+        private void BroadcastUpdateDiagnostics()
+        {
+            UpdateDiagnostics diag = Updater.LastDiagnostics;
+            for (int i = 0; i < _accountTabs.Count; i++)
+            {
+                _accountTabs[i].PushUpdateDiagnostics(diag);
             }
         }
 
@@ -1498,10 +1524,11 @@ namespace RagnaIdleDesktop
                         return;
                     }
 
-                    if (result.Success && result.BinaryUpdateAvailable && IsMajorShellUpgrade(result.RemoteVersion, Updater.AppVersion))
+                    if (result.Success && result.BinaryUpdateAvailable)
                     {
                         ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
                     }
+                    BroadcastUpdateDiagnostics();
                     if (result.Success && result.Updated)
                     {
                         _updateAvailable = false;
@@ -1548,10 +1575,11 @@ namespace RagnaIdleDesktop
                     return;
                 }
 
-                if (avail != null && avail.Success && avail.BinaryUpdateAvailable && IsMajorShellUpgrade(avail.RemoteVersion, Updater.AppVersion))
+                if (avail != null && avail.Success && avail.BinaryUpdateAvailable)
                 {
                     ShowBinaryUpdateBanner(avail.RemoteVersion, avail.RemoteExeUrl, avail.RemoteExeSha256);
                 }
+                BroadcastUpdateDiagnostics();
                 if (avail != null && avail.Success && avail.UpdateAvailable)
                 {
                     _updateAvailable = true;
@@ -1719,7 +1747,12 @@ namespace RagnaIdleDesktop
             {
                 _updateAvailable = false;
                 RestoreSteadyTrayState();
+                if (result.BinaryUpdateAvailable)
+                {
+                    ShowBinaryUpdateBanner(result.RemoteVersion, result.RemoteExeUrl, result.RemoteExeSha256);
+                }
             }
+            BroadcastUpdateDiagnostics();
 
             MessageBox.Show(
                 result.Message,

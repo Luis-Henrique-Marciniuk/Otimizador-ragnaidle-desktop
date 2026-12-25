@@ -22,6 +22,8 @@ namespace RagnaIdleDesktop
             "preset",
             "mode",
             "target",
+            "abyssMap",
+            "abyssDifficulty",
             "minRefineProtect",
             "roleLocks",
             "balanceOverrides",
@@ -52,6 +54,21 @@ namespace RagnaIdleDesktop
             "tank",
             "support",
             "dps"
+        };
+
+        private static readonly HashSet<string> AllowedAbyssMaps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "magma_3",
+            "varmundt_1",
+            "rudus_3",
+            "verus_3"
+        };
+
+        private static readonly HashSet<string> AllowedAbyssDifficulties = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "normal",
+            "pesadelo",
+            "abismo"
         };
 
         public static string GetConfigFilePath(string profile)
@@ -255,6 +272,26 @@ namespace RagnaIdleDesktop
                 cfg["target"] = string.IsNullOrEmpty(t) ? "1" : t;
                 return true;
             }
+            if (string.Equals(key, "abyssMap", StringComparison.Ordinal))
+            {
+                string am = (value != null ? Convert.ToString(value) : string.Empty).Trim().ToLowerInvariant();
+                if (!AllowedAbyssMaps.Contains(am))
+                {
+                    am = "magma_3";
+                }
+                cfg["abyssMap"] = am;
+                return true;
+            }
+            if (string.Equals(key, "abyssDifficulty", StringComparison.Ordinal))
+            {
+                string ad = (value != null ? Convert.ToString(value) : string.Empty).Trim().ToLowerInvariant();
+                if (!AllowedAbyssDifficulties.Contains(ad))
+                {
+                    ad = "abismo";
+                }
+                cfg["abyssDifficulty"] = ad;
+                return true;
+            }
             if (string.Equals(key, "minRefineProtect", StringComparison.Ordinal))
             {
                 int n = 7;
@@ -365,6 +402,8 @@ namespace RagnaIdleDesktop
             cfg["preset"] = "balanced";
             cfg["mode"] = "covil";
             cfg["target"] = "1";
+            cfg["abyssMap"] = "magma_3";
+            cfg["abyssDifficulty"] = "abismo";
             cfg["minRefineProtect"] = 7;
             cfg["roleLocks"] = new Dictionary<string, object>(StringComparer.Ordinal);
             cfg["balanceOverrides"] = new Dictionary<string, object>(StringComparer.Ordinal);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.0
+// @version      1.0.1
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -501,10 +501,132 @@
         pt: 'Modelo de EHP/risco de wipe combinando HP, DEF, MDEF, red_geral, dmg_red, guard_mastery, res. elemental, bulwark/endure, Sentinela e telemetria local de mortes/wipes.',
         en: 'EHP/wipe risk model combining HP, DEF, MDEF, red_geral, dmg_red, guard_mastery, elemental res, bulwark/endure, Sentinel, and local death/wipe telemetry.',
       },
+      {
+        key: 'abyssAndPesadeloGuideRules',
+        source: 'wiki_official',
+        confidence: 'high',
+        pt: 'Regras oficiais de Abismo e Pesadelo (4 mapas x 3 dificuldades: normal, pesadelo, abismo). Regra especial vale SOMENTE no Abismo (Sem Pocoes em magma_3, Enxame em varmundt_1, Nevoa em rudus_3, Couraca Arcana em verus_3), com Provas no Pesadelo, requisitos (4x175 + 30 MVPs no Normal + 3a classe), Vigor 1h/dia (00:00 BRT) e deteccao do veredito oficial do DOM.',
+        en: 'Official Abyss & Nightmare rules (4 maps x 3 difficulties: normal, pesadelo, abismo). Special map rule applies ONLY in Abyss (No Potions in magma_3, Swarm in varmundt_1, Mist in rudus_3, Arcane Shell in verus_3), Nightmare trials, unlock gates (4x175 + 30 Normal MVP wins + 3rd class), 1h/day Vigor (00:00 BRT), and live DOM verdict detection.',
+      },
     ],
   };
 
   const CONTENT_MODE_ORDER = ['wb_freya', 'wb_morroc', 'guild_boss', 'torre', 'abismo', 'covil'];
+
+  const ABYSS_DIFFICULTIES = ['normal', 'pesadelo', 'abismo'];
+  const ABYSS_MAP_ORDER = ['magma_3', 'varmundt_1', 'rudus_3', 'verus_3'];
+  const ABYSS_GLOBAL_RULES = {
+    unlockMinHeroes175: 4,
+    unlockMvpKillsNormal: 30,
+    pesadeloLevelMin: 150,
+    pesadeloLevelMax: 175,
+    abismoRequiredLevel: 175,
+    abismoRequiredHeroes: 4,
+    requiresThirdClass: true,
+    liveCombatOnly: true,
+    reviveDelaySec: 30,
+    reviveHpFraction: 0.5,
+    vigorFreeMinutesPerDay: 60,
+    vigorResetLabelPt: '00:00 (Brasilia)',
+    vigorResetLabelEn: '00:00 (Brasilia)',
+    vigorMaxBuyZeny: 2,
+    vigorMaxBuyCoupons: 1,
+    vigorExtraMinutesPerBuy: 60,
+    achievementsTotal: 18,
+    verifyingTextPattern: /verificando a sua party/i,
+    failingTextPattern: /a sua party ainda n[aã]o aguenta esta dificuldade/i,
+  };
+
+  const ABYSS_MAP_CATALOG = {
+    magma_3: {
+      id: 'magma_3',
+      labelPt: 'Magma 3',
+      labelEn: 'Magma 3',
+      mvpPt: 'Despair God Morroc',
+      mvpEn: 'Despair God Morroc',
+      saveMapAliases: ['magma_3', 'magma3', 'mag_dun03', 'magmadun03'],
+      specialRuleNamePt: 'Sem Pocoes',
+      specialRuleNameEn: 'No Potions',
+      specialRulePt: 'Pocoes e roubo de vida reduzidos; cura do suporte/Arch Bishop segura a party.',
+      specialRuleEn: 'Potions and lifesteal reduced; Support/Arch Bishop heal keeps the party alive.',
+      trialNamePt: 'Prova da Chama',
+      trialNameEn: 'Trial of Flame',
+      trialDescPt: 'Gastar 55 min de Vigor sem a party inteira cair (pausar/trocar dia nao zera; wipe zera).',
+      trialDescEn: 'Spend 55 min of Vigor without a full party wipe (pausing/day change keeps progress; wipe resets).',
+      trialGoal: 55,
+      trialUnitPt: 'min',
+      trialUnitEn: 'min',
+      focusTag: 'sustain_ab',
+      recPt: 'Exige Suporte/Arcebispo com cura para segurar a party sem depender de pocoes.',
+      recEn: 'Requires Support/Arch Bishop healing to hold the party without relying on potions.',
+    },
+    varmundt_1: {
+      id: 'varmundt_1',
+      labelPt: 'Varmundt 1',
+      labelEn: 'Varmundt 1',
+      mvpPt: 'Ifrit',
+      mvpEn: 'Ifrit',
+      saveMapAliases: ['varmundt_1', 'varmundt1', 'var_01', 'var01'],
+      specialRuleNamePt: 'Enxame',
+      specialRuleNameEn: 'Swarm',
+      specialRulePt: 'Hordas de monstros pequenos; exige tanque forte.',
+      specialRuleEn: 'Hordes of small monsters; requires a strong tank.',
+      trialNamePt: 'Prova da Horda',
+      trialNameEn: 'Trial of the Horde',
+      trialDescPt: 'Derrotar 50.000 monstros.',
+      trialDescEn: 'Defeat 50,000 monsters.',
+      trialGoal: 50000,
+      trialUnitPt: 'monstros',
+      trialUnitEn: 'monsters',
+      focusTag: 'tank_swarm',
+      recPt: 'Inclua Tank forte (ex.: Guardiao Real) + DPS em area para segurar o enxame.',
+      recEn: 'Include a strong Tank (e.g., Royal Guard) + AoE DPS to hold the swarm.',
+    },
+    rudus_3: {
+      id: 'rudus_3',
+      labelPt: 'Rudus 3',
+      labelEn: 'Rudus 3',
+      mvpPt: 'Faceworm Queen',
+      mvpEn: 'Faceworm Queen',
+      saveMapAliases: ['rudus_3', 'rudus3', 'rud_03', 'rud03'],
+      specialRuleNamePt: 'Nevoa',
+      specialRuleNameEn: 'Mist',
+      specialRulePt: 'Engole muitos golpes fisicos e criticos; magia sempre acerta.',
+      specialRuleEn: 'Swallows many physical hits and crits; magic always hits.',
+      trialNamePt: 'Prova da Nevoa',
+      trialNameEn: 'Trial of Mist',
+      trialDescPt: 'Derrotar 300 MVPs.',
+      trialDescEn: 'Defeat 300 MVPs.',
+      trialGoal: 300,
+      trialUnitPt: 'MVPs',
+      trialUnitEn: 'MVPs',
+      focusTag: 'magic_dps',
+      recPt: 'Priorize dano magico (Arcano, Feiticeiro, INT) — golpes fisicos/criticos perdem muito dano.',
+      recEn: 'Prioritize magic DPS (Warlock, Sorcerer, INT-based) — physical/crit hits lose heavy damage.',
+    },
+    verus_3: {
+      id: 'verus_3',
+      labelPt: 'Verus 3',
+      labelEn: 'Verus 3',
+      mvpPt: 'Detardeurus',
+      mvpEn: 'Detardeurus',
+      saveMapAliases: ['verus_3', 'verus3', 'ver_03', 'ver03'],
+      specialRuleNamePt: 'Couraca Arcana',
+      specialRuleNameEn: 'Arcane Shell',
+      specialRulePt: 'Tudo Grande e blindado contra magia; pede dano fisico.',
+      specialRuleEn: 'Everything is Large and shielded against magic; requires physical damage.',
+      trialNamePt: 'Prova da Couraca',
+      trialNameEn: 'Trial of the Shell',
+      trialDescPt: 'Derrotar 1.500 monstros numa so investida sem a party inteira cair.',
+      trialDescEn: 'Defeat 1,500 monsters in a single run without a full party wipe.',
+      trialGoal: 1500,
+      trialUnitPt: 'monstros',
+      trialUnitEn: 'monsters',
+      focusTag: 'physical_dps',
+      recPt: 'Priorize dano fisico (Cavaleiro Runico, Sentinela, Sicario, Shura, Mecanico) e bonus Grande.',
+      recEn: 'Prioritize physical DPS (Rune Knight, Ranger, GX, Sura, Mechanic) and Large bonus.',
+    },
+  };
 
   const BOSS_PROFILES = {
     wb_freya: {
@@ -1273,6 +1395,8 @@
       preset: BALANCE_CONFIG.defaultPreset,
       mode: BALANCE_CONFIG.defaultMode,
       target: '1',
+      abyssMap: 'magma_3',
+      abyssDifficulty: 'abismo',
       minRefineProtect: BALANCE_CONFIG.protections.defaultMinRefineProtect,
       roleLocks: {},
       balanceOverrides: {},
@@ -1767,6 +1891,253 @@
     return t;
   }
 
+  function getAbyssMap() {
+    const raw = String(PROFILE_CONFIG.abyssMap || 'magma_3').trim().toLowerCase();
+    return ABYSS_MAP_CATALOG[raw] ? raw : 'magma_3';
+  }
+
+  function setAbyssMap(mapId) {
+    const raw = String(mapId || 'magma_3').trim().toLowerCase();
+    const id = ABYSS_MAP_CATALOG[raw] ? raw : 'magma_3';
+    patchProfileConfig({ abyssMap: id });
+    invalidateSimCaches();
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
+    scheduleRender();
+    return id;
+  }
+
+  function getAbyssDifficulty() {
+    const raw = String(PROFILE_CONFIG.abyssDifficulty || 'abismo').trim().toLowerCase();
+    return ABYSS_DIFFICULTIES.includes(raw) ? raw : 'abismo';
+  }
+
+  function setAbyssDifficulty(diff) {
+    const raw = String(diff || 'abismo').trim().toLowerCase();
+    const d = ABYSS_DIFFICULTIES.includes(raw) ? raw : 'abismo';
+    patchProfileConfig({ abyssDifficulty: d });
+    invalidateSimCaches();
+    if (STATE.save) {
+      STATE.lastSimulation = safeSection('simulateDetailed', () => buildDetailedSimulationReport(STATE.save, { force: true }), null);
+      STATE.lastContentMatrix = safeSection('contentMatrix', () => buildContentMatrix(STATE.save, { force: true }), null);
+    }
+    scheduleRender();
+    return d;
+  }
+
+  function isHeroMagicOriented(hero, classIdOpt) {
+    if (!hero || typeof hero !== 'object') return false;
+    const cid = classIdOpt || matchHeroClassId(hero);
+    const st = isPlainObject(hero.stats) ? hero.stats : {};
+    const dist = getHeroDistributedStats(hero);
+    const intVal = num(dist.int, num(st.int, 0));
+    const strVal = num(dist.str, num(st.str, 0));
+    const dexVal = num(dist.dex, num(st.dex, 0));
+    const agiVal = num(dist.agi, num(st.agi, 0));
+    const matkVal = num(st.matk, 0);
+    const atkVal = num(st.atk, 0);
+    if (cid === 'warlock' || cid === 'sorcerer' || cid === 'arch_bishop' || cid === 'soul_reaper') return true;
+    if (cid === 'geneticist') return intVal >= strVal || matkVal > atkVal;
+    if (matkVal > 0 || atkVal > 0) return matkVal > atkVal;
+    return intVal > Math.max(strVal, dexVal, agiVal);
+  }
+
+  function scanAbyssDomVerdict() {
+    try {
+      if (typeof document === 'undefined' || !document.body) return { verdict: 'none', text: '' };
+      const nodes = document.querySelectorAll('div,p,span,section,h2,h3,h4,[role="status"],[role="alert"],[class*="abyss"],[class*="abismo"],[class*="nightmare"],[class*="pesadelo"]');
+      const limit = Math.min(nodes.length, 320);
+      for (let i = 0; i < limit; i++) {
+        const el = nodes[i];
+        if (!el || (el.closest && el.closest(`#${ROOT_ID}`))) continue;
+        if (el.children && el.children.length > 3) continue;
+        const txt = String(el.textContent || '').trim();
+        if (!txt || txt.length > 260) continue;
+        if (ABYSS_GLOBAL_RULES.failingTextPattern.test(txt)) {
+          return { verdict: 'failing_paying_normal', text: txt };
+        }
+        if (ABYSS_GLOBAL_RULES.verifyingTextPattern.test(txt)) {
+          return { verdict: 'verifying_in_game', text: txt };
+        }
+      }
+    } catch (_) {
+      /* ignore DOM scan failures */
+    }
+    return { verdict: 'none', text: '' };
+  }
+
+  function isThirdClassHero(hero) {
+    if (!hero || !isHeroCreated(hero)) return false;
+    const rawKey = String(hero.classKey || hero.c || hero.builderKey || '').toLowerCase();
+    if (rawKey.includes('|third')) return true;
+    const tier = String(hero.tier || hero.classTier || '').toLowerCase();
+    if (tier === 'third' || tier === '3' || tier === '3rd') return true;
+    const lvl = num(hero.baseLevel || hero.level, 0);
+    if (hero.reborn && lvl >= 100) return true;
+    return !!matchHeroClassId(hero);
+  }
+
+  function evaluateAbyssState(save, teamMembers, opts) {
+    const o = opts || {};
+    const rawMap = String(o.mapId || getAbyssMap()).toLowerCase();
+    const mapId = ABYSS_MAP_CATALOG[rawMap] ? rawMap : 'magma_3';
+    const mapCfg = ABYSS_MAP_CATALOG[mapId];
+    const rawDiff = String(o.difficulty || getAbyssDifficulty()).toLowerCase();
+    const difficulty = ABYSS_DIFFICULTIES.includes(rawDiff) ? rawDiff : 'abismo';
+    const specialRuleActive = difficulty === 'abismo';
+
+    const domVerdict = o.domVerdict ? o.domVerdict : scanAbyssDomVerdict();
+    const liveVerdict = domVerdict && domVerdict.verdict ? domVerdict.verdict : 'none';
+    const liveVerdictText = domVerdict && domVerdict.text ? String(domVerdict.text) : '';
+
+    const heroes = Array.isArray(save && save.heroes) ? save.heroes.filter((h) => isHeroCreated(h)) : [];
+    let heroes175Count = 0;
+    let heroes150Count = 0;
+    let thirdClassCount = 0;
+    heroes.forEach((h) => {
+      const lv = num(h.baseLevel || h.level, 0);
+      if (lv >= 175) heroes175Count++;
+      if (lv >= 150) heroes150Count++;
+      if (isThirdClassHero(h)) thirdClassCount++;
+    });
+
+    const abObj = isPlainObject(save && save.abyss) ? save.abyss
+      : (isPlainObject(save && save.abismo) ? save.abismo : {});
+    const mapsObj = isPlainObject(abObj.maps) ? abObj.maps
+      : (isPlainObject(abObj.progress) ? abObj.progress : {});
+    let mapEntry = null;
+    for (let i = 0; i < mapCfg.saveMapAliases.length; i++) {
+      const al = mapCfg.saveMapAliases[i];
+      if (isPlainObject(mapsObj[al])) { mapEntry = mapsObj[al]; break; }
+    }
+
+    const normalMvpKills = mapEntry
+      ? Math.max(0, Math.round(num(mapEntry.mvpKillsNormal !== undefined ? mapEntry.mvpKillsNormal : (mapEntry.normalMvpKills !== undefined ? mapEntry.normalMvpKills : mapEntry.mvpWins), 0)))
+      : 0;
+    const hasNormalMvpData = !!(mapEntry && (mapEntry.mvpKillsNormal !== undefined || mapEntry.normalMvpKills !== undefined || mapEntry.mvpWins !== undefined));
+    const trialProgress = mapEntry
+      ? Math.max(0, Math.round(num(mapEntry.trialProgress !== undefined ? mapEntry.trialProgress : mapEntry.provaProgress, 0)))
+      : 0;
+    const hasTrialData = !!(mapEntry && (mapEntry.trialProgress !== undefined || mapEntry.provaProgress !== undefined));
+
+    let vigorMinutesLeft = null;
+    if (abObj.vigorMinutesLeft !== undefined) vigorMinutesLeft = Math.max(0, Math.round(num(abObj.vigorMinutesLeft, 0)));
+    else if (abObj.vigorMin !== undefined) vigorMinutesLeft = Math.max(0, Math.round(num(abObj.vigorMin, 0)));
+    else if (save && save.abyssVigor !== undefined) vigorMinutesLeft = Math.max(0, Math.round(num(save.abyssVigor, 0)));
+
+    // Optional lightweight 18 Abismo achievements counter (NEVER invent when absent in save)
+    let achievementsDone = null;
+    let achievementsFound = false;
+    if (Array.isArray(abObj.achievements)) {
+      achievementsDone = Math.min(ABYSS_GLOBAL_RULES.achievementsTotal, abObj.achievements.length);
+      achievementsFound = true;
+    } else if (isPlainObject(abObj.achievements)) {
+      achievementsDone = Math.min(ABYSS_GLOBAL_RULES.achievementsTotal, Object.values(abObj.achievements).filter(Boolean).length);
+      achievementsFound = true;
+    } else if (save && isPlainObject(save.achievements)) {
+      const abKeys = Object.keys(save.achievements).filter((k) => /(abyss|abismo|pesadelo|nightmare|magma_3|varmundt|rudus|verus)/i.test(k));
+      if (abKeys.length > 0) {
+        achievementsDone = Math.min(ABYSS_GLOBAL_RULES.achievementsTotal, abKeys.filter((k) => Boolean(save.achievements[k])).length);
+        achievementsFound = true;
+      }
+    } else if (save && Array.isArray(save.achievements)) {
+      const abItems = save.achievements.filter((k) => /(abyss|abismo|pesadelo|nightmare|magma_3|varmundt|rudus|verus)/i.test(String(k)));
+      if (abItems.length > 0) {
+        achievementsDone = Math.min(ABYSS_GLOBAL_RULES.achievementsTotal, abItems.length);
+        achievementsFound = true;
+      }
+    }
+
+    const activeMembers = Array.isArray(teamMembers) ? teamMembers.filter(Boolean) : [];
+    const reqIssuesPt = [];
+    const reqIssuesEn = [];
+    if (difficulty === 'pesadelo' || difficulty === 'abismo') {
+      if (heroes175Count < ABYSS_GLOBAL_RULES.unlockMinHeroes175) {
+        reqIssuesPt.push(`Precisa de 4 herois no nv. 175 (atual: ${heroes175Count}/4)`);
+        reqIssuesEn.push(`Requires 4 heroes at Lv. 175 (current: ${heroes175Count}/4)`);
+      }
+      if (hasNormalMvpData && normalMvpKills < ABYSS_GLOBAL_RULES.unlockMvpKillsNormal) {
+        reqIssuesPt.push(`Precisa de 30 vitorias no MVP Normal (atual: ${normalMvpKills}/30)`);
+        reqIssuesEn.push(`Requires 30 Normal MVP wins (current: ${normalMvpKills}/30)`);
+      }
+      if (thirdClassCount < ABYSS_GLOBAL_RULES.abismoRequiredHeroes) {
+        reqIssuesPt.push(`3a classe obrigatoria (atual: ${thirdClassCount}/4)`);
+        reqIssuesEn.push(`3rd class required (current: ${thirdClassCount}/4)`);
+      }
+    }
+    const unlocked = reqIssuesPt.length === 0;
+    const shortPartyPenalty = difficulty === 'abismo' && activeMembers.length > 0 && activeMembers.length < ABYSS_GLOBAL_RULES.abismoRequiredHeroes;
+
+    const hasSupportOrAb = activeMembers.some((m) => normalizeRole(m.role) === 'support' || m.isArchBishop === true || m.hasHealSkill === true);
+    const hasTank = activeMembers.some((m) => normalizeRole(m.role) === 'tank');
+    const ruleWipeFlag = specialRuleActive && (
+      (mapId === 'magma_3' && activeMembers.length > 0 && !hasSupportOrAb)
+      || (mapId === 'varmundt_1' && activeMembers.length > 0 && !hasTank)
+      || shortPartyPenalty
+    );
+    const wipeTelemetry = getCombatTelemetry('abismo').some((e) => e && e.outcome !== 'clear');
+    const anyDead = heroes.some((h) => h.alive === false);
+
+    let status = 'survives';
+    let statusLabelPt = 'Sobrevive';
+    let statusLabelEn = 'Survives';
+    if (liveVerdict === 'verifying_in_game') {
+      status = 'verifying_in_game';
+      statusLabelPt = 'Verificando no jogo';
+      statusLabelEn = 'Verifying in game';
+    } else if (liveVerdict === 'failing_paying_normal' && difficulty !== 'normal') {
+      status = 'wipe_risk';
+      statusLabelPt = 'Risco de wipe (pagando como Normal)';
+      statusLabelEn = 'Wipe risk (paying as Normal)';
+    } else if (!unlocked) {
+      status = 'locked_requirement';
+      statusLabelPt = 'Bloqueado por requisito';
+      statusLabelEn = 'Locked by requirement';
+    } else if (ruleWipeFlag || (specialRuleActive && (wipeTelemetry || anyDead))) {
+      status = 'wipe_risk';
+      statusLabelPt = 'Risco de wipe';
+      statusLabelEn = 'Wipe risk';
+    }
+
+    return {
+      mapId,
+      mapCfg,
+      difficulty,
+      specialRuleActive,
+      liveVerdict,
+      liveVerdictText,
+      unlocked,
+      heroes175Count,
+      heroes150Count,
+      thirdClassCount,
+      normalMvpKills,
+      normalMvpGoal: ABYSS_GLOBAL_RULES.unlockMvpKillsNormal,
+      hasNormalMvpData,
+      trialProgress,
+      trialGoal: mapCfg.trialGoal,
+      hasTrialData,
+      vigorMinutesLeft,
+      achievementsDone,
+      achievementsTotal: ABYSS_GLOBAL_RULES.achievementsTotal,
+      achievementsFound,
+      shortPartyPenalty,
+      ruleWipeFlag,
+      status,
+      statusLabelPt,
+      statusLabelEn,
+      reqIssuesPt,
+      reqIssuesEn,
+      recommendedHintPt: specialRuleActive
+        ? mapCfg.recPt
+        : `Em ${difficulty === 'pesadelo' ? 'Pesadelo' : 'Normal'} a regra especial "${mapCfg.specialRuleNamePt}" NAO esta ativa — foque em DPS/limpeza para ${mapCfg.trialNamePt}.`,
+      recommendedHintEn: specialRuleActive
+        ? mapCfg.recEn
+        : `In ${difficulty === 'pesadelo' ? 'Nightmare' : 'Normal'} the special rule "${mapCfg.specialRuleNameEn}" is NOT active — focus DPS/clear speed for ${mapCfg.trialNameEn}.`,
+    };
+  }
+
   function getMinRefineProtect() {
     const eff = getEffectiveBalanceConfig();
     const fallback = num(eff.protections && eff.protections.defaultMinRefineProtect, 7);
@@ -1848,6 +2219,15 @@
     executionMode: 'readonly_sim',
     lastExecutionLog: null,
     needsGameReloadHint: false,
+    updateDiagnostics: {
+      lastUpdateCheck: '',
+      localVersion: VERSION,
+      remoteVersion: '',
+      sha256Match: null,
+      binaryUpdateAvailable: false,
+      scriptUpdated: false,
+      failureReason: '',
+    },
     pendingFullTeamConfirm: false,
     pendingCalibration: null,
     toast: null,
@@ -3772,6 +4152,8 @@
       name: String(hero.name || hero.job || `Hero #${idx + 1}`),
       role,
       classId,
+      damageType: isHeroMagicOriented(hero, classId) ? 'magic' : 'physical',
+      isArchBishop: classId === 'arch_bishop',
       level: lvl,
       created: true,
       eligibleForImmediateSwap: true,
@@ -3912,6 +4294,20 @@
       const mName = mode === 'torre' ? 'Torre' : 'Abismo';
       const mNameEn = mode === 'torre' ? 'Tower' : 'Abyss';
       const wipeAfter = Math.round(num(afterEval.wipeRiskPct, 0));
+      if (mode === 'abismo') {
+        const amCfg = ABYSS_MAP_CATALOG[getAbyssMap()] || ABYSS_MAP_CATALOG.magma_3;
+        const adiff = getAbyssDifficulty();
+        const ruleTag = adiff === 'abismo'
+          ? ` (regra "${amCfg.specialRuleNamePt}" ativa)`
+          : ` (${adiff === 'pesadelo' ? 'Pesadelo' : 'Normal'}: regra "${amCfg.specialRuleNamePt}" inativa)`;
+        const ruleTagEn = adiff === 'abismo'
+          ? ` (rule "${amCfg.specialRuleNameEn}" active)`
+          : ` (${adiff === 'pesadelo' ? 'Nightmare' : 'Normal'}: rule "${amCfg.specialRuleNameEn}" inactive)`;
+        return {
+          pt: `No ${amCfg.labelPt}${ruleTag}: ${wipeAfter <= 25 ? `sobrevivencia OK (wipe ${wipeAfter}%) com foco em DPS` : `risco de wipe ${wipeAfter}% — ajuste Tank/Suporte antes de subir DPS`}. ${amCfg.recPt}`,
+          en: `In ${amCfg.labelEn}${ruleTagEn}: ${wipeAfter <= 25 ? `survival OK (wipe ${wipeAfter}%) with DPS focus` : `wipe risk ${wipeAfter}% — adjust Tank/Support before DPS`}. ${amCfg.recEn}`,
+        };
+      }
       if (tankCount >= 1 && supCount >= 1) {
         return {
           pt: `Na ${mName}, manter Tank + Suporte reduz o risco de wipe para ${wipeAfter}% enquanto os buffs elevam o dano do grupo.`,
@@ -3993,6 +4389,14 @@
       ? (wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul)
       : (tankMul * modeSupportMul * dpsMul);
 
+    // Official Abismo special rules apply ONLY when safeMode === 'abismo' && difficulty === 'abismo'
+    // (NEVER in 'normal' or 'pesadelo').
+    const abyssMapId = getAbyssMap();
+    const abyssDiff = getAbyssDifficulty();
+    const abyssSpecialActive = safeMode === 'abismo' && abyssDiff === 'abismo';
+    const abyssMapCfg = ABYSS_MAP_CATALOG[abyssMapId] || ABYSS_MAP_CATALOG.magma_3;
+    const abyssDom = safeMode === 'abismo' ? scanAbyssDomVerdict() : { verdict: 'none' };
+
     let modeBonusMul = 1.0;
     if (isWbLikeMode(safeMode)) {
       modeBonusMul = wbModeBonusMul;
@@ -4000,7 +4404,8 @@
       modeBonusMul = mCfg.clearSpeedWeight * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.12);
     } else if (safeMode === 'abismo') {
       const depthPenalty = Math.max(0.55, 1 - Math.max(0, targetCount - 1) * mCfg.depthPenaltyPerLevel);
-      modeBonusMul = mCfg.sustainedDpsWeight * depthPenalty * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.10);
+      const diffScale = abyssDiff === 'normal' ? 1.08 : (abyssDiff === 'pesadelo' ? 0.96 : 0.88);
+      modeBonusMul = mCfg.sustainedDpsWeight * depthPenalty * diffScale * (1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.10);
     } else {
       modeBonusMul = 1 + Math.min(10, Math.max(0, targetCount - 1)) * 0.15;
     }
@@ -4016,7 +4421,17 @@
       const h = list[i];
       const role = normalizeRole(h.role);
       const bonusPct = Math.min(60, Math.max(0, num(bonusMap[h.heroId], 0)));
-      const baseHeroDps = Math.max(0, num(h.burst, 0)) * (1 + bonusPct / 100);
+      let baseHeroDps = Math.max(0, num(h.burst, 0)) * (1 + bonusPct / 100);
+      if (abyssSpecialActive) {
+        const isMagic = h.damageType === 'magic';
+        if (abyssMapId === 'rudus_3') {
+          // Nevoa: swallows physical/crit hits; magic always hits
+          baseHeroDps *= isMagic ? 1.25 : 0.45;
+        } else if (abyssMapId === 'verus_3') {
+          // Couraca Arcana: shielded against magic; asks for physical damage
+          baseHeroDps *= isMagic ? 0.45 : 1.25;
+        }
+      }
 
       let effectiveWbDps = 0;
       if (role === 'dps') {
@@ -4063,9 +4478,23 @@
         : teamModeDps;
       metricLabel = `${fmtInt(teamModeDps)} DPS/s · Wipe: ${wipeRiskPct.toFixed(0)}%`;
     } else if (safeMode === 'abismo') {
-      threat = mCfg.baseDepthThreat + targetCount * mCfg.threatPerDepth;
+      const shortPartyMul = (abyssDiff === 'abismo' && list.length > 0 && list.length < PARTY_SIZE) ? 1.35 : 1.0;
+      const diffThreatMul = abyssDiff === 'normal' ? 0.55 : (abyssDiff === 'pesadelo' ? 0.85 : 1.0);
+      threat = (mCfg.baseDepthThreat + targetCount * mCfg.threatPerDepth) * diffThreatMul * shortPartyMul;
       const mitMargin = (sumSurv * (hasTank ? 1.30 : 0.85) * (hasSupport ? 1.25 : 0.88)) / Math.max(1, threat);
       wipeRiskPct = Math.max(0, Math.min(99, (1.45 - mitMargin) * 68));
+      if (abyssSpecialActive) {
+        const hasAbOrHeal = list.some((m) => normalizeRole(m.role) === 'support' || m.isArchBishop === true || m.hasHealSkill === true);
+        if (abyssMapId === 'magma_3' && !hasAbOrHeal) {
+          wipeRiskPct = Math.max(wipeRiskPct, 45);
+        }
+        if (abyssMapId === 'varmundt_1' && !hasTank) {
+          wipeRiskPct = Math.max(wipeRiskPct, 45);
+        }
+      }
+      if (abyssDom.verdict === 'failing_paying_normal' && abyssDiff !== 'normal') {
+        wipeRiskPct = Math.max(wipeRiskPct, 65);
+      }
       score = objMode === 'survival_adaptive'
         ? (mitMargin * 280 * mCfg.mitigationWeight) + teamModeDps - (wipeRiskPct * 9 * mCfg.wipePenaltyWeight)
         : teamModeDps;
@@ -4116,6 +4545,10 @@
         wbSynergyMul: wbSupportStack * wbUniqueSupMul * wbFunnelMul * buffPotMul,
         wbModeBonusMul,
         targetCount,
+        abyssMapId: safeMode === 'abismo' ? abyssMapId : null,
+        abyssDifficulty: safeMode === 'abismo' ? abyssDiff : null,
+        abyssSpecialActive,
+        abyssRuleTag: abyssSpecialActive ? abyssMapCfg.specialRuleNamePt : null,
         strategyPt: strategy.pt,
         strategyEn: strategy.en,
       },
@@ -4273,7 +4706,7 @@
     const objective = o.objective === 'survival_adaptive' ? 'survival_adaptive' : 'dps_first';
     const target = String(o.target !== undefined ? o.target : getTarget());
     const targetNum = Math.max(1, num(target, 1));
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}|${getLiveContentSig()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${mode}|${target}|${getRoleLocksHash()}|${PARTY_SIZE}|${objective}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}`;
 
     if (!o.force && quartetCache.has(cacheKey)) {
       return quartetCache.get(cacheKey);
@@ -4567,6 +5000,7 @@
       fingerprintDiff: report.diff,
       formulaProvenance: FORMULA_PROVENANCE,
       liveContentState: STATE.liveContentState,
+      updateDiagnostics: STATE.updateDiagnostics,
       combatTelemetrySummary: {
         totalEvents: getCombatTelemetry().length,
         byMode: ['wb', 'torre', 'covil', 'abismo'].reduce((acc, mk) => {
@@ -5483,6 +5917,9 @@
     });
     report.survivalPlan = survivalPlan;
     report.bossProfile = getActiveContentBossProfile(mode);
+    report.abyssState = mode === 'abismo'
+      ? safeSection('abyssState', () => evaluateAbyssState(save, proposedMembersForAbyss(report, quartetSim)), null)
+      : null;
     report.objectiveGap = safeSection('objectiveGap', () => computeObjectiveMilestoneGap(save, {
       mode,
       targetNum,
@@ -5493,10 +5930,61 @@
       invMap,
     }), null);
 
+    // Explicit Survival -> DPS-first decision state (eliminates contradictory "Ready" vs "Wipe risk" banners)
+    const wipeThresh = mode === 'torre' ? 20 : (mode === 'abismo' ? 25 : 30);
+    const afterWipe = Math.round(num(report.after ? report.after.wipeRiskPct : 0, 0));
+    const abyssFailingDom = !!(report.abyssState && report.abyssState.liveVerdict === 'failing_paying_normal' && report.abyssState.difficulty !== 'normal');
+    const abyssVerifyingDom = !!(report.abyssState && report.abyssState.liveVerdict === 'verifying_in_game');
+    const effectiveWipeCheck = (survivalPlan && survivalPlan.triggered)
+      ? Math.max(afterWipe, num(survivalPlan.wipeRiskBefore, afterWipe))
+      : (abyssFailingDom ? Math.max(afterWipe, 65) : afterWipe);
+    const survives = !abyssFailingDom && !(survivalPlan && survivalPlan.triggered) && effectiveWipeCheck <= wipeThresh;
+    report.survivalDecision = abyssVerifyingDom
+      ? {
+          phase: 'verifying',
+          survives,
+          wipeRiskPct: afterWipe,
+          thresholdPct: wipeThresh,
+          labelPt: 'Verificando a sua party no jogo…',
+          labelEn: 'Verifying your party in game…',
+        }
+      : (survives
+        ? {
+            phase: 'dps_first',
+            survives: true,
+            wipeRiskPct: afterWipe,
+            thresholdPct: wipeThresh,
+            labelPt: `Sobrevivencia OK (wipe ${afterWipe}%) → foco em DPS`,
+            labelEn: `Survival OK (wipe ${afterWipe}%) → DPS focus`,
+          }
+        : {
+            phase: 'survival_first',
+            survives: false,
+            wipeRiskPct: effectiveWipeCheck,
+            thresholdPct: wipeThresh,
+            labelPt: abyssFailingDom
+              ? `A party ainda nao aguenta — pagando como Normal (wipe ${effectiveWipeCheck}%)`
+              : `Risco de wipe (${effectiveWipeCheck}%) → priorizando Sobrevivencia`,
+            labelEn: abyssFailingDom
+              ? `Party cannot hold yet — paying as Normal (wipe ${effectiveWipeCheck}%)`
+              : `Wipe risk (${effectiveWipeCheck}%) → prioritizing Survival`,
+          });
+    if (!survives && report.objectiveGap) {
+      report.objectiveGap.ready = false;
+    }
+
     if (!o.skipStateAssign) {
       STATE.lastSimulation = report;
     }
     return report;
+  }
+
+  function proposedMembersForAbyss(report, quartetSim) {
+    if (quartetSim && Array.isArray(quartetSim.top) && quartetSim.top[0] && Array.isArray(quartetSim.top[0].members)) {
+      return quartetSim.top[0].members;
+    }
+    if (quartetSim && Array.isArray(quartetSim.currentParty)) return quartetSim.currentParty;
+    return (report && Array.isArray(report.proposedTeamSlots)) ? report.proposedTeamSlots.filter((s) => s.created) : [];
   }
 
   // ---------------------- Objective "O que falta para passar" Milestone Gap
@@ -5775,7 +6263,9 @@
     const effectiveWipeBefore = hasLoggedFailure
       ? Math.max(wipeRiskBefore, Math.min(92, 42 + failures.length * 10))
       : wipeRiskBefore;
-    const triggered = hasLoggedFailure || (mode === 'abismo' && wipeRiskBefore > 25) || (mode === 'torre' && wipeRiskBefore > 20);
+    const abyssStateNow = mode === 'abismo' ? evaluateAbyssState(save, dpsMembers) : null;
+    const abyssTriggered = !!(abyssStateNow && (abyssStateNow.ruleWipeFlag || (abyssStateNow.liveVerdict === 'failing_paying_normal' && abyssStateNow.difficulty !== 'normal')));
+    const triggered = hasLoggedFailure || abyssTriggered || (mode === 'abismo' && wipeRiskBefore > 25) || (mode === 'torre' && wipeRiskBefore > 20);
     const safetyTargetPct = hasLoggedFailure ? Math.min(15, defaultThreshold) : defaultThreshold;
 
     const emptyResult = {
@@ -6125,7 +6615,7 @@
     if (!save) return { cacheKey: '', computedAt: new Date().toISOString(), rows: [] };
     const o = opts || {};
     const target = String(o.target !== undefined ? o.target : getTarget());
-    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}|${getLiveContentSig()}`;
+    const cacheKey = `${getProfileId()}|${STATE.saveSeq}|${STATE.worldEpoch}|${target}|${getRoleLocksHash()}|${getCombatTelemetrySig()}|${getLiveContentSig()}|${getAbyssMap()}|${getAbyssDifficulty()}`;
     if (!o.force && contentMatrixCache.has(cacheKey)) {
       return contentMatrixCache.get(cacheKey);
     }
@@ -6679,7 +7169,9 @@
 }
 #${ROOT_ID} .rio-body { padding: 10px 12px; overflow-y: auto; flex: 1 1 auto; }
 #${ROOT_ID} .rio-card {
-  background: var(--rio-surface); border: 1px solid var(--rio-border);
+  background: linear-gradient(180deg, rgba(29, 39, 72, 0.96), rgba(20, 28, 54, 0.96));
+  border: 1px solid rgba(154, 134, 86, 0.42);
+  box-shadow: inset 0 1px 0 rgba(246, 216, 132, 0.10), 0 2px 6px rgba(0, 0, 0, 0.25);
   border-radius: 8px; padding: 9px 10px; margin-bottom: 8px;
 }
 #${ROOT_ID} .rio-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
@@ -6697,6 +7189,16 @@
 #${ROOT_ID} .rio-badge.ok { background: rgba(60, 208, 112, 0.18); color: #8af0ab; border: 1px solid rgba(60, 208, 112, 0.45); }
 #${ROOT_ID} .rio-badge.warn { background: rgba(240, 168, 60, 0.2); color: #ffd486; border: 1px solid rgba(240, 168, 60, 0.5); }
 #${ROOT_ID} .rio-badge.err { background: rgba(232, 93, 104, 0.2); color: #ffb3ba; border: 1px solid rgba(232, 93, 104, 0.5); }
+#${ROOT_ID} .rio-badge.role-dps { background: rgba(224, 78, 86, 0.22); color: #ffbbc0; border: 1px solid rgba(232, 93, 104, 0.6); }
+#${ROOT_ID} .rio-badge.role-tank { background: rgba(70, 140, 232, 0.22); color: #b5d6ff; border: 1px solid rgba(98, 164, 245, 0.6); }
+#${ROOT_ID} .rio-badge.role-support { background: rgba(58, 196, 132, 0.22); color: #9df5ca; border: 1px solid rgba(66, 208, 138, 0.6); }
+#${ROOT_ID} .rio-surv-strip {
+  border-radius: 6px; padding: 4px 8px; margin-bottom: 6px; font-size: 10.5px; font-weight: 700;
+  border: 1px solid rgba(60, 208, 112, 0.5); background: rgba(24, 62, 46, 0.45); color: #9df5ca;
+}
+#${ROOT_ID} .rio-surv-strip.risk {
+  border-color: rgba(240, 168, 60, 0.72); background: rgba(68, 42, 18, 0.52); color: #ffe09a;
+}
 #${ROOT_ID} .rio-input, #${ROOT_ID} .rio-select {
   background: #0d1224; color: var(--rio-text); border: 1px solid var(--rio-border);
   border-radius: 6px; padding: 4px 6px; font-size: 11px;
@@ -6980,13 +7482,13 @@
 
     const live = STATE.liveContentState || readLiveContentState(STATE.save);
     const modeLabels = {
-      wb: L('WB / Boss', 'WB / Boss'),
-      wb_freya: L('WB: Freya', 'WB: Freya'),
-      wb_morroc: L('WB: Morroc', 'WB: Morroc'),
-      guild_boss: L('Boss do Cla', 'Guild Boss'),
-      torre: L('Torre', 'Tower'),
-      abismo: L('Abismo', 'Abyss'),
-      covil: L('Covil', 'Lair'),
+      wb: L('⚔️ WB / Boss', '⚔️ WB / Boss'),
+      wb_freya: L('⚔️ WB: Freya', '⚔️ WB: Freya'),
+      wb_morroc: L('🔥 WB: Morroc', '🔥 WB: Morroc'),
+      guild_boss: L('👑 Boss do Cla', '👑 Guild Boss'),
+      torre: L('🗼 Torre', '🗼 Tower'),
+      abismo: L('🌀 Abismo', '🌀 Abyss'),
+      covil: L('💰 Covil', '💰 Lair'),
     };
     const modePillsHtml = CONTENT_MODE_ORDER.map((mKey) => {
       const todayBadge = live.activeWorldBoss === mKey ? ` ★` : '';
@@ -7000,6 +7502,10 @@
       ? (getLang() === 'en' ? sim.whyReason.en : sim.whyReason.pt)
       : '';
 
+    const roleBadgeCls = (r) => {
+      const nr = normalizeRole(r);
+      return nr === 'tank' ? 'role-tank' : (nr === 'support' ? 'role-support' : 'role-dps');
+    };
     const teamSlotsHtml = (sim.proposedTeamSlots || []).map((sl) => {
       let roleNote = `${fmtInt(sl.dpsEst)} DPS/s`;
       if (!sl.created) {
@@ -7019,7 +7525,7 @@
       <div class="rio-team-slot ${sl.created ? '' : 'uncreated'}" ${sl.created ? `data-act="inspect-hero" data-hero-id="${esc(sl.heroId)}" style="cursor:pointer;${isSelected ? 'border-color:var(--rio-gold-hi);box-shadow:0 0 0 1px var(--rio-gold);' : ''}"` : ''}>
         <div class="rio-row">
           <strong style="font-size:10.5px;">#${sl.slotNum} ${esc(sl.name)}</strong>
-          <span class="rio-badge">${esc(humanRoleLabel(sl.role))}${sl.roleLocked ? ' 🔒' : ''}</span>
+          <span class="rio-badge ${roleBadgeCls(sl.role)}">${esc(humanRoleLabel(sl.role))}${sl.roleLocked ? ' 🔒' : ''}</span>
         </div>
         <div class="rio-sub" style="margin-top:2px;">${roleNote}${archTag}</div>
         ${sl.created ? `<div class="rio-sub" style="font-size:9.5px;color:var(--rio-gold-hi);margin-top:1px;">${isSelected ? L('Ocultar build ▴', 'Hide build ▴') : L('Ver build completa ▾', 'View full build ▾')}</div>` : ''}
@@ -7117,8 +7623,8 @@
     );
     const targetPresetChips = [
       { val: '1', label: '1 (Boss)' },
-      { val: '3', label: '3' },
-      { val: '5', label: '5 (Farm)' },
+      { val: '3', label: '3 (Pack/Mob)' },
+      { val: '5', label: '5 (Farm/Wave)' },
     ].map((tp) =>
       `<button class="rio-btn ${String(targetNumUi) === tp.val ? 'pri' : ''}" style="padding:2px 6px;font-size:10px;" data-act="target-preset" data-val="${tp.val}" title="${esc(targetTooltip)}">${tp.label}</button>`
     ).join(' ');
@@ -7281,6 +7787,64 @@
         </div>`
       : '';
 
+    const sd = sim.survivalDecision || null;
+    const survivalDecisionHtml = sd
+      ? `<div class="rio-surv-strip ${sd.survives ? '' : 'risk'}">${esc(getLang() === 'en' ? sd.labelEn : sd.labelPt)}</div>`
+      : '';
+
+    const abyssSt = (mode === 'abismo' && sim.abyssState) ? sim.abyssState : null;
+    const abyssPanelHtml = abyssSt ? (() => {
+      const mCfg = abyssSt.mapCfg;
+      const mapBtns = ABYSS_MAP_ORDER.map((mid) => {
+        const mc = ABYSS_MAP_CATALOG[mid];
+        return `<button class="rio-mode-pill ${abyssSt.mapId === mid ? 'active' : ''}" style="padding:3px 6px;font-size:10px;" data-act="abyss-map" data-map="${mid}">${esc(getLang() === 'en' ? mc.labelEn : mc.labelPt)}</button>`;
+      }).join('');
+      const diffLabels = { normal: 'Normal', pesadelo: L('Pesadelo', 'Nightmare'), abismo: L('Abismo', 'Abyss') };
+      const diffBtns = ABYSS_DIFFICULTIES.map((df) =>
+        `<button class="rio-mode-pill ${abyssSt.difficulty === df ? 'active' : ''}" style="padding:2px 7px;font-size:10px;" data-act="abyss-diff" data-diff="${df}">${esc(diffLabels[df])}</button>`
+      ).join('');
+      const stCls = abyssSt.status === 'survives' ? 'ok' : (abyssSt.status === 'verifying_in_game' ? 'warn' : 'err');
+      const vigorText = abyssSt.vigorMinutesLeft !== null
+        ? `${abyssSt.vigorMinutesLeft} min`
+        : L('1h/dia gratis (00:00 BRT) + 2 Zeny + 1 Cupom', '1h/day free (00:00 BRT) + 2 Zeny + 1 Coupon');
+      const trialText = abyssSt.hasTrialData
+        ? `${fmtInt(abyssSt.trialProgress)} / ${fmtInt(abyssSt.trialGoal)} ${esc(getLang() === 'en' ? mCfg.trialUnitEn : mCfg.trialUnitPt)}`
+        : esc(getLang() === 'en' ? mCfg.trialDescEn : mCfg.trialDescPt);
+      const verdictBanner = abyssSt.liveVerdict !== 'none'
+        ? `<div class="rio-surv-strip ${abyssSt.liveVerdict === 'verifying_in_game' ? '' : 'risk'}" style="margin-top:4px;">${esc(abyssSt.liveVerdictText)}</div>`
+        : '';
+      const reqHtml = (abyssSt.reqIssuesPt && abyssSt.reqIssuesPt.length)
+        ? `<div class="rio-sub" style="color:#ffb3ba;margin-top:3px;">${esc((getLang() === 'en' ? abyssSt.reqIssuesEn : abyssSt.reqIssuesPt).join(' · '))}</div>`
+        : `<div class="rio-sub" style="color:#8af0ab;margin-top:3px;">${L(`Requisitos: ${abyssSt.heroes175Count}/4 nv.175 · 3a classe`, `Requirements: ${abyssSt.heroes175Count}/4 Lv.175 · 3rd class`)}${abyssSt.hasNormalMvpData ? ` · ${abyssSt.normalMvpKills}/30 MVP Normal` : ''}</div>`;
+      const achHtml = abyssSt.achievementsFound
+        ? `<span class="rio-badge ok">${L(`Conquistas: ${abyssSt.achievementsDone}/${abyssSt.achievementsTotal}`, `Achievements: ${abyssSt.achievementsDone}/${abyssSt.achievementsTotal}`)}</span>`
+        : '';
+      return `<div class="rio-card" style="background:rgba(13,18,36,0.88);border-color:rgba(212,175,55,0.45);margin-bottom:7px;padding:7px 9px;">
+        <div class="rio-row" style="margin-bottom:4px;">
+          <strong style="color:var(--rio-gold-hi);font-size:11px;">🌀 ${L('Painel Abismo & Pesadelo', 'Abyss & Nightmare Panel')}</strong>
+          <div style="display:flex;gap:4px;align-items:center;">${achHtml}<span class="rio-badge ${stCls}">${esc(getLang() === 'en' ? abyssSt.statusLabelEn : abyssSt.statusLabelPt)}</span></div>
+        </div>
+        <div class="rio-mode-pills" style="margin-bottom:4px;">${mapBtns}</div>
+        <div class="rio-mode-pills" style="margin-bottom:4px;">${diffBtns}</div>
+        ${verdictBanner}
+        <div class="rio-sub" style="margin-top:3px;color:var(--rio-text);">
+          <strong>MVP:</strong> ${esc(getLang() === 'en' ? mCfg.mvpEn : mCfg.mvpPt)} ·
+          <strong>${L('Regra (so Abismo):', 'Rule (Abyss only):')}</strong>
+          ${abyssSt.specialRuleActive
+            ? `<span style="color:#ffd486;">${esc(getLang() === 'en' ? mCfg.specialRuleNameEn : mCfg.specialRuleNamePt)}</span> — ${esc(getLang() === 'en' ? mCfg.specialRuleEn : mCfg.specialRulePt)}`
+            : `<span style="color:var(--rio-muted);">${L(`Inativa em ${diffLabels[abyssSt.difficulty]}`, `Inactive in ${diffLabels[abyssSt.difficulty]}`)}</span>`}
+        </div>
+        <div class="rio-sub" style="margin-top:2px;">
+          <strong>${esc(getLang() === 'en' ? mCfg.trialNameEn : mCfg.trialNamePt)}:</strong> ${trialText}
+        </div>
+        <div class="rio-sub" style="margin-top:2px;">
+          <strong>${L('Vigor:', 'Vigor:')}</strong> ${esc(vigorText)} · ${L('Revive 30s (50% HP) · Luta ao vivo', 'Revive 30s (50% HP) · Live combat')}
+        </div>
+        ${reqHtml}
+        <div class="rio-sub" style="color:var(--rio-gold-hi);margin-top:3px;"><strong>${L('Dica DPS-first:', 'DPS-first tip:')}</strong> ${esc(getLang() === 'en' ? abyssSt.recommendedHintEn : abyssSt.recommendedHintPt)}</div>
+      </div>`;
+    })() : '';
+
     return `
       ${renderExecutionToggleBar()}
       <div class="rio-hero-card">
@@ -7289,6 +7853,8 @@
           <button class="rio-btn" style="padding:2px 7px;font-size:10px;" data-act="refresh">${L('Atualizar', 'Refresh')}</button>
         </div>
         <div class="rio-mode-pills">${modePillsHtml}</div>
+        ${abyssPanelHtml}
+        ${survivalDecisionHtml}
         ${objectiveGapHtml}
         <div class="rio-row" style="margin-bottom:6px;">
           <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" title="${esc(targetTooltip)}">
@@ -7647,6 +8213,14 @@
         </div>
       </div>
       <div class="rio-card">
+        <strong>${L('Auto-Update (GitHub Releases)', 'Auto-Update (GitHub Releases)')}</strong>
+        <div class="rio-mono" style="margin-top:4px;">
+          lastUpdateCheck: ${esc((STATE.updateDiagnostics && STATE.updateDiagnostics.lastUpdateCheck) || '(pendente)')}<br/>
+          local -> remote: v${esc((STATE.updateDiagnostics && STATE.updateDiagnostics.localVersion) || VERSION)} -> ${esc((STATE.updateDiagnostics && STATE.updateDiagnostics.remoteVersion) ? ('v' + STATE.updateDiagnostics.remoteVersion) : '-')}<br/>
+          sha256Match: ${esc(STATE.updateDiagnostics && STATE.updateDiagnostics.sha256Match !== null ? String(STATE.updateDiagnostics.sha256Match) : '-')}${STATE.updateDiagnostics && STATE.updateDiagnostics.failureReason ? `<br/>failure: ${esc(STATE.updateDiagnostics.failureReason)}` : ''}
+        </div>
+      </div>
+      <div class="rio-card">
         <strong>${L('Historico de acoes', 'Action history')} (${ACTION_HISTORY_RING.size()}/${ACTION_HISTORY_RING.capacity()})</strong>
         <div class="rio-list">${history.length ? history.map((h) => `<div class="rio-mono">[${esc(h.status)}] ${esc(h.detail)}</div>`).join('') : `<div class="rio-sub">-</div>`}</div>
       </div>
@@ -7790,6 +8364,10 @@
           scheduleRender();
         } else if (act === 'mode-pill') {
           setMode(String(t.getAttribute('data-mode') || 'covil'));
+        } else if (act === 'abyss-map') {
+          setAbyssMap(String(t.getAttribute('data-map') || 'magma_3'));
+        } else if (act === 'abyss-diff') {
+          setAbyssDifficulty(String(t.getAttribute('data-diff') || 'abismo'));
         } else if (act === 'target-preset') {
           setTarget(String(t.getAttribute('data-val') || '1'));
         } else if (act === 'queue-full-team') {
@@ -7892,6 +8470,9 @@
       scheduleRender();
     } else if (data.type === 'script_update_ready') {
       showToast(L(`Hot-reload pronto (${String(data.version || 'nova')}).`, `Hot-reload ready (${String(data.version || 'new')}).`), 'warn');
+    } else if (data.type === 'update_diag_sync' && data.diag && typeof data.diag === 'object') {
+      STATE.updateDiagnostics = Object.assign({}, STATE.updateDiagnostics, data.diag);
+      scheduleRender();
     } else if (data.type === 'hot_reload_applied') {
       showToast(L(`Hot-reload aplicado: v${String(data.version || VERSION)}`, `Hot-reload applied: v${String(data.version || VERSION)}`), 'ok');
     }
@@ -8125,6 +8706,16 @@
       BALANCE_CONFIG,
       CONTENT_MODE_ORDER,
       BOSS_PROFILES,
+      ABYSS_DIFFICULTIES,
+      ABYSS_MAP_ORDER,
+      ABYSS_GLOBAL_RULES,
+      ABYSS_MAP_CATALOG,
+      getAbyssMap,
+      setAbyssMap,
+      getAbyssDifficulty,
+      setAbyssDifficulty,
+      isHeroMagicOriented,
+      evaluateAbyssState,
       FORMULA_PROVENANCE,
       CANONICAL_EQUIP_SLOTS,
       RAGNAIDLE_CLASSES,
@@ -8133,6 +8724,7 @@
       fetchPublicDailyRotationAsync,
       computeObjectiveMilestoneGap,
       getLiveContentState: () => STATE.liveContentState,
+      getUpdateDiagnostics: () => Object.assign({}, STATE.updateDiagnostics),
       getProfileConfig: () => deepMerge({}, PROFILE_CONFIG),
       getEffectiveBalanceConfig,
       getCalibrationFactor,

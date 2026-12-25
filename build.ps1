@@ -126,6 +126,7 @@ if ($Sources.Count -eq 0) {
     throw "Nenhum arquivo .cs encontrado em: $SrcDir"
 }
 
+$IconPath = Join-Path $Root 'assets\ragnaidle.ico'
 $SrcHashItems = @(Get-ChildItem -LiteralPath $SrcDir -Filter '*.cs' |
     Where-Object { $_.Name -ne 'GeneratedVersion.cs' } |
     Sort-Object Name |
@@ -133,6 +134,10 @@ $SrcHashItems = @(Get-ChildItem -LiteralPath $SrcDir -Filter '*.cs' |
         $fh = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$($_.Name):$fh"
     })
+if (Test-Path -LiteralPath $IconPath) {
+    $icoHash = (Get-FileHash -LiteralPath $IconPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $SrcHashItems += "assets/ragnaidle.ico:$icoHash"
+}
 $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
 try {
     $hashBytes = $sha256Alg.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($SrcHashItems -join "`n")))
@@ -190,6 +195,10 @@ if ($NeedCompileExe) {
         '/utf8output',
         "/out:$OutExe"
     )
+    if (Test-Path -LiteralPath $IconPath) {
+        $CscArgs += "/win32icon:$IconPath"
+        Write-Host "    Icone embutido: $IconPath"
+    }
     foreach ($r in $Refs) {
         $CscArgs += "/reference:$r"
     }

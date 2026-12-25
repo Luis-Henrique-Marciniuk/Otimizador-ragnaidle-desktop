@@ -521,6 +521,21 @@ namespace RagnaIdleDesktop
             PostHostMessage(envelope);
         }
 
+        public void PushUpdateDiagnostics(UpdateDiagnostics diag)
+        {
+            if (diag == null) return;
+            Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
+            payload["lastUpdateCheck"] = diag.LastUpdateCheck ?? string.Empty;
+            payload["localVersion"] = diag.LocalVersion ?? Updater.AppVersion;
+            payload["remoteVersion"] = diag.RemoteVersion ?? string.Empty;
+            payload["sha256Match"] = diag.Sha256Match;
+            payload["binaryUpdateAvailable"] = diag.BinaryUpdateAvailable;
+            payload["scriptUpdated"] = diag.ScriptUpdated;
+            payload["failureReason"] = diag.FailureReason ?? string.Empty;
+            string envelope = "{\"source\":\"rio_host\",\"type\":\"update_diag_sync\",\"diag\":" + _json.Serialize(payload) + "}";
+            PostHostMessage(envelope);
+        }
+
         private void PostHostMessage(string envelope)
         {
             if (IsDisposed || _webView == null || _webView.CoreWebView2 == null)
@@ -920,6 +935,7 @@ namespace RagnaIdleDesktop
                 else if (string.Equals(type, "profile_config_pull", StringComparison.OrdinalIgnoreCase))
                 {
                     PushProfileConfigJson(ProfileConfigStore.LoadConfigJson(_profileName));
+                    PushUpdateDiagnostics(Updater.LastDiagnostics);
                 }
                 else if (string.Equals(type, "profile_config_patch", StringComparison.OrdinalIgnoreCase))
                 {

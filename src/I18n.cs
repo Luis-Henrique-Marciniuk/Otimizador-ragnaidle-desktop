@@ -73,6 +73,8 @@ namespace RagnaIdleDesktop
             d["btn.reload"] = "Recarregar";
             d["tip.reload"] = "Recarrega a pagina do jogo e o optimizer.user.js nesta aba";
             d["btn.update"] = "Atualizar";
+            d["btn.checkUpd"] = "Verificar atualizacao";
+            d["tip.checkUpd"] = "Verifica agora se ha nova versao no GitHub Releases.";
             d["tip.update"] = "Procura nova versao SemVer oficial no GitHub Releases";
             d["btn.revalidate"] = "Revalidar SHA-256";
             d["btn.autoupdate.on"] = "Auto-Update: ON";
@@ -153,7 +155,7 @@ namespace RagnaIdleDesktop
             d["upd.banner.ready"] = "Novo optimizer.user.js ({0}) pronto para hot-reload (sessao do jogo preservada).";
             d["upd.banner.deferred"] = "Hot-reload ({0}) adiado — aplicando em {1} min.";
             d["upd.banner.waitingQueue"] = "Aguardando fim da Fila de Aprovacao para hot-reload ({0})...";
-            d["upd.banner.exeReady"] = "Nova versao do aplicativo ({0}) disponivel.";
+            d["upd.banner.exeReady"] = "Nova versao disponivel: {0} -> {1}.";
             d["upd.btn.reloadNow"] = "Hot-Reload agora";
             d["upd.btn.defer"] = "Adiar (5 min)";
             d["upd.btn.updateExe"] = "Atualizar .exe";
@@ -183,6 +185,8 @@ namespace RagnaIdleDesktop
             d["btn.reload"] = "Reload";
             d["tip.reload"] = "Reloads the game page and optimizer.user.js in this tab";
             d["btn.update"] = "Update";
+            d["btn.checkUpd"] = "Check update";
+            d["tip.checkUpd"] = "Check now for a new release on GitHub Releases.";
             d["tip.update"] = "Check for a newer official SemVer release on GitHub Releases";
             d["btn.revalidate"] = "Revalidate SHA-256";
             d["btn.autoupdate.on"] = "Auto-Update: ON";
@@ -263,7 +267,7 @@ namespace RagnaIdleDesktop
             d["upd.banner.ready"] = "New optimizer.user.js ({0}) ready to hot-reload (game session preserved).";
             d["upd.banner.deferred"] = "Hot-reload ({0}) deferred — applying in {1} min.";
             d["upd.banner.waitingQueue"] = "Waiting for Approval Queue to finish before hot-reload ({0})...";
-            d["upd.banner.exeReady"] = "New desktop app version ({0}) available.";
+            d["upd.banner.exeReady"] = "New version available: {0} -> {1}.";
             d["upd.btn.reloadNow"] = "Hot-Reload now";
             d["upd.btn.defer"] = "Defer (5 min)";
             d["upd.btn.updateExe"] = "Update .exe";

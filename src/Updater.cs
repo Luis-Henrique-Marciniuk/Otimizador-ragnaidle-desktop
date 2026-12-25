@@ -33,9 +33,66 @@ namespace RagnaIdleDesktop
         public string RemoteExeUrl { get; set; }
     }
 
+    public sealed class UpdateDiagnostics
+    {
+        public string LastUpdateCheck { get; set; }
+        public string LocalVersion { get; set; }
+        public string RemoteVersion { get; set; }
+        public bool Sha256Match { get; set; }
+        public bool BinaryUpdateAvailable { get; set; }
+        public bool ScriptUpdated { get; set; }
+        public string FailureReason { get; set; }
+    }
+
     public static class Updater
     {
         public const string AppVersion = GeneratedVersion.AppVersion;
+        private const int StartupManifestTimeoutMs = 8000;
+        private static UpdateDiagnostics _lastDiagnostics = new UpdateDiagnostics
+        {
+            LastUpdateCheck = string.Empty,
+            LocalVersion = AppVersion,
+            RemoteVersion = string.Empty,
+            Sha256Match = false,
+            BinaryUpdateAvailable = false,
+            ScriptUpdated = false,
+            FailureReason = string.Empty
+        };
+
+        public static UpdateDiagnostics LastDiagnostics
+        {
+            get { return _lastDiagnostics; }
+        }
+
+        private static void RecordDiagnostics(string localVer, string remoteVer, bool shaMatch, bool binaryAvail, bool scriptUpdated, string failureReason)
+        {
+            _lastDiagnostics = new UpdateDiagnostics
+            {
+                LastUpdateCheck = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                LocalVersion = localVer ?? AppVersion,
+                RemoteVersion = remoteVer ?? string.Empty,
+                Sha256Match = shaMatch,
+                BinaryUpdateAvailable = binaryAvail,
+                ScriptUpdated = scriptUpdated,
+                FailureReason = failureReason ?? string.Empty
+            };
+        }
+
+        public static void CleanupOldBinaryBackup(string appDir)
+        {
+            if (string.IsNullOrEmpty(appDir) || !Directory.Exists(appDir)) return;
+            try
+            {
+                string[] olds = Directory.GetFiles(appDir, ExeFileName + "*.old");
+                for (int i = 0; i < olds.Length; i++)
+                {
+                    TryDeleteFile(olds[i]);
+                }
+            }
+            catch
+            {
+            }
+        }
         private const string DefaultUpdateRepo = "Luis-Henrique-Marciniuk/Otimizador-ragnaidle-desktop";
         private const string ScriptFileName = "optimizer.user.js";
         private const string ExeFileName = "RagnaIdleOptimizer.exe";
@@ -71,8 +128,9 @@ namespace RagnaIdleDesktop
             return client;
         }
 
-        private static async Task<string> GetStringNoCacheAsync(string url)
+        private static async Task<string> GetStringNoCacheAsync(string url, int timeoutMs)
         {
+            using (CancellationTokenSource cts = new CancellationTokenSource(timeoutMs > 0 ? timeoutMs : 30000))
             using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, url))
             {
                 req.Headers.CacheControl = new CacheControlHeaderValue
@@ -82,12 +140,17 @@ namespace RagnaIdleDesktop
                     MustRevalidate = true
                 };
                 req.Headers.Pragma.ParseAdd("no-cache");
-                using (HttpResponseMessage resp = await Http.SendAsync(req).ConfigureAwait(false))
+                using (HttpResponseMessage resp = await Http.SendAsync(req, cts.Token).ConfigureAwait(false))
                 {
                     resp.EnsureSuccessStatusCode();
                     return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 }
             }
+        }
+
+        private static Task<string> GetStringNoCacheAsync(string url)
+        {
+            return GetStringNoCacheAsync(url, StartupManifestTimeoutMs);
         }
 
         private static async Task<byte[]> GetBytesNoCacheAsync(string url)
@@ -271,6 +334,7 @@ namespace RagnaIdleDesktop
             ManifestFetchResult fetch = await FetchAndValidateManifestAsync(appDir).ConfigureAwait(false);
             if (fetch.Error != null)
             {
+                RecordDiagnostics(AppVersion, string.Empty, false, false, false, fetch.Error.Message);
                 return fetch.Error;
             }
 
@@ -336,6 +400,8 @@ namespace RagnaIdleDesktop
                     fetch.LocalSha256);
             }
 
+            RecordDiagnostics(effectiveLocalVersion, fetch.RemoteVersion, !shaDiffers, binaryAvailable, false, string.Empty);
+
             return new UpdateResult
             {
                 Success = true,
@@ -371,6 +437,7 @@ namespace RagnaIdleDesktop
             ManifestFetchResult fetch = await FetchAndValidateManifestAsync(appDir).ConfigureAwait(false);
             if (fetch.Error != null)
             {
+                RecordDiagnostics(AppVersion, string.Empty, false, false, false, fetch.Error.Message);
                 return fetch.Error;
             }
 
@@ -393,6 +460,7 @@ namespace RagnaIdleDesktop
             if (!string.IsNullOrEmpty(localSha) &&
                 string.Equals(localSha, remoteSha, StringComparison.OrdinalIgnoreCase))
             {
+                RecordDiagnostics(effectiveLocalVersion, remoteVersion, true, binaryAvailable, false, string.Empty);
                 return new UpdateResult
                 {
                     Success = true,
@@ -471,6 +539,7 @@ namespace RagnaIdleDesktop
                 if (!string.Equals(downloadedSha, remoteSha, StringComparison.OrdinalIgnoreCase))
                 {
                     TryDeleteFile(tempPath);
+                    RecordDiagnostics(localVersion, remoteVersion, false, binaryAvailable, false, "sha256_mismatch");
                     return new UpdateResult
                     {
                         Success = false,
@@ -530,6 +599,8 @@ namespace RagnaIdleDesktop
                 {
                     TryDeleteFile(backupPath);
                 }
+
+                RecordDiagnostics(ExtractLocalScriptVersion(localPath), remoteVersion, true, binaryAvailable, true, string.Empty);
 
                 return new UpdateResult
                 {
