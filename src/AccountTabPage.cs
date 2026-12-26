@@ -18,6 +18,7 @@ namespace RagnaIdleDesktop
     {
         private const string GameUrl = "https://www.ragnaidle.com.br/play";
         private const string GameOrigin = "https://www.ragnaidle.com.br";
+        private const string GameOriginBare = "https://ragnaidle.com.br";
         private const string ScriptFileName = "optimizer.user.js";
 
         private static readonly Color ColBarBg = Color.FromArgb(44, 34, 20);
@@ -43,6 +44,7 @@ namespace RagnaIdleDesktop
         private Mutex _secondaryMutex;
         private bool _ownsSecondaryMutex;
         private bool _licenseCheckBusy;
+        private bool _recheckLicensePending;
         private string _appDir;
         private string _probeScriptId;
         private string _registeredScriptId;
@@ -117,6 +119,7 @@ namespace RagnaIdleDesktop
             _copyIdBtn = new Button();
             _copyIdBtn.AutoSize = true;
             _copyIdBtn.Height = 26;
+            _copyIdBtn.Padding = new Padding(8, 0, 8, 0);
             _copyIdBtn.FlatStyle = FlatStyle.Flat;
             _copyIdBtn.FlatAppearance.BorderColor = ColBarBorder;
             _copyIdBtn.BackColor = ColBtnGold;
@@ -129,6 +132,7 @@ namespace RagnaIdleDesktop
             _revalidateBtn = new Button();
             _revalidateBtn.AutoSize = true;
             _revalidateBtn.Height = 26;
+            _revalidateBtn.Padding = new Padding(8, 0, 8, 0);
             _revalidateBtn.FlatStyle = FlatStyle.Flat;
             _revalidateBtn.FlatAppearance.BorderColor = Color.FromArgb(88, 104, 148);
             _revalidateBtn.BackColor = ColBtnDark;
@@ -314,6 +318,7 @@ namespace RagnaIdleDesktop
 
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
+                _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
 
                 await RegisterIdentityProbeAsync();
                 _webView.CoreWebView2.Navigate(GameUrl);
@@ -342,16 +347,154 @@ namespace RagnaIdleDesktop
             UpdateLicenseBannerUi();
         }
 
+        private static bool IsAllowedGameOrigin(string urlOrOrigin)
+        {
+            if (string.IsNullOrEmpty(urlOrOrigin))
+            {
+                return false;
+            }
+            return urlOrOrigin.StartsWith(GameOrigin, StringComparison.OrdinalIgnoreCase)
+                || urlOrOrigin.StartsWith(GameOriginBare, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ComputeSha256Hex(string input)
+        {
+            if (string.IsNullOrEmpty(input))
+            {
+                return string.Empty;
+            }
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(input);
+                byte[] hash = sha.ComputeHash(bytes);
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    sb.Append(hash[i].ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
+
+        private static string MaskHash(string hash)
+        {
+            if (string.IsNullOrEmpty(hash) || hash.Length < 10)
+            {
+                return hash ?? string.Empty;
+            }
+            return hash.Substring(0, 4) + "..." + hash.Substring(hash.Length - 4);
+        }
+
+        private async void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (IsDisposed || e == null || !e.IsSuccess || _webView == null || _webView.CoreWebView2 == null)
+            {
+                return;
+            }
+            try
+            {
+                string src = _webView.CoreWebView2.Source ?? string.Empty;
+                if (!IsAllowedGameOrigin(src))
+                {
+                    return;
+                }
+                if (string.IsNullOrEmpty(_currentSaveUuidHash))
+                {
+                    string probed = await ProbeSaveUuidHashNowAsync();
+                    if (!string.IsNullOrEmpty(probed) && !string.Equals(_currentSaveUuidHash, probed, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _currentSaveUuidHash = probed;
+                        UpdateLicenseBannerUi();
+                        await EvaluateLicenseAndSyncAsync();
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private async Task<string> ProbeSaveUuidHashNowAsync()
+        {
+            if (IsDisposed || _webView == null || _webView.CoreWebView2 == null)
+            {
+                return string.Empty;
+            }
+            try
+            {
+                string src = _webView.CoreWebView2.Source ?? string.Empty;
+                if (!IsAllowedGameOrigin(src))
+                {
+                    return string.Empty;
+                }
+
+                // Read-only probe: checks idle-ragnarok-owner first, then idle-ragnarok-save-v3::<uuid>
+                // (ignoring ::guest). NEVER reads sb-*-auth-token or any auth/cookie key.
+                string js =
+                    "(function(){try{" +
+                    "if(window.location.origin!=='" + GameOrigin + "'&&window.location.origin!=='" + GameOriginBare + "')return '';" +
+                    "var ls=window.localStorage;if(!ls)return '';" +
+                    "var P='idle-ragnarok-save-v3::';" +
+                    "var owner=(ls.getItem('idle-ragnarok-owner')||'').trim();" +
+                    "if(owner&&owner.toLowerCase()!=='guest'){if(ls.getItem(P+owner))return owner;}" +
+                    "var best='';var bestSeq=-1;var bestTick=-1;" +
+                    "for(var i=0;i<ls.length;i++){" +
+                    "var k=ls.key(i);if(!k||k.indexOf(P)!==0)continue;" +
+                    "var u=k.slice(P.length).trim();if(!u||u.toLowerCase()==='guest')continue;" +
+                    "var seq=0;var tick=0;" +
+                    "try{var r=ls.getItem(k);if(r){var p=JSON.parse(r);seq=Number(p&&p.saveSeq||0)||0;tick=Number(p&&p.lastTick||0)||0;}}catch(_){}" +
+                    "if(seq>bestSeq||(seq===bestSeq&&tick>bestTick)){bestSeq=seq;bestTick=tick;best=u;}" +
+                    "}" +
+                    "return best;" +
+                    "}catch(_){return '';}})();";
+
+                string rawResult = await _webView.CoreWebView2.ExecuteScriptAsync(js);
+                if (string.IsNullOrEmpty(rawResult) || rawResult == "null")
+                {
+                    return string.Empty;
+                }
+                string uuid = _json.Deserialize<string>(rawResult);
+                if (string.IsNullOrEmpty(uuid))
+                {
+                    return string.Empty;
+                }
+                uuid = uuid.Trim();
+                if (string.IsNullOrEmpty(uuid) || string.Equals(uuid, "guest", StringComparison.OrdinalIgnoreCase))
+                {
+                    return string.Empty;
+                }
+                return ComputeSha256Hex(uuid).ToLowerInvariant();
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
         private async Task EvaluateLicenseAndSyncAsync()
         {
-            if (IsDisposed || _licenseCheckBusy)
+            if (IsDisposed)
             {
+                return;
+            }
+            if (_licenseCheckBusy)
+            {
+                _recheckLicensePending = true;
                 return;
             }
 
             _licenseCheckBusy = true;
             try
             {
+                if (string.IsNullOrEmpty(_currentSaveUuidHash))
+                {
+                    string probed = await ProbeSaveUuidHashNowAsync();
+                    if (!string.IsNullOrEmpty(probed))
+                    {
+                        _currentSaveUuidHash = probed;
+                    }
+                }
+
                 if (!string.IsNullOrEmpty(_currentSaveUuidHash))
                 {
                     _revalidateBtn.Enabled = false;
@@ -400,6 +543,11 @@ namespace RagnaIdleDesktop
                 {
                     _revalidateBtn.Enabled = true;
                 }
+                if (!IsDisposed && _recheckLicensePending)
+                {
+                    _recheckLicensePending = false;
+                    Task _ignored = EvaluateLicenseAndSyncAsync();
+                }
             }
         }
 
@@ -412,7 +560,7 @@ namespace RagnaIdleDesktop
 
             _copyIdBtn.Text = I18n.T(_lang, "lic.copyId");
             _revalidateBtn.Text = I18n.T(_lang, "lic.revalidate");
-            _copyIdBtn.Enabled = !string.IsNullOrEmpty(_currentSaveUuidHash);
+            _copyIdBtn.Enabled = true;
 
             LicenseValidationResult res = _licenseResult;
             if (res != null && res.IsValid)
@@ -457,20 +605,118 @@ namespace RagnaIdleDesktop
             }
         }
 
-        private void OnCopyActivationIdClick(object sender, EventArgs e)
+        private async void OnCopyActivationIdClick(object sender, EventArgs e)
         {
+            if (IsDisposed)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(_currentSaveUuidHash))
+            {
+                string probed = await ProbeSaveUuidHashNowAsync();
+                if (!string.IsNullOrEmpty(probed))
+                {
+                    _currentSaveUuidHash = probed;
+                    UpdateLicenseBannerUi();
+                }
+            }
+            if (IsDisposed)
+            {
+                return;
+            }
             if (string.IsNullOrEmpty(_currentSaveUuidHash))
             {
                 RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.noSaveYet"), ToolTipIcon.Info);
+                MessageBox.Show(
+                    this,
+                    I18n.T(_lang, "lic.noSaveDialog"),
+                    I18n.T(_lang, "lic.manualCopyTitle"),
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
                 return;
             }
+
+            string idToCopy = _currentSaveUuidHash;
+            bool copied = false;
             try
             {
-                Clipboard.SetText(_currentSaveUuidHash);
-                RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.copied"), ToolTipIcon.Info);
+                Clipboard.SetDataObject(idToCopy, true, 5, 60);
+                copied = true;
             }
             catch
             {
+                copied = false;
+            }
+
+            if (!copied)
+            {
+                ShowActivationIdDialog(idToCopy);
+                return;
+            }
+
+            try
+            {
+                _copyIdBtn.Text = I18n.T(_lang, "lic.copiedBtn");
+                _licenseLabel.Text = I18n.Format(_lang, "lic.copiedBanner", MaskHash(idToCopy));
+                RaiseBalloon("RagnaIdle", I18n.T(_lang, "lic.copied"), ToolTipIcon.Info);
+                await Task.Delay(2500);
+                if (!IsDisposed)
+                {
+                    UpdateLicenseBannerUi();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ShowActivationIdDialog(string activationId)
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = I18n.T(_lang, "lic.manualCopyTitle");
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.BackColor = ColMidnight;
+                dlg.ForeColor = ColCream;
+                dlg.ClientSize = new Size(490, 128);
+
+                Label lbl = new Label();
+                lbl.Text = I18n.T(_lang, "lic.manualCopyBody");
+                lbl.Location = new Point(14, 14);
+                lbl.Size = new Size(462, 22);
+                lbl.ForeColor = ColBarText;
+                lbl.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+
+                TextBox tb = new TextBox();
+                tb.ReadOnly = true;
+                tb.Text = activationId ?? string.Empty;
+                tb.Location = new Point(14, 42);
+                tb.Size = new Size(462, 26);
+                tb.BackColor = ColBtnDark;
+                tb.ForeColor = ColCream;
+                tb.BorderStyle = BorderStyle.FixedSingle;
+                tb.Font = new Font("Consolas", 9f, FontStyle.Regular);
+
+                Button okBtn = new Button();
+                okBtn.Text = "OK";
+                okBtn.DialogResult = DialogResult.OK;
+                okBtn.Location = new Point(396, 82);
+                okBtn.Size = new Size(80, 30);
+                okBtn.FlatStyle = FlatStyle.Flat;
+                okBtn.BackColor = ColBtnGold;
+                okBtn.ForeColor = ColMidnight;
+                okBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+
+                dlg.Controls.Add(lbl);
+                dlg.Controls.Add(tb);
+                dlg.Controls.Add(okBtn);
+                dlg.AcceptButton = okBtn;
+                dlg.Shown += delegate { tb.Focus(); tb.SelectAll(); };
+                dlg.ShowDialog(this);
             }
         }
 
@@ -505,7 +751,7 @@ namespace RagnaIdleDesktop
             }
 
             string currentSource = _webView.CoreWebView2.Source ?? string.Empty;
-            if (!currentSource.StartsWith(GameOrigin, StringComparison.OrdinalIgnoreCase))
+            if (!IsAllowedGameOrigin(currentSource))
             {
                 return;
             }
@@ -750,11 +996,11 @@ namespace RagnaIdleDesktop
 
         private static string BuildIdentityProbeScript()
         {
-            StringBuilder sb = new StringBuilder(1400);
+            StringBuilder sb = new StringBuilder(1800);
             sb.AppendLine("(function () {");
             sb.AppendLine("  try {");
             sb.AppendLine("    if (window.top !== window.self) return;");
-            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "') return;");
+            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "' && window.location.origin !== '" + GameOriginBare + "') return;");
             sb.AppendLine("    if (window.__rioProbeInstalled) return;");
             sb.AppendLine("    window.__rioProbeInstalled = true;");
             sb.AppendLine("    var PREFIX = 'idle-ragnarok-save-v3::';");
@@ -765,15 +1011,18 @@ namespace RagnaIdleDesktop
             sb.AppendLine("      return s;");
             sb.AppendLine("    }");
             sb.AppendLine("    function findUuid() {");
-            sb.AppendLine("      var best = null; var bestSeq = -1;");
-            sb.AppendLine("      for (var i = 0; i < window.localStorage.length; i++) {");
-            sb.AppendLine("        var k = window.localStorage.key(i);");
+            sb.AppendLine("      var ls = window.localStorage; if (!ls) return null;");
+            sb.AppendLine("      var owner = (ls.getItem('idle-ragnarok-owner') || '').trim();");
+            sb.AppendLine("      if (owner && owner.toLowerCase() !== 'guest' && ls.getItem(PREFIX + owner)) return owner;");
+            sb.AppendLine("      var best = null; var bestSeq = -1; var bestTick = -1;");
+            sb.AppendLine("      for (var i = 0; i < ls.length; i++) {");
+            sb.AppendLine("        var k = ls.key(i);");
             sb.AppendLine("        if (!k || k.indexOf(PREFIX) !== 0) continue;");
             sb.AppendLine("        var uuid = k.slice(PREFIX.length).trim();");
             sb.AppendLine("        if (!uuid || uuid.toLowerCase() === 'guest') continue;");
-            sb.AppendLine("        var seq = 0;");
-            sb.AppendLine("        try { var r = window.localStorage.getItem(k); if (r) { var p = JSON.parse(r); seq = Number(p && p.saveSeq || 0) || 0; } } catch (_) {}");
-            sb.AppendLine("        if (seq >= bestSeq) { bestSeq = seq; best = uuid; }");
+            sb.AppendLine("        var seq = 0; var tick = 0;");
+            sb.AppendLine("        try { var r = ls.getItem(k); if (r) { var p = JSON.parse(r); seq = Number(p && p.saveSeq || 0) || 0; tick = Number(p && p.lastTick || 0) || 0; } } catch (_) {}");
+            sb.AppendLine("        if (seq > bestSeq || (seq === bestSeq && tick > bestTick)) { bestSeq = seq; bestTick = tick; best = uuid; }");
             sb.AppendLine("      }");
             sb.AppendLine("      return best;");
             sb.AppendLine("    }");
@@ -797,7 +1046,7 @@ namespace RagnaIdleDesktop
             sb.AppendLine("      } catch (_) {}");
             sb.AppendLine("    }");
             sb.AppendLine("    scan();");
-            sb.AppendLine("    setInterval(scan, 4000);");
+            sb.AppendLine("    setInterval(scan, 2000);");
             sb.AppendLine("    document.addEventListener('visibilitychange', function(){ if (document.hidden === false) scan(); });");
             sb.AppendLine("  } catch (_) {}");
             sb.AppendLine("})();");
@@ -847,7 +1096,7 @@ namespace RagnaIdleDesktop
             sb.AppendLine("(function () {");
             sb.AppendLine("  try {");
             sb.AppendLine("    if (window.top !== window.self) return;");
-            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "') return;");
+            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "' && window.location.origin !== '" + GameOriginBare + "') return;");
             sb.AppendLine("    window.__rioProfile = '" + safeProfile + "';");
             sb.AppendLine("    window.__rioLang = '" + safeLang + "';");
             sb.AppendLine("    window.__rioProfileConfig = " + safeCfgJson + ";");
@@ -888,7 +1137,7 @@ namespace RagnaIdleDesktop
             sb.AppendLine("(function () {");
             sb.AppendLine("  try {");
             sb.AppendLine("    if (window.top !== window.self) return 'skip_iframe';");
-            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "') return 'skip_origin';");
+            sb.AppendLine("    if (window.location.origin !== '" + GameOrigin + "' && window.location.origin !== '" + GameOriginBare + "') return 'skip_origin';");
             sb.AppendLine("    if (typeof window.__rioHotReloadTeardown === 'function') {");
             sb.AppendLine("      try { window.__rioHotReloadTeardown('hot_reload'); } catch (_) {}");
             sb.AppendLine("    }");
@@ -959,7 +1208,15 @@ namespace RagnaIdleDesktop
                     if (!string.Equals(_currentSaveUuidHash, hash, StringComparison.OrdinalIgnoreCase))
                     {
                         _currentSaveUuidHash = hash;
-                        await EvaluateLicenseAndSyncAsync();
+                        UpdateLicenseBannerUi();
+                        if (_licenseCheckBusy)
+                        {
+                            _recheckLicensePending = true;
+                        }
+                        else
+                        {
+                            await EvaluateLicenseAndSyncAsync();
+                        }
                     }
                     return;
                 }
@@ -1265,6 +1522,7 @@ namespace RagnaIdleDesktop
                         {
                             _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
                             _webView.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
+                            _webView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
                         }
                     }
                     catch { }

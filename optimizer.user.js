@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.6
+// @version      1.1.7
 // @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas no Builder #z, 100% PT-BR/EN e Correr atras curado.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.6';
+  const VERSION = '1.1.7';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';

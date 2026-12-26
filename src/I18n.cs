@@ -169,8 +169,13 @@ namespace RagnaIdleDesktop
             d["lic.deviceMismatch"] = "Otimizador bloqueado: licenca vinculada a outro dispositivo.";
             d["lic.revoked"] = "Otimizador bloqueado: esta licenca foi revogada.";
             d["lic.copyId"] = "Copiar ID para ativacao";
+            d["lic.copiedBtn"] = "ID copiado!";
+            d["lic.copiedBanner"] = "ID copiado ({0})! Envie este codigo para ativar e depois clique em Revalidar.";
             d["lic.copied"] = "ID copiado (saveUuidHash)!";
             d["lic.noSaveYet"] = "Save v3 ainda nao detectado.";
+            d["lic.noSaveDialog"] = "Ainda nao encontramos uma conta logada no RagnaIdle.\r\n\r\n1. Faca login na sua conta dentro do jogo (nao use visitante/guest).\r\n2. Aguarde a tela dos seus herois carregar.\r\n3. Clique novamente em 'Copiar ID para ativacao'.";
+            d["lic.manualCopyTitle"] = "ID para ativacao";
+            d["lic.manualCopyBody"] = "Copie o codigo abaixo (Ctrl+C) e envie para ativacao:";
             d["lic.revalidate"] = "Revalidar";
             d["lic.checking"] = "Validando licenca...";
             return d;
@@ -281,8 +286,13 @@ namespace RagnaIdleDesktop
             d["lic.deviceMismatch"] = "Optimizer locked: license is bound to another device.";
             d["lic.revoked"] = "Optimizer locked: this license has been revoked.";
             d["lic.copyId"] = "Copy activation ID";
+            d["lic.copiedBtn"] = "ID copied!";
+            d["lic.copiedBanner"] = "ID copied ({0})! Send this code to activate, then click Revalidate.";
             d["lic.copied"] = "Activation ID copied (saveUuidHash)!";
             d["lic.noSaveYet"] = "v3 save not detected yet.";
+            d["lic.noSaveDialog"] = "No logged-in RagnaIdle account save was detected yet.\r\n\r\n1. Sign in to your account inside the game (do not use guest mode).\r\n2. Wait for your heroes screen to finish loading.\r\n3. Click 'Copy activation ID' again.";
+            d["lic.manualCopyTitle"] = "Activation ID";
+            d["lic.manualCopyBody"] = "Copy the code below (Ctrl+C) and send it for activation:";
             d["lic.revalidate"] = "Revalidate";
             d["lic.checking"] = "Validating license...";
             return d;
