@@ -1520,7 +1520,7 @@ function runTests() {
       assert.ok(h0.o && Array.isArray(h0.o.c) && h0.o.c.includes('GN_CARTCANNON'), 'Builder o.c must populate from plural loadout.cores');
       assert.ok(h0.o && Array.isArray(h0.o.s) && h0.o.s.includes('GN_HELLPLANT'), 'Builder o.s must populate from plural loadout.supports');
       assert.ok(h0.o && Array.isArray(h0.o.p) && h0.o.p.includes('GN_CALLHOMUN'), 'Builder o.p must populate from plural loadout.passives');
-      assert.deepStrictEqual(plain(h0.l), [1, 0, 0, 0], 'Builder l must NOT contain Unix timestamp ascEm');
+      assert.strictEqual(h0.l, undefined, 'Builder l must omit default look and never contain Unix timestamp ascEm');
       assert.deepStrictEqual(plain(h0.y), { h: ['eleanor', 230] }, 'Builder y.h must resolve homunculus level 230 (never 1)');
       assert.strictEqual(h0.q, 'Deviling_Pet');
 
@@ -1588,6 +1588,8 @@ function runTests() {
             { skill_id: 'CG_MARIONETTE', name: 'Controle Marionete', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', classT: 'CLOWN', tier: 'T', scope: 'party', duration_s: 40, cooldown_s: 50, max_lv: 5, effects: [{ stat: 'str', per_lv: 6 }] },
             { skill_id: 'MI_WINDWALK_MI', name: 'Wind Walk', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', class3: 'MINSTREL', tier: 3, cooldown_s: 60, max_lv: 5, effects: [{ stat: 'flee', per_lv: 7 }, { stat: 'move_spd', per_lv: 0.037 }] },
             { skill_id: 'MI_TALENT', name: 'Talent', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', class3: 'MINSTREL', tier: 3, scope: 'party', cooldown_s: 60, max_lv: 5, effects: [{ stat: 'dex', per_lv: 6 }] },
+            { skill_id: 'AB_CLEMENTIA', name: 'Clementia', slot: 'ENGINE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, scope: 'party', cooldown_s: 60, max_lv: 5, effects: [{ stat: 'atk_pct', per_lv: 0.04 }, { stat: 'matk_pct', per_lv: 0.04 }] },
+            { skill_id: 'AB_ODINSMASTERY', name: 'Odins Mastery', slot: 'ENGINE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, scope: 'party', cooldown_s: 60, max_lv: 5, effects: [{ stat: 'atk_pct', per_lv: 0.035 }, { stat: 'matk_pct', per_lv: 0.035 }] },
           ],
         },
       }), 'utf8');
@@ -1643,6 +1645,10 @@ function runTests() {
           {
             id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175,
             stats: { str: 8, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 },
+            loadout: {
+              cores: [], supports: ['AB_CLEMENTIA', 'AB_ODINSMASTERY'], passives: [],
+              levels: { AB_CLEMENTIA: 5, AB_ODINSMASTERY: 5 },
+            },
             equip: {
               armor: { uid: 'ab_ar', aegis: 'Robe_Of_Affection_Cobica', slot: 'armor', refine: 18, awaken: 8, identified: true },
               garment: { uid: 'ab_ga', aegis: 'Ulfhedinn_Virtude', slot: 'garment', refine: 18, awaken: 10, identified: true },
@@ -1725,8 +1731,401 @@ function runTests() {
     }
   }
 
+  // 20) v1.1.8: AB heal fix, freePts-gated skill picker, Soul Reaper passives/SL_STAR, cross-party gear swaps & 4-source card pooling
+  {
+    const dir = makeTempDir('rio-cat-p20-');
+    const outFile = path.join(dir, 'norm20.json');
+    try {
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          monsters: [
+            { id: 1002, name: 'Twisted God Freyja', hp: 5000000, def: 320, mdef: 320, element: 'holy', race: 'angel', size: 'medium', isBoss: true },
+          ],
+          items: {
+            Red_Ether_Bag_Cobica: { id: 100, aegis: 'Red_Ether_Bag_Cobica', name: 'Bolsa de Eter', type: 'Weapon', loc: 'Right_Hand', atk: 350, slots: 2, rarity: 'mythic', reqLv: 150 },
+            Green_Operation_Coat_Cobica: { id: 101, aegis: 'Green_Operation_Coat_Cobica', name: 'Bata Cirurgica', type: 'Armor', loc: 'Armor', def: 150, slots: 2, rarity: 'mythic', reqLv: 150 },
+            Spare_Bag_Armor: { id: 102, aegis: 'Spare_Bag_Armor', name: 'Armadura Reserva', type: 'Armor', loc: 'Armor', def: 80, slots: 2, rarity: 'epic', reqLv: 100 },
+            Supplement_Part_Agi_Virtude: { id: 103, aegis: 'Supplement_Part_Agi_Virtude', name: 'Botas da Prudencia', type: 'Armor', loc: 'Shoes', def: 50, slots: 2, rarity: 'mythic', reqLv: 150 },
+            Tidal_Shoes_Virtude: { id: 104, aegis: 'Tidal_Shoes_Virtude', name: 'Botas da Diligencia', type: 'Armor', loc: 'Shoes', def: 40, slots: 2, rarity: 'legendary', reqLv: 130 },
+            Ati_Atihan_Hat__Virtude: { id: 105, aegis: 'Ati_Atihan_Hat__Virtude', name: 'Mascara do Animo', type: 'Armor', loc: 'Head_Low', def: 15, slots: 1, rarity: 'epic', reqLv: 100 },
+            Hyegun_Hat_Virtude: { id: 106, aegis: 'Hyegun_Hat_Virtude', name: 'Chapeu Hyegun', type: 'Armor', loc: 'Head_Low', def: 30, slots: 1, rarity: 'legendary', reqLv: 130 },
+          },
+          cards: [
+            { id: 4090, aegis: 'Orc_Load_Card', name: 'Orc Lord Card', type: 'Card', loc: 'Armor' },
+            { id: 4091, aegis: 'AngerMoonlight_Card', name: 'Anger Moonlight Card', type: 'Card', loc: 'Armor' },
+            { id: 4092, aegis: 'Eddga_Card', name: 'Eddga Card', type: 'Card', loc: 'Shoes' },
+            { id: 4093, aegis: 'Dark_Lord_Card', name: 'Dark Lord Card', type: 'Card', loc: 'Shoes' },
+            { id: 4094, aegis: 'DespairGodMorocc_Card', name: 'Despair God Morocc Card', type: 'Card', loc: 'Right_Hand' },
+            { id: 4001, aegis: 'Poring_Card', name: 'Poring Card', type: 'Card', loc: 'Armor' },
+          ],
+          skills: [
+            // Arch Bishop
+            { skill_id: 'AB_MAGNUSEXORCISMUS', name: 'Magnus Exorcismus', slot: 'CORE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, max_lv: 5, cooldown_s: 4, base_mod_pct: 340, per_level_pct: 30, hits: 3, element: 'HOLY' },
+            { skill_id: 'AB_ADORAMUS', name: 'Adoramus', slot: 'CORE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, max_lv: 5, cooldown_s: 5, base_mod_pct: 400, per_level_pct: 50, hits: 1, element: 'HOLY' },
+            { skill_id: 'HP_BASILICA', name: 'Basilica', slot: 'CORE', base_class: 'ACOLYTE', branch: 'ALL', tier: 'T', max_lv: 5, cooldown_s: 4, base_mod_pct: 250, per_level_pct: 32, hits: 2, element: 'HOLY' },
+            { skill_id: 'AC_HEAL', name: 'Heal', slot: 'CORE', base_class: 'ACOLYTE', branch: 'A', tier: 1, max_lv: 10, cooldown_s: 2, base_mod_pct: 100, per_level_pct: 10, hits: 1, element: 'HOLY' },
+            { skill_id: 'PR_SANCTUARY', name: 'Sanctuary', slot: 'CORE', base_class: 'ACOLYTE', branch: 'ALL', tier: 'T', max_lv: 5, cooldown_s: 3, base_mod_pct: 200, per_level_pct: 47, hits: 1, element: 'HOLY' },
+            { skill_id: 'AB_CLEMENTIA', name: 'Clementia', slot: 'ENGINE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, scope: 'party', max_lv: 5, cooldown_s: 62, effects: [{ stat: 'atk_pct', per_lv: 0.04 }, { stat: 'matk_pct', per_lv: 0.04 }] },
+            { skill_id: 'AB_ODINSMASTERY', name: 'Odin Power', slot: 'ENGINE', base_class: 'ACOLYTE', branch: 'ALL', class3: 'ARCH_BISHOP', tier: 3, scope: 'party', max_lv: 5, cooldown_s: 50, effects: [{ stat: 'atk_pct', per_lv: 0.035 }, { stat: 'matk_pct', per_lv: 0.035 }] },
+            // Genetic (with unlearned stronger-looking skills and 0 free skillPoints)
+            { skill_id: 'GN_CARTCANNON', name: 'Cart Cannon', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 400, per_level_pct: 58, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_CARTTORNADO', name: 'Cart Tornado', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 340, per_level_pct: 48, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_SUMMONPLANT', name: 'Summon Plant', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 2, base_mod_pct: 135, per_level_pct: 20, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_ACIDDEMON', name: 'Acid Demo', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 1, base_mod_pct: 900, per_level_pct: 100, element: 'NEUTRAL', hits: 1, cost_per_lv: [5, 5, 5, 5, 5] },
+            { skill_id: 'GN_HELLPLANT', name: 'Hell Plant', slot: 'ENGINE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, scope: 'self', max_lv: 5, cooldown_s: 68, effects: [{ stat: 'neutral_dmg', per_lv: 0.091 }] },
+            { skill_id: 'GN_MERCHMASTERY', name: 'Merch Mastery', slot: 'ENGINE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, scope: 'self', max_lv: 5, cooldown_s: 60, effects: [{ stat: 'summon_dmg', per_lv: 0.09 }] },
+            { skill_id: 'GN_SPOREBOMB', name: 'Spore Bomb', slot: 'ENGINE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, scope: 'self', max_lv: 5, cooldown_s: 60, effects: [{ stat: 'dot_dmg', per_lv: 0.5 }], cost_per_lv: [5, 5, 5, 5, 5] },
+            { skill_id: 'GN_BOSSMASTERY_GN', name: 'Special Pharmacy', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 10, effects: [{ stat: 'boss_dmg', per_lv: 0.03 }] },
+            { skill_id: 'GN_CHEMMASTERY', name: 'Chem Mastery', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 10, effects: [{ stat: 'dot_dmg', per_lv: 0.04 }, { stat: 'str_to_int', per_lv: 0.05 }, { stat: 'int_to_str', per_lv: 0.05 }] },
+            { skill_id: 'GN_CALLHOMUN', name: 'Call Homunculus', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'summon_dmg', per_lv: 0.1 }] },
+            // Soul Reaper
+            { skill_id: 'SP_SOULFALCON', name: 'Soul Falcon', slot: 'ENGINE', base_class: 'TAEKWON', branch: 'ALL', class3: 'SOUL_REAPER', tier: 3, scope: 'party', max_lv: 5, cooldown_s: 60, effects: [{ stat: 'crit', per_lv: 3 }, { stat: 'crit_dmg', per_lv: 0.03 }] },
+            { skill_id: 'SL_STAR', name: 'Star', slot: 'ENGINE', base_class: 'TAEKWON', branch: 'B', tier: 2, scope: 'party', max_lv: 5, cooldown_s: 60, effects: [{ stat: 'reproduce_flag', per_lv: 0.15 }, { stat: 'max_hp_pct', per_lv: 0.2 }] },
+            { skill_id: 'TK_POWER', name: 'Kihop', slot: 'SPICE', base_class: 'TAEKWON', branch: 'ALL', tier: 1, max_lv: 5, effects: [{ stat: 'boss_dmg_por_membro', per_lv: 0.02 }] },
+            { skill_id: 'SP_SOULENERGY', name: 'Soul Energy', slot: 'SPICE', base_class: 'TAEKWON', branch: 'ALL', class3: 'SOUL_REAPER', tier: 3, max_lv: 5, effects: [{ stat: 'shadow_dmg', per_lv: 0.03 }, { stat: 'ghost_dmg', per_lv: 0.03 }] },
+            { skill_id: 'SP_SOULUNITY', name: 'Soul Unity', slot: 'SPICE', base_class: 'TAEKWON', branch: 'ALL', class3: 'SOUL_REAPER', tier: 3, max_lv: 5, effects: [{ stat: 'shadow_dmg', per_lv: 0.04 }, { stat: 'all_elem_dmg', per_lv: 0.03 }] },
+            { skill_id: 'SL_SWOO', name: 'Swoo', slot: 'SPICE', base_class: 'TAEKWON', branch: 'B', tier: 2, max_lv: 5, effects: [{ stat: 'flee', per_lv: 15 }, { stat: 'matk_pct', per_lv: 0.03 }] },
+            { skill_id: 'TK_READYSTORM', name: 'Ready Storm', slot: 'SPICE', base_class: 'TAEKWON', branch: 'ALL', tier: 1, max_lv: 5, effects: [{ stat: 'atk_pct', per_lv: 0.04 }] },
+          ],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'equip-rules.json'), JSON.stringify({
+        specialItems: {
+          items: {
+            Ati_Atihan_Hat__Virtude: { name: 'Mascara do Animo', rarity: 'epic', reqLv: 100 },
+            Hyegun_Hat_Virtude: { name: 'Chapeu Hyegun', rarity: 'legendary', reqLv: 130 },
+          },
+          effects: {
+            Ati_Atihan_Hat__Virtude: { buffPotency: 10, hpPct: 12, vit: 4 },
+            Hyegun_Hat_Virtude: { def: 30, vit: 2 },
+          },
+        },
+      }), 'utf8');
+
+      loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+
+      const save20 = makeSampleSave({
+        heroes: [
+          {
+            id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+            skillPoints: 0,
+            stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+            equip: {
+              rightHand: { uid: 'gen_wp', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', refine: 20, awaken: 10, slots: 2, cards: ['DespairGodMorocc_Card'], identified: true },
+              armor: { uid: 'gen_ar', aegis: 'Green_Operation_Coat_Cobica', slot: 'armor', refine: 20, awaken: 10, slots: 2, cards: ['Poring_Card', 'Poring_Card'], identified: true },
+              shoes: { uid: 'gen_sh', aegis: 'Supplement_Part_Agi_Virtude', slot: 'shoes', refine: 20, awaken: 0, slots: 2, cards: ['Eddga_Card', 'Dark_Lord_Card'], identified: true },
+            },
+            loadout: {
+              cores: ['GN_CARTCANNON', 'GN_CARTTORNADO', 'GN_SUMMONPLANT'],
+              supports: ['GN_HELLPLANT', 'GN_MERCHMASTERY'],
+              passives: ['GN_CHEMMASTERY', 'GN_BOSSMASTERY_GN', 'GN_CALLHOMUN'],
+              levels: { GN_CARTCANNON: 5, GN_CARTTORNADO: 5, GN_SUMMONPLANT: 5, GN_HELLPLANT: 5, GN_MERCHMASTERY: 5, GN_CHEMMASTERY: 10, GN_BOSSMASTERY_GN: 6, GN_CALLHOMUN: 5 },
+            },
+          },
+          {
+            id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 },
+            equip: {
+              headLow: { uid: 'ab_hl', aegis: 'Hyegun_Hat_Virtude', slot: 'headLow', refine: 15, awaken: 0, identified: true },
+            },
+            loadout: {
+              cores: ['AB_MAGNUSEXORCISMUS', 'AB_ADORAMUS', 'HP_BASILICA'],
+              supports: ['AB_CLEMENTIA', 'AB_ODINSMASTERY'], passives: [],
+              levels: { AB_MAGNUSEXORCISMUS: 5, AB_ADORAMUS: 5, HP_BASILICA: 5, AB_CLEMENTIA: 5, AB_ODINSMASTERY: 5, AC_HEAL: 10, PR_SANCTUARY: 5 },
+            },
+          },
+          {
+            id: 'h_sr', name: 'KarateKid', job: 'Soul Reaper', classKey: 'Taekwon|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 130, vit: 10, int: 130, dex: 130, luk: 91 },
+            equip: {
+              // 2nd Eddga_Card is currently on an ACTIVE party member's shoes (must move onto Genetic!)
+              shoes: { uid: 'sr_sh', aegis: 'Tidal_Shoes_Virtude', slot: 'shoes', refine: 20, awaken: 5, slots: 2, cards: ['Eddga_Card'], identified: true },
+            },
+            loadout: {
+              cores: [], supports: ['SP_SOULFALCON', 'SL_STAR'], passives: ['TK_POWER', 'SP_SOULENERGY', 'SP_SOULUNITY'],
+              levels: { SP_SOULFALCON: 5, SL_STAR: 5, TK_POWER: 5, SP_SOULENERGY: 5, SP_SOULUNITY: 5, SL_SWOO: 5, TK_READYSTORM: 5 },
+            },
+          },
+          {
+            id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 },
+            equip: {
+              // Ati_Atihan_Hat__Virtude starts on an ACTIVE hero with 0 party buffs (must cross-swap onto highest-leverage buffer SR!)
+              headLow: { uid: 'min_hl', aegis: 'Ati_Atihan_Hat__Virtude', slot: 'headLow', refine: 20, awaken: 9, identified: true, gemas: [{ l: [{ s: 'buff_pot', v: 6 }], r: 'legendary', t: 'base' }] },
+            },
+          },
+        ],
+        inventory: [
+          // Orc_Load_Card + AngerMoonlight_Card live inside an UNEQUIPPED armor in inventory (class-locked so card pool must strip them)
+          { uid: 'bag_ar_cards', aegis: 'Spare_Bag_Armor', slot: 'armor', onlyLine: 'Thief', refine: 0, slots: 2, cards: ['Orc_Load_Card', 'AngerMoonlight_Card'], identified: true },
+        ],
+      });
+
+      const { dbg } = createOptimizerSandbox(save20);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+      const sim = dbg.buildDetailedSimulationReport(save20, { mode: 'wb_freya', force: true });
+
+      // 1) Arch Bishop picks damaging cores (NEVER AC_HEAL or PR_SANCTUARY)
+      const abCores = sim.skillPlan.h_ab.cores;
+      assert.ok(!abCores.includes('AC_HEAL') && !abCores.includes('PR_SANCTUARY'), `AB cores must NOT include AC_HEAL/PR_SANCTUARY: ${JSON.stringify(abCores)}`);
+      assert.ok(abCores.includes('AB_MAGNUSEXORCISMUS') && abCores.includes('AB_ADORAMUS') && abCores.includes('HP_BASILICA'), `AB must keep attack cores: ${JSON.stringify(abCores)}`);
+
+      // 2) Genetic with 0 freePts keeps all 3 learned cores and both 2 learned supports (never slots unlearned GN_ACIDDEMON/GN_SPOREBOMB)
+      const genSp = sim.skillPlan.h_gen;
+      assert.strictEqual(genSp.cores.length, 3, `Expected 3 cores, got ${JSON.stringify(genSp.cores)}`);
+      assert.ok(!genSp.cores.includes('GN_ACIDDEMON') && genSp.cores.includes('GN_SUMMONPLANT'));
+      assert.strictEqual(genSp.supports.length, 2, `Expected 2 supports, got ${JSON.stringify(genSp.supports)}`);
+      assert.ok(!genSp.supports.includes('GN_SPOREBOMB') && genSp.supports.includes('GN_MERCHMASTERY'));
+
+      // Soul Reaper keeps SL_STAR + SP_SOULENERGY + SP_SOULUNITY
+      const srSp = sim.skillPlan.h_sr;
+      assert.ok(srSp.supports.includes('SP_SOULFALCON') && srSp.supports.includes('SL_STAR'), `SR supports mismatch: ${JSON.stringify(srSp.supports)}`);
+      assert.ok(srSp.passives.includes('TK_POWER') && srSp.passives.includes('SP_SOULENERGY') && srSp.passives.includes('SP_SOULUNITY'), `SR passives mismatch: ${JSON.stringify(srSp.passives)}`);
+
+      // 3) Cross-party gear swap moves Ati_Atihan_Hat__Virtude from active non-buffing Minstrel onto highest-leverage buffer (SR) with zero duplicate UIDs
+      const srHeadLow = sim.items.find((x) => x.heroId === 'h_sr' && x.slotKey === 'headLow');
+      assert.ok(srHeadLow && srHeadLow.toUid === 'min_hl', `Expected cross-party swap moving Ati_Atihan_Hat__Virtude (min_hl) onto SR, got ${JSON.stringify(srHeadLow)}`);
+      const assignedUids = sim.items.map((x) => x.toUid);
+      assert.strictEqual(assignedUids.length, new Set(assignedUids).size, `Duplicate UIDs in equip swaps: ${JSON.stringify(assignedUids)}`);
+
+      // 4) Full-account 4-source card pooling:
+      // - Armor gets Orc_Load_Card + AngerMoonlight_Card from UNEQUIPPED bag armor
+      const genArCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.armor;
+      assert.ok(Array.isArray(genArCards) && genArCards.includes('Orc_Load_Card') && genArCards.includes('AngerMoonlight_Card'), `Expected Orc_Load+AngerMoonlight from bag armor, got ${JSON.stringify(genArCards)}`);
+      // - Shoes get Eddga_Card x2 (pulling 2nd from active SR!)
+      const genShCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.shoes;
+      assert.ok(Array.isArray(genShCards) && genShCards.filter((c) => c === 'Eddga_Card').length === 2, `Expected Eddga_Card x2 on Genetic shoes, got ${JSON.stringify(genShCards)}`);
+      // - DespairGodMorocc_Card is preserved on Genetic weapon
+      const genWpSwap = sim.cardPlan.swaps.find((x) => x.heroId === 'h_gen' && x.slotKey === 'rightHand');
+      assert.ok(!genWpSwap || genWpSwap.toCards.includes('DespairGodMorocc_Card'), 'DespairGodMorocc_Card must NEVER be dropped from Genetic weapon');
+
+      passed++;
+      console.log('PASS 20: v1.1.8 (AB heal fix, freePts-gated skills, SR passives/SL_STAR, cross-party swaps & 4-source card pool) verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
+  // PASS 21: v1.1.8 official X0/Q5 stats, P0/De party-buff math, card-stripped ranking, Builder #z= keys, and 3-arg setLoadout + travarArquetipo
+  {
+    const dir = makeTempDir('rio-v118-x0-');
+    try {
+      const outFile = path.join(dir, 'normalized-catalog.json');
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          items: [
+            { id: '28913', aegis: 'Ultra_Light_MShield', name: 'Ultralight Magic Shield', kind: 'equip', slot: 'leftHand', loc: 'Left_Hand', rarity: 'rare', reqLv: 100, slots: 1, def: 50 },
+            { id: '28913', aegis: 'Ultra_Light_MShield_Cobica', name: 'Egide do Guardiao', kind: 'equip', slot: 'leftHand', loc: 'Left_Hand', rarity: 'legendary', reqLv: 130, slots: 2, def: 120 },
+            { id: '13001', aegis: 'Red_Ether_Bag_Cobica', name: 'Red Ether Bag', kind: 'equip', slot: 'rightHand', loc: 'Right_Hand', rarity: 'legendary', reqLv: 130, slots: 2, atk: 240 },
+            { id: '2249', aegis: 'Coronet_Virtude', name: 'Diadema da Devocao', kind: 'equip', slot: 'headTop', loc: 'Head_Top', rarity: 'legendary', reqLv: 130, slots: 2, def: 20 },
+            { id: '2250', aegis: 'Weak_Hat', name: 'Weak Hat', kind: 'equip', slot: 'headTop', loc: 'Head_Top', rarity: 'rare', reqLv: 10, slots: 1, def: 5 },
+          ],
+          cards: [
+            { id: '4101', aegis: 'DespairGodMorocc_Card', name: 'Despair God Morocc Card', kind: 'card', loc: 'Right_Hand' },
+            { id: '4102', aegis: 'Mummy_Card', name: 'Mummy Card', kind: 'card', loc: 'Right_Hand' },
+            { id: '4103', aegis: 'Vavayaga_Card', name: 'Vavayaga Card', kind: 'card', loc: 'Head_Top' },
+            { id: '4104', aegis: 'Eddga_Card', name: 'Eddga Card', kind: 'card', loc: 'Shoes' },
+            { id: '4105', aegis: 'Mechaspider_Card', name: 'Mechaspider Card', kind: 'card', loc: 'Both_Accessory' },
+            { id: '4106', aegis: 'Kobold_Card', name: 'Kobold Card', kind: 'card', loc: 'Both_Accessory' },
+            { id: '4107', aegis: 'Orc_Hero_Card', name: 'Orc Hero Card', kind: 'card', loc: 'Head_Top' },
+            { id: '4108', aegis: 'Poring_Card', name: 'Poring Card', kind: 'card', loc: 'Armor' },
+          ],
+          monsters: [
+            { id: '3000', aegis: 'TWISTED_FREYJA', name: 'Twisted God Freyja', level: 175, hp: 50000000, def: 320, mdef: 320, race: 'Angel', size: 'Medium', element: 'Holy' },
+          ],
+          skills: [
+            { skill_id: 'GN_CARTCANNON', name: 'Cart Cannon', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, multiplier: 4.5, hits: 1, cooldown: 1.5, element: 'Neutral' },
+            { skill_id: 'GN_SUMMONPLANT', name: 'Summon Plant', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, multiplier: 2.2, hits: 1, cooldown: 3.0, element: 'Neutral', summon: true },
+            { skill_id: 'GN_HELLPLANT', name: 'Hell Plant', slot: 'ENGINE', scope: 'self', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'neutral_dmg', per_lv: 0.091 }] },
+            { skill_id: 'GN_MERCHMASTERY', name: 'Merch Mastery', slot: 'ENGINE', scope: 'self', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'summon_dmg', per_lv: 0.09 }] },
+            { skill_id: 'GN_BOSSMASTERY_GN', name: 'Boss Mastery', slot: 'SPICE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 10, cost_per_lv: [1, 1, 2, 2, 3, 3, 4, 4, 5, 5], effects: [{ stat: 'boss_dmg', per_lv: 0.03 }] },
+            { skill_id: 'GN_CALLHOMUN', name: 'Call Homunculus', slot: 'SPICE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'summon_dmg', per_lv: 0.1 }], summon: true },
+            { skill_id: 'AB_CLEMENTIA', name: 'Clementia', slot: 'ENGINE', scope: 'party', base_class: 'ACOLYTE', branch: 'A', class3: 'ARCH_BISHOP', tier: 3, max_lv: 5, effects: [{ stat: 'atk_pct', per_lv: 0.04 }, { stat: 'matk_pct', per_lv: 0.04 }] },
+            { skill_id: 'AB_ODINSMASTERY', name: 'Odins Mastery', slot: 'ENGINE', scope: 'party', base_class: 'ACOLYTE', branch: 'A', class3: 'ARCH_BISHOP', tier: 3, max_lv: 5, effects: [{ stat: 'atk_pct', per_lv: 0.035 }, { stat: 'matk_pct', per_lv: 0.035 }] },
+            { skill_id: 'AB_ADORAMUS', name: 'Adoramus', slot: 'CORE', base_class: 'ACOLYTE', branch: 'A', class3: 'ARCH_BISHOP', tier: 3, max_lv: 5, multiplier: 3.5, hits: 1, cooldown: 2.0, element: 'Holy' },
+            { skill_id: 'MI_TALENT', name: 'Talent', slot: 'ENGINE', scope: 'party', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 5, effects: [{ stat: 'crit_dmg', per_lv: 0.03 }] },
+            { skill_id: 'CG_MARIONETTE', name: 'Marionette', slot: 'ENGINE', scope: 'party', base_class: 'ARCHER', branch: 'B', tier: 'T', max_lv: 5, effects: [{ stat: 'str', per_lv: 6 }] },
+            { skill_id: 'MI_ARROWVULCAN', name: 'Arrow Vulcan', slot: 'CORE', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 5, multiplier: 3.2, hits: 1, cooldown: 2.0, element: 'Neutral' },
+            { skill_id: 'MI_MUSICMASTERY', name: 'Music Mastery', slot: 'SPICE', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 10, effects: [{ stat: 'buff_potency', per_lv: 0.025 }] },
+            { skill_id: 'CG_LONGINGFREEDOM', name: 'Longing Freedom', slot: 'SPICE', base_class: 'ARCHER', branch: 'B', tier: 'T', max_lv: 10, effects: [{ stat: 'buff_potency', per_lv: 0.015 }] },
+            { skill_id: 'MI_SOUNDMASTERY', name: 'Sound Mastery', slot: 'SPICE', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 10, effects: [{ stat: 'dot_dmg', per_lv: 0.04 }] },
+            { skill_id: 'MI_BOSSMASTERY_MI', name: 'Boss Mastery MI', slot: 'SPICE', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 10, effects: [{ stat: 'boss_dmg', per_lv: 0.03 }] },
+          ],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'equip-rules.json'), JSON.stringify({
+        specialItems: {
+          items: {
+            Ultra_Light_MShield_Cobica: { name: 'Egide do Guardiao', rarity: 'legendary', reqLv: 130 },
+            Coronet_Virtude: { name: 'Diadema da Devocao', rarity: 'legendary', reqLv: 130 },
+          },
+          effects: {
+            Ultra_Light_MShield_Cobica: { def: 60, dmgred: 8, reflect: 20 },
+            Coronet_Virtude: { buffpotency: 25, summondmg: 8, matkpct: 10, int: 6 },
+          },
+          refineFx: {
+            Coronet_Virtude: { 20: { buffpotency: 15 } },
+          },
+        },
+      }), 'utf8');
+      loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+
+      const save21 = makeSampleSave({
+        heroes: [
+          {
+            id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+            skillPoints: 18,
+            look: { hair: 24, hairColor: 6, mounted: false, outfit: 0 },
+            stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+            equip: {
+              rightHand: { uid: 'g_wp', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', refine: 20, awaken: 10, slots: 2, cards: [], identified: true },
+              leftHand: { uid: 'g_sh_cob', aegis: 'Ultra_Light_MShield_Cobica', slot: 'leftHand', refine: 17, awaken: 0, slots: 2, cards: [], identified: true },
+              // Weak hat carrying a strong headTop card — card-stripped ranking must still prefer empty Coronet_Virtude!
+              headTop: { uid: 'g_ht_weak', aegis: 'Weak_Hat', slot: 'headTop', refine: 10, awaken: 0, slots: 1, cards: ['Orc_Hero_Card'], identified: true },
+            },
+            loadout: {
+              cores: ['GN_CARTCANNON', 'GN_SUMMONPLANT'],
+              supports: ['GN_HELLPLANT', 'GN_MERCHMASTERY'],
+              passives: ['GN_BOSSMASTERY_GN', 'GN_CALLHOMUN'],
+              levels: { GN_CARTCANNON: 5, GN_SUMMONPLANT: 5, GN_HELLPLANT: 5, GN_MERCHMASTERY: 5, GN_BOSSMASTERY_GN: 6, GN_CALLHOMUN: 5 },
+              companion: { homun: { species: 'eleanor', lv: 230 }, elem: 'aqua', turret: 'cannon', brisa: 'fire', talisma: 'sky' },
+            },
+          },
+          {
+            id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 },
+            equip: {
+              headTop: { uid: 'ab_ht', aegis: 'Coronet_Virtude', slot: 'headTop', refine: 20, awaken: 10, slots: 2, cards: [], identified: true },
+            },
+            loadout: {
+              cores: ['AB_ADORAMUS'], supports: ['AB_CLEMENTIA', 'AB_ODINSMASTERY'], passives: [],
+              levels: { AB_ADORAMUS: 5, AB_CLEMENTIA: 5, AB_ODINSMASTERY: 5 },
+            },
+          },
+          {
+            id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 },
+            equip: {
+              headTop: { uid: 'm_ht', aegis: 'Weak_Hat', slot: 'headTop', refine: 0, awaken: 0, slots: 1, cards: [], identified: true },
+            },
+            loadout: {
+              cores: ['MI_ARROWVULCAN'], supports: ['CG_MARIONETTE'], passives: ['MI_SOUNDMASTERY', 'MI_BOSSMASTERY_MI'],
+              levels: { MI_ARROWVULCAN: 5, CG_MARIONETTE: 5, MI_TALENT: 5, MI_MUSICMASTERY: 10, CG_LONGINGFREEDOM: 10, MI_SOUNDMASTERY: 10, MI_BOSSMASTERY_MI: 10 },
+            },
+          },
+          {
+            id: 'h_ab2', name: 'Suporte2', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 },
+            equip: {},
+            loadout: { cores: ['AB_ADORAMUS'], supports: ['AB_CLEMENTIA'], passives: [], levels: { AB_ADORAMUS: 5, AB_CLEMENTIA: 5 } },
+          },
+        ],
+        inventory: [
+          { uid: 'bag_ulms', aegis: 'Ultra_Light_MShield', slot: 'leftHand', refine: 15, awaken: 0, slots: 1, cards: [], identified: true },
+          { uid: 'bag_coro_empty', aegis: 'Coronet_Virtude', slot: 'headTop', refine: 20, awaken: 10, slots: 2, cards: [], identified: true },
+          { uid: 'c_dgm', aegis: 'DespairGodMorocc_Card', kind: 'card', loc: 'Right_Hand', identified: true },
+          { uid: 'c_mum', aegis: 'Mummy_Card', kind: 'card', loc: 'Right_Hand', identified: true },
+          { uid: 'c_vava1', aegis: 'Vavayaga_Card', kind: 'card', loc: 'Head_Top', identified: true },
+          { uid: 'c_vava2', aegis: 'Vavayaga_Card', kind: 'card', loc: 'Head_Top', identified: true },
+        ],
+      });
+
+      const { dbg } = createOptimizerSandbox(save21);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+
+      // 1) Exact X0 card stats
+      assert.strictEqual(dbg.resolveCardStats('Mummy_Card').raca_angel, 15);
+      assert.strictEqual(dbg.resolveCardStats('Eddga_Card').hppct, 20);
+      assert.strictEqual(dbg.resolveCardStats('Eddga_Card').aspdpct, 15);
+      assert.strictEqual(dbg.resolveCardStats('Eddga_Card').atkpct, 12);
+      assert.strictEqual(dbg.resolveCardStats('Mechaspider_Card').summondmg, 20);
+      assert.strictEqual(dbg.resolveCardStats('Vavayaga_Card').buffpotency, 8);
+      assert.strictEqual(dbg.resolveCardStats('Orc_Hero_Card').buffpotency, 15);
+      assert.strictEqual(dbg.resolveCardStats('Orc_Hero_Card').tam_medium, 10);
+      assert.strictEqual(dbg.resolveCardStats('Kobold_Card').crit, 4);
+      assert.strictEqual(dbg.resolveCardStats('Kobold_Card').critdmg, 8);
+      const dgm = dbg.resolveCardStats('DespairGodMorocc_Card');
+      assert.strictEqual(dgm.atkpct, 40);
+      assert.strictEqual(dgm.bossdmg, 50);
+      assert.strictEqual(dgm.critdmg, 30);
+      assert.strictEqual(dgm.hppct, -35);
+
+      const sim = dbg.buildDetailedSimulationReport(save21, { mode: 'wb_freya', force: true });
+
+      // 1b) Non-curated Ultra_Light_MShield (+10% defpierce, +7% aspdpct) beats Ultra_Light_MShield_Cobica on Genetic DPS
+      const genShield = sim.items.find((x) => x.heroId === 'h_gen' && x.slotKey === 'leftHand');
+      assert.ok(genShield && genShield.toUid === 'bag_ulms', `Expected Ultra_Light_MShield (bag_ulms) for Genetic leftHand, got ${JSON.stringify(genShield)}`);
+
+      // 2) Minstrel selects MI_TALENT + MI_MUSICMASTERY + CG_LONGINGFREEDOM, Genetic tops up GN_BOSSMASTERY_GN 6 -> 10
+      const minSp = sim.skillPlan.h_min;
+      assert.ok(minSp.supports.includes('MI_TALENT'), `Minstrel must pick MI_TALENT: ${JSON.stringify(minSp.supports)}`);
+      assert.ok(minSp.passives.includes('MI_MUSICMASTERY') && minSp.passives.includes('CG_LONGINGFREEDOM'), `Minstrel must pick buff_potency passives: ${JSON.stringify(minSp.passives)}`);
+      const genSp = sim.skillPlan.h_gen;
+      assert.strictEqual(genSp.levels.GN_BOSSMASTERY_GN, 10, `Expected GN_BOSSMASTERY_GN topped up 6->10 with freePts=18, got ${genSp.levels.GN_BOSSMASTERY_GN}`);
+      assert.strictEqual(genSp.recommendedArchetype, 'INVOCADOR');
+      assert.strictEqual(minSp.recommendedArchetype, 'REGENCIA');
+
+      // 3) Card-stripped gear comparison replaces Weak_Hat (even with DGM card!) with empty Coronet_Virtude,
+      //    and team-DPS card plan puts DGM+Mummy on Genetic weapon and Vavayaga_Card on Arch Bishop headTop
+      const genHat = sim.items.find((x) => x.heroId === 'h_gen' && x.slotKey === 'headTop');
+      assert.ok(genHat && genHat.toUid === 'bag_coro_empty', `Card-stripped comparison must pick empty Coronet_Virtude over carded Weak_Hat, got ${JSON.stringify(genHat)}`);
+      const genWpCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.rightHand;
+      assert.ok(Array.isArray(genWpCards) && genWpCards.includes('DespairGodMorocc_Card') && genWpCards.includes('Mummy_Card'), `Expected DGM+Mummy on Genetic weapon, got ${JSON.stringify(genWpCards)}`);
+      const abHtCards = sim.cardPlan.byHeroSlot.h_ab && sim.cardPlan.byHeroSlot.h_ab.headTop;
+      assert.ok(Array.isArray(abHtCards) && abHtCards.includes('Vavayaga_Card'), `Expected Vavayaga_Card on Arch Bishop headTop, got ${JSON.stringify(abHtCards)}`);
+
+      // 4) Builder #z= emits a, cosmetic l, and short companion keys y.e/y.t/y.b/y.k
+      const payload = dbg.buildOfficialBuilderPayload(save21, sim);
+      const genEntry = payload.b.find((e) => e.c === 'Merchant|B|third');
+      assert.ok(genEntry, 'Missing Genetic entry in Builder payload');
+      assert.strictEqual(genEntry.a, 'INVOCADOR');
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(genEntry.l)), [24, 6, 0, 0]);
+      assert.strictEqual(genEntry.y.e, 'aqua');
+      assert.strictEqual(genEntry.y.t, 'cannon');
+      assert.strictEqual(genEntry.y.b, 'fire');
+      assert.strictEqual(genEntry.y.k, 'sky');
+      const minEntry = payload.b.find((e) => e.c === 'Archer|B|third');
+      assert.strictEqual(minEntry.a, 'REGENCIA');
+      assert.strictEqual(minEntry.l, undefined);
+
+      // 4b) applyPlanWithScopeAsync invokes 3-arg setLoadout + travarArquetipo even when items.length === 0
+      const calls = { setLoadout: [], travar: [] };
+      const saveNoSwaps = makeSampleSave({
+        heroes: [{
+          id: 'h_min_only', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175,
+          stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 }, equip: {},
+          loadout: { cores: ['MI_ARROWVULCAN'], supports: ['CG_MARIONETTE'], passives: [], levels: { MI_ARROWVULCAN: 5, CG_MARIONETTE: 5, MI_TALENT: 5, MI_MUSICMASTERY: 10, CG_LONGINGFREEDOM: 10 } },
+        }],
+        inventory: [],
+      });
+      const fakeStore = {
+        getState: () => ({
+          heroes: saveNoSwaps.heroes,
+          inventory: [],
+          setLoadout: function (hid, kind, arr) { calls.setLoadout.push({ hid, kind, arr }); },
+          travarArquetipo: function (hid, arq) { calls.travar.push({ hid, arq }); },
+          persistNow: function () {},
+        }),
+      };
+      const sb2 = createOptimizerSandbox(saveNoSwaps);
+      sb2.dbg.setNormalizedLocalCatalog(diskRaw);
+      awaitPromises.push(sb2.dbg.applyPlanWithScopeAsync('equip_only', { esmMod: { useStore: fakeStore } }).then(() => {
+        assert.ok(calls.setLoadout.length >= 3, `Expected 3-arg setLoadout calls even with 0 equip swaps, got ${JSON.stringify(calls.setLoadout)}`);
+        assert.ok(calls.setLoadout.some((c) => c.kind === 'support' && c.arr.includes('MI_TALENT')));
+        assert.ok(calls.travar.some((c) => c.hid === 'h_min_only' && c.arq === 'REGENCIA'), `Expected travarArquetipo REGENCIA, got ${JSON.stringify(calls.travar)}`);
+      }));
+
+      passed++;
+      console.log('PASS 21: v1.1.8 (official X0/Q5 stats, P0/De party-buff math, card-stripped ranking, Builder keys & 3-arg setLoadout) verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/19`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/21`);
   });
 }
 

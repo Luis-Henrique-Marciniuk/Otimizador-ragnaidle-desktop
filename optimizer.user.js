@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.7
+// @version      1.1.8
 // @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas no Builder #z, 100% PT-BR/EN e Correr atras curado.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.7';
+  const VERSION = '1.1.8';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -367,6 +367,7 @@
     normalizedCatalog: null,
     gameModuleCache: null,
     gamedataCardFn: null,
+    gamedataRefineFn: null,
     activeBazarUidSet: new Set(),
     invIndexMap: new Map(),
     executionProgress: null,
@@ -1170,7 +1171,8 @@
   }
 
   function resolveItemWeaponMeta(item) {
-    if (!item || typeof item !== 'object') return { subType: '', loc: '', locLow: '', reqLv: 0, onlyClass: '', onlyLine: '', effects: null, refineFx: null, rarity: '', catalogStats: null, catalogName: '', jobs: null };
+    if (!item || typeof item !== 'object') return { aegis: '', subType: '', loc: '', locLow: '', reqLv: 0, onlyClass: '', onlyLine: '', effects: null, refineFx: null, rarity: '', catalogStats: null, catalogName: '', jobs: null };
+    const aegisRaw = String(item.aegis || item.defId || '').trim();
     let subType = String(item.subType || item.sub || item.weaponType || '').trim().toLowerCase();
     let loc = String(item.loc || '').trim();
     let reqLv = Math.max(0, Math.round(num(item.reqLv, 0)));
@@ -1205,18 +1207,42 @@
         }
       }
     }
+    if (!effects && aegisRaw) {
+      if (typeof STATE.gamedataCardFn === 'function') {
+        try {
+          const liveFx = flattenCardEffectObj(STATE.gamedataCardFn(aegisRaw));
+          if (liveFx) effects = liveFx;
+        } catch (_) { /* ignore */ }
+      }
+      if (!effects) {
+        const fbDirect = FALLBACK_NONCURATED_ITEM_FX[aegisRaw];
+        if (fbDirect) effects = fbDirect;
+        else {
+          const fbKey = Object.keys(FALLBACK_NONCURATED_ITEM_FX).find((k) => k.toLowerCase() === aegisRaw.toLowerCase());
+          if (fbKey) effects = FALLBACK_NONCURATED_ITEM_FX[fbKey];
+        }
+      }
+    }
     if (!subType) {
       const inf = inferWeaponSubTypeFromText(`${item.aegis || ''} ${item.defId || ''} ${item.name || ''}`);
       if (inf.subType) subType = inf.subType;
       if (!loc && inf.loc) loc = inf.loc;
     }
-    return { subType, loc, locLow: loc.toLowerCase(), reqLv, onlyClass, onlyLine, effects, refineFx, rarity, catalogStats, catalogName, jobs };
+    return { aegis: aegisRaw, subType, loc, locLow: loc.toLowerCase(), reqLv, onlyClass, onlyLine, effects, refineFx, rarity, catalogStats, catalogName, jobs };
   }
 
   function resolveItemRefineFx(meta, refine) {
     const rfx = meta && isPlainObject(meta.refineFx) ? meta.refineFx : null;
-    if (!rfx) return null;
     const rf = num(refine, 0);
+    if (!rfx) {
+      if (meta && meta.aegis && rf > 0 && typeof STATE.gamedataRefineFn === 'function') {
+        try {
+          const liveRfx = flattenCardEffectObj(STATE.gamedataRefineFn(meta.aegis, rf));
+          if (liveRfx) return liveRfx;
+        } catch (_) { /* ignore */ }
+      }
+      return null;
+    }
     if (rf >= 20 && isPlainObject(rfx[20])) return rfx[20];
     if (rf >= 15 && isPlainObject(rfx[15])) return rfx[15];
     if (rf >= 10 && isPlainObject(rfx[10])) return rfx[10];
@@ -1414,20 +1440,35 @@
   }
 
   async function loadGamedataCardResolverAsync(loaderFn) {
-    if (typeof STATE.gamedataCardFn === 'function') return true;
+    if (typeof STATE.gamedataCardFn === 'function' && typeof STATE.gamedataRefineFn === 'function') return true;
     const urls = [];
+    const pushUrl = (raw) => {
+      if (!raw) return;
+      try {
+        if (/\/assets\/gamedata-[^/?#\s"']+\.js/i.test(raw)) {
+          const full = new URL(raw, GAME_ORIGIN).href;
+          if (urls.indexOf(full) < 0) urls.push(full);
+        }
+      } catch (_) { /* ignore */ }
+    };
     try {
       if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
         const entries = performance.getEntriesByType('resource') || [];
         for (let i = 0; i < entries.length; i++) {
-          const n = entries[i] && entries[i].name ? String(entries[i].name) : '';
-          if (/\/assets\/gamedata-[^/?#\s"']+\.js/i.test(n) && urls.indexOf(n) < 0) urls.push(new URL(n, GAME_ORIGIN).href);
+          pushUrl(entries[i] && entries[i].name ? String(entries[i].name) : '');
         }
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll('script[src], link[rel="modulepreload"][href]').forEach((el) => {
+          pushUrl(el.getAttribute('src') || el.getAttribute('href') || '');
+        });
       }
     } catch (_) { /* ignore */ }
     const combatKeys = new Set([
       'atk', 'matk', 'atkpct', 'matkpct', 'def', 'mdef', 'hp', 'hppct', 'crit', 'critdmg',
-      'bossdmg', 'dmgred', 'buffpotency', 'race', 'size', 'elem', 'str', 'agi', 'vit', 'int',
+      'bossdmg', 'dmgred', 'buffpotency', 'race', 'size', 'elem', 'vsele', 'str', 'agi', 'vit', 'int',
       'dex', 'luk', 'aspd', 'aspdpct', 'cdr', 'defpierce', 'mdefpierce', 'shortatk', 'longatk',
       'dotdmg', 'summondmg', 'combodmg', 'flee', 'hit', 'maxsp', 'maxsppct', 'reflect', 'magicdmg',
     ]);
@@ -1443,21 +1484,37 @@
         const mod = typeof loaderFn === 'function' ? await loaderFn(urls[u]) : await import(urls[u]);
         if (!mod || typeof mod !== 'object') continue;
         const vals = Object.values(mod);
-        for (let i = 0; i < vals.length; i++) {
-          const fn = vals[i];
-          if (typeof fn !== 'function') continue;
-          try {
-            const r1 = fn('Hydra_Card');
-            const r2 = fn('Poring_Card');
-            if (isRealCardFx(r1) && isRealCardFx(r2) && JSON.stringify(r1) !== JSON.stringify(r2)) {
-              STATE.gamedataCardFn = fn;
-              return true;
-            }
-          } catch (_) { /* ignore */ }
+        if (typeof STATE.gamedataCardFn !== 'function') {
+          for (let i = 0; i < vals.length; i++) {
+            const fn = vals[i];
+            if (typeof fn !== 'function') continue;
+            try {
+              const r1 = fn('Hydra_Card');
+              const r2 = fn('Poring_Card');
+              if (isRealCardFx(r1) && isRealCardFx(r2) && JSON.stringify(r1) !== JSON.stringify(r2)) {
+                STATE.gamedataCardFn = fn;
+                break;
+              }
+            } catch (_) { /* ignore */ }
+          }
         }
+        if (typeof STATE.gamedataRefineFn !== 'function') {
+          for (let i = 0; i < vals.length; i++) {
+            const fn = vals[i];
+            if (typeof fn !== 'function' || fn === STATE.gamedataCardFn) continue;
+            try {
+              const rr = fn('Coronet_Virtude', 20);
+              if (isRealCardFx(rr) && (rr.buffPotency !== undefined || rr.buffpotency !== undefined)) {
+                STATE.gamedataRefineFn = fn;
+                break;
+              }
+            } catch (_) { /* ignore */ }
+          }
+        }
+        if (typeof STATE.gamedataCardFn === 'function') return true;
       } catch (_) { /* ignore */ }
     }
-    return false;
+    return typeof STATE.gamedataCardFn === 'function';
   }
 
   async function loadGameEsmModuleAsync(loaderFn) {
@@ -1757,8 +1814,9 @@
     return total;
   }
 
-  function scoreItemForHero(hero, item, slotKey, invMapOpt) {
+  function scoreItemForHero(hero, item, slotKey, invMapOpt, opts) {
     if (!hero || !item || typeof item !== 'object') return 0;
+    const o = opts || {};
     const role = getHeroRole(hero);
     const isMag = isHeroMagicOriented(hero);
     const w = ROLE_WEIGHTS[role] || ROLE_WEIGHTS.dps;
@@ -1767,7 +1825,7 @@
     const st = isPlainObject(item.stats) ? item.stats : item;
     const refine = getItemRefine(item);
     const rfx = resolveItemRefineFx(meta, refine);
-    const awkMul = 1 + getItemAwakening(item) * 0.08;
+    const awkMul = getAwakenMultiplier(item, meta.rarity);
     const rarityBonus = RARITY_SCORE_BONUS[meta.rarity] || 0;
     const refBaseScale = refine * (slotKey === 'rightHand' ? 14 : 6);
 
@@ -1795,7 +1853,12 @@
     const fxScore = scoreEffectMapForHero(meta.effects, w, role, isMag) + scoreEffectMapForHero(rfx, w, role, isMag) + extractNestedEffectBonus(item, w, role, isMag);
 
     let cardScore = 0;
-    if (Array.isArray(item.cards)) {
+    if (o.ignoreCards === true) {
+      const catHit = lookupCatalogItem(item);
+      const curCardsLen = Array.isArray(item.cards) ? item.cards.filter(Boolean).length : 0;
+      const maxCards = Math.max(curCardsLen, Math.round(num(item.slots !== undefined ? item.slots : (catHit ? catHit.maxCards : 0), 0)));
+      cardScore = maxCards * w.card * 0.5;
+    } else if (Array.isArray(item.cards)) {
       for (let ci = 0; ci < item.cards.length; ci++) {
         const cd = item.cards[ci];
         if (!cd) continue;
@@ -1899,39 +1962,78 @@
     return FALLBACK_PET_BUFFS[aegis] || {};
   }
 
+  const AWAKEN_RATE_BY_RARITY = { common: 0.03, uncommon: 0.04, rare: 0.05, epic: 0.08, legendary: 0.12, mythic: 0.18 };
+
+  function getAwakenMultiplier(item, rarity) {
+    const awk = Math.max(0, Math.min(10, getItemAwakening(item)));
+    if (awk <= 0) return 1;
+    const rate = AWAKEN_RATE_BY_RARITY[String(rarity || '').toLowerCase()] || 0.08;
+    return 1 + awk * rate;
+  }
+
+  // Exact official RagnaIdle X0 card effects (reworked vs. classic RO)
   const FALLBACK_CARD_STATS = {
-    DespairGodMorocc_Card: { atkpct: 15, matkpct: 15, bossdmg: 25, critdmg: 20 },
-    Orc_Load_Card: { atkpct: 12, reflect: 20, str: 5, hppct: 10 },
-    AngerMoonlight_Card: { critdmg: 22, crit: 6, hppct: 8, atkpct: 8 },
-    Eddga_Card: { critdmg: 20, hppct: 12, atkpct: 6, def: 15 },
-    Mummy_Card: { crit: 12, critdmg: 14, atkpct: 5 },
-    Mechaspider_Card: { atkpct: 10, str: 6, critdmg: 12 },
-    Big_Eggring_Card: { hppct: 10, critdmg: 10, flee: 15 },
-    Kobold_Card: { crit: 10, str: 4, buffpotency: 6 },
-    Natal_Hatii_Card: { hppct: 15, dmgred: 8, buffpotency: 8 },
-    Dark_Lord_Card: { matkpct: 10, cdr: 6, hppct: 10, buffpotency: 8 },
-    Skel_Worker_Card: { tam_medium: 15, atk: 20 },
+    DespairGodMorocc_Card: { atkpct: 40, bossdmg: 50, critdmg: 30, tam_small: 6, tam_medium: 6, tam_large: 6, hppct: -35 },
+    Mummy_Card: { dex: 5, raca_angel: 15 },
+    Skel_Worker_Card: { tam_medium: 15, atk: 5 },
+    Orc_Load_Card: { hppct: 30, def: 30, reflect: 20 },
+    AngerMoonlight_Card: { hppct: 25, dmgred: 8 },
+    Big_Eggring_Card: { hppct: 15, dmgred: 5, mdef: 20 },
+    Wander_Man_Card: { flee: 25, atkpct: 10 },
+    Eddga_Card: { hppct: 20, aspdpct: 15, atkpct: 12 },
+    Dark_Lord_Card: { vs_shadow: 20, atkpct: 10 },
+    Mechaspider_Card: { summondmg: 20, tam_large: 12 },
+    Mantis_Card: { str: 3, critdmg: 6 },
+    Kobold_Card: { crit: 4, str: 1, critdmg: 8 },
+    Zerom_Card: { dex: 3, longatk: 3 },
+    Vavayaga_Card: { buffpotency: 8 },
+    Chepet_Card: { cdr: 5 },
+    Natal_Hatii_Card: { bossdmg: 10 },
+    Hell_Poodle_Card: { reflect: 12, critdmg: 8 },
+    Lost_Dragon_Card: { guardmastery: 40, hpdmg: 10, raca_dragon: 15 },
+    Deviruchi_Card: { int: 8, mdef: 6 },
+    Pharaoh_Card: { matkpct: 15, magicdmg: 8 },
+    Sohee_Card: { hppct: 6, cdr: 2 },
+    B_Ygnizem_Card: { combomastery: 20, combodmg: 10, raca_demihuman: 12 },
+    Poring_Card: { luk: 2, flee: 1, hppct: 5 },
+    Petit_Card: { raca_dragon: 20 },
+    Strouf_Card: { raca_demon: 20 },
+    Mavka_Card: { flee: 12, vs_earth: 10 },
+    Stem_Worm_Card: { flee: 12, agi: 2, dmgred: 2 },
+    Hunter_Fly_Card: { str: 8, shortatk: 4 },
+    Kingporing_Card: { luk: 10, critdmg: 15 },
+    Orc_Hero_Card: { buffpotency: 15, tam_medium: 10 },
     Hydra_Card: { raca_demihuman: 20 },
     Abysmal_Knight_Card: { bossdmg: 25 },
-    Poring_Card: { luk: 2, flee: 1 },
-    Vavayaga_Card: { crit: 6, matkpct: 6, buffpotency: 5 },
-    Chepet_Card: { crit: 5, buffpotency: 4, agi: 3 },
-    Zerom_Card: { dex: 3 },
-    Mantis_Card: { str: 3 },
-    Sohee_Card: { maxsppct: 15, sp_pct: 15 },
-    B_Ygnizem_Card: { atkpct: 6, hppct: 6, str: 4 },
-    Wander_Man_Card: { flee: 20, agi: 3 },
-    Deviruchi_Card: { str: 2, agi: 2 },
-    Pharaoh_Card: { cdr: 8, maxsppct: 15 },
-    Hell_Poodle_Card: { hppct: 12, dmgred: 5 },
-    Lost_Dragon_Card: { dmgred: 8, hppct: 10 },
-    Mavka_Card: { matkpct: 6, flee: 10 },
-    Strouf_Card: { raca_demon: 20 },
-    Petit_Card: { raca_dragon: 20 },
     Dokebi_Card: { def: 5 },
     Turtle_General_Card: { atkpct: 20 },
     Drake_Card: { tam_large: 15, tam_medium: 15, tam_small: 15 },
     Phreeoni_Card: { crit: 10, hit: 50 },
+    Archangeling_Card: { buffpotency: 12, bossdmg: 10 },
+    Pyuriel_Card: { critdmg: 25, atkpct: 15, shortatk: 10, dmgred: -8 },
+    Daehyon_Card: { bossdmg: 35, atkpct: 20, hppct: 25 },
+    Kades_Card: { dmgred: 15, hppct: 50, reflect: 20, atkpct: 10, matkpct: 10 },
+    Gioia_Card: { matkpct: 25, cdr: 10, dmgred: -12 },
+    Natal_Ktullanux_Card: { bossdmg: 30, atkpct: 15, matkpct: 15, dmgred: 10 },
+  };
+
+  // Non-curated items whose effects come from gamedata Q5/rAthena table rather than ref/catalog.json
+  const FALLBACK_NONCURATED_ITEM_FX = {
+    Ultra_Light_MShield: { defpierce: 10, aspdpct: 7, dmgred: 2 },
+    Ring_: { str: 3, agi: 3, vit: 3, int: 3, dex: 3, luk: 3 },
+    aegis_490399: { str: 3, agi: 3, maxsp: 75, mdef: 15 },
+  };
+
+  // Official gamedata::Qr unique-effect caps (duplicate occurrences strip these keys)
+  const UNIQUE_EFFECT_CAPS = {
+    Glove_Of_Shura_Cobica: ['combodmg'],
+    Scarf_Of_Rebellion_Cobica: ['combodmg'],
+    Hero_Token_SKE_Cobica: ['combodmg'],
+    Pharaoh_Card: ['magicdmg'],
+    Kraken_Card: ['magicdmg'],
+    Wind_Ghost_Card: ['magicdmg'],
+    Dark_Priest_Card: ['magicdmg'],
+    Archangeling_Card: ['raca_dmg', 'bossdmg', 'buffpotency'],
   };
 
   function flattenCardEffectObj(raw) {
@@ -1945,8 +2047,8 @@
       const v = raw[k];
       if (typeof v === 'number' && Number.isFinite(v) && v !== 0 && kl !== 'identified') {
         out[kl] = v;
-      } else if (isPlainObject(v) && (kl === 'race' || kl === 'size' || kl === 'elem' || kl === 'element')) {
-        const prefix = kl === 'race' ? 'raca_' : (kl === 'size' ? 'tam_' : 'ele_');
+      } else if (isPlainObject(v) && (kl === 'race' || kl === 'size' || kl === 'elem' || kl === 'element' || kl === 'vsele')) {
+        const prefix = kl === 'race' ? 'raca_' : (kl === 'size' ? 'tam_' : (kl === 'vsele' ? 'vs_' : 'ele_'));
         const subKs = Object.keys(v);
         for (let si = 0; si < subKs.length; si++) {
           const sv = Number(v[subKs[si]]);
@@ -2132,12 +2234,17 @@
     bucket[k] = (bucket[k] || 0) + v;
   }
 
-  function collectHeroEquipmentStats(hero, invMap, overrideEquipBySlot, overrideGemsBySlot, targetProfile, save, overrideCardsBySlot) {
+  function collectHeroEquipmentStats(hero, invMap, overrideEquipBySlot, overrideGemsBySlot, targetProfile, save, overrideCardsBySlot, opts) {
+    const o = opts || {};
+    const ignoreCards = o.ignoreCards === true;
     const b = Object.create(null);
     const tp = targetProfile || {};
     const tRace = String(tp.race || '').toLowerCase();
     const tSize = String(tp.size || '').toLowerCase();
+    const tElem = String(tp.element || '').toLowerCase();
+    const seenUniqueCap = new Set();
     let cardCount = 0;
+    let cardSlotsTotal = 0;
     let gemCount = 0;
     let weaponAtk = 0;
     let weaponMatk = 0;
@@ -2146,10 +2253,16 @@
     let equipDef = 0;
     let equipMdef = 0;
 
-    const applyMap = (obj, mul) => {
+    const applyMap = (obj, mul, sourceAegis) => {
       if (!isPlainObject(obj)) return;
+      const capId = sourceAegis ? String(sourceAegis).replace(/_Selada$/i, '') : '';
+      const cappedKeys = (capId && UNIQUE_EFFECT_CAPS[capId]) ? UNIQUE_EFFECT_CAPS[capId] : null;
+      const isDup = !!(cappedKeys && seenUniqueCap.has(capId));
+      if (cappedKeys) seenUniqueCap.add(capId);
       const ks = Object.keys(obj);
       for (let i = 0; i < ks.length; i++) {
+        const kLow = ks[i].toLowerCase();
+        if (isDup && cappedKeys.indexOf(kLow) >= 0) continue;
         const v = Number(obj[ks[i]]);
         if (Number.isFinite(v) && v !== 0) addStatBucket(b, ks[i], v * mul);
       }
@@ -2164,7 +2277,7 @@
       const catSt = meta.catalogStats || {};
       const st = isPlainObject(it.stats) ? it.stats : it;
       const refine = getItemRefine(it);
-      const awkMul = 1 + getItemAwakening(it) * 0.08;
+      const awkMul = getAwakenMultiplier(it, meta.rarity);
       const isWeap = (sk === 'rightHand' || sk === 'leftHand') && (num(st.atk || catSt.atk, 0) + num(st.matk || catSt.matk, 0) > 0);
       const refScale = refine * (sk === 'rightHand' ? 18 : 8);
 
@@ -2186,18 +2299,18 @@
         const val = num(st[k], 0) || num(catSt[k], 0);
         if (val !== 0) addStatBucket(b, k, val * awkMul);
       });
-      if (meta.effects) applyMap(meta.effects, awkMul);
+      if (meta.effects) applyMap(meta.effects, awkMul, meta.aegis);
       const rfx = resolveItemRefineFx(meta, refine);
-      if (rfx) applyMap(rfx, awkMul);
+      if (rfx) applyMap(rfx, awkMul, meta.aegis);
 
       // Nested save v3 affixes / effects / rolls
       [it.affixes, it.effects, it.rolls].forEach((n) => {
-        if (isPlainObject(n)) applyMap(n, 1);
+        if (isPlainObject(n)) applyMap(n, 1, '');
         else if (Array.isArray(n)) {
           n.forEach((e) => {
             if (!isPlainObject(e)) return;
             if (e.stat && Number.isFinite(Number(e.val !== undefined ? e.val : e.value))) addStatBucket(b, e.stat, Number(e.val !== undefined ? e.val : e.value));
-            else applyMap(e, 1);
+            else applyMap(e, 1, '');
           });
         }
       });
@@ -2206,18 +2319,23 @@
       const marcos = getItemMarcos(it);
       for (let mi = 0; mi < marcos.length; mi++) {
         const mb = MARCO_COMBAT_BONUSES[String(marcos[mi] || '').toLowerCase()];
-        if (mb) applyMap(mb, 1);
+        if (mb) applyMap(mb, 1, '');
       }
 
-      // Socketed cards (with optional planned overrideCardsBySlot)
+      // Socketed cards (with optional planned overrideCardsBySlot & card-stripped mode)
       const ovCards = overrideCardsBySlot && Array.isArray(overrideCardsBySlot[sk]) ? overrideCardsBySlot[sk] : null;
       const cards = ovCards || (Array.isArray(it.cards) ? it.cards : []);
-      for (let ci = 0; ci < cards.length; ci++) {
-        const cd = cards[ci];
-        if (!cd) continue;
-        cardCount++;
-        const cStats = resolveCardStats(typeof cd === 'string' ? cd : getItemDefId(cd));
-        if (cStats) applyMap(cStats, 1);
+      const catHit = lookupCatalogItem(it);
+      cardSlotsTotal += Math.max(cards.filter(Boolean).length, Math.round(num(it.slots !== undefined ? it.slots : (catHit ? catHit.maxCards : 0), 0)));
+      if (!ignoreCards) {
+        for (let ci = 0; ci < cards.length; ci++) {
+          const cd = cards[ci];
+          if (!cd) continue;
+          cardCount++;
+          const cAegis = typeof cd === 'string' ? cd : getItemDefId(cd);
+          const cStats = resolveCardStats(cAegis);
+          if (cStats) applyMap(cStats, 1, cAegis);
+        }
       }
 
       // Socketed gems + virtual planned gems (also track T1 gem cap raises)
@@ -2285,6 +2403,7 @@
 
     const raceDmg = num(b.raca_dmg, 0) + (tRace ? num(b[`raca_${tRace}`], 0) : (num(b.raca_demon, 0) + num(b.raca_angel, 0) + num(b.raca_demihuman, 0)) * 0.35);
     const sizeDmg = num(b.tam_dmg, 0) + (tSize ? num(b[`tam_${tSize}`], 0) : (num(b.tam_large, 0) + num(b.tam_medium, 0) + num(b.tam_small, 0)) * 0.35);
+    const vsElemDmg = tElem ? (num(b[`vs_${tElem}`], 0) + num(b[`ele_${tElem}`], 0)) : 0;
 
     return {
       weaponAtk, weaponMatk, equipAtk, equipMatk, equipDef, equipMdef,
@@ -2292,7 +2411,7 @@
       atkPct: num(b.atkpct, 0) + num(b.atk_pct, 0),
       matkPct: num(b.matkpct, 0) + num(b.matk_pct, 0),
       bossDmg: num(b.bossdmg, 0) + num(b.boss_dmg, 0) + num(b.chefe, 0),
-      raceDmg, sizeDmg,
+      raceDmg, sizeDmg, vsElemDmg,
       shortAtk: num(b.shortatk, 0) + num(b.dano_perto, 0),
       longAtk: num(b.longatk, 0) + num(b.dano_longe, 0),
       skillAtkPct: num(b.skillatkpct, 0),
@@ -2302,12 +2421,15 @@
       dotDmg: num(b.dotdmg, 0) + num(b.dot_dmg, 0),
       magicDmg: num(b.magicdmg, 0) + num(b.dano_magico, 0),
       comboMastery: num(b.combomastery, 0) + num(b.combo_mastery, 0),
+      comboDmg: num(b.combodmg, 0) + num(b.combo_dmg, 0),
       guardMastery: num(b.guardmastery, 0) + num(b.guard_mastery, 0),
       defPierce: num(b.defpierce, 0) + num(b.def_pierce, 0),
       mdefPierce: num(b.mdefpierce, 0) + num(b.mdef_pierce, 0),
       crit: num(b.crit, 0),
       critDmg: num(b.critdmg, 0) + num(b.crit_dmg, 0),
+      aspdPct: num(b.aspdpct, 0) + num(b.aspd_pct, 0),
       cdr: num(b.cdr, 0) + num(b.cast, 0) * 0.5,
+      hpFlat: num(b.hp, 0),
       hpPct: num(b.hppct, 0) + num(b.hp_pct, 0),
       dmgRed: num(b.dmgred, 0) + num(b.dmg_red, 0),
       redGeral: num(b.redgeral, 0) + num(b.red_geral, 0),
@@ -2317,7 +2439,7 @@
       gemMdefPierceCap: num(b.gem_mdef_pierce, 0),
       gemCritCap: num(b.gem_crit, 0),
       petArchetype: num(b.pet_archetype, 0) / 100,
-      cardCount, gemCount,
+      cardCount, cardSlotsTotal, gemCount,
     };
   }
 
@@ -2330,37 +2452,48 @@
     const lv = Math.max(1, num(hero.baseLevel || hero.level, 100));
     const save = o.save || STATE.save;
     const tp = o.targetProfile || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
-    const eq = collectHeroEquipmentStats(hero, invMap, o.overrideEquipBySlot, o.overrideGemsBySlot, tp, save, o.overrideCardsBySlot);
+    const pb = isPlainObject(o.partyBuffs) ? o.partyBuffs : null;
+    const isBossMode = mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss' || mode === 'covil';
+    const eq = collectHeroEquipmentStats(hero, invMap, o.overrideEquipBySlot, o.overrideGemsBySlot, tp, save, o.overrideCardsBySlot, { ignoreCards: o.ignoreCards === true });
 
-    const effStr = d.str + eq.str;
-    const effInt = d.int + eq.int;
-    const effDex = d.dex + eq.dex;
-    const effLuk = d.luk + eq.luk;
+    const effStr = d.str + eq.str + (pb ? num(pb.str, 0) : 0);
+    const effInt = d.int + eq.int + (pb ? num(pb.int, 0) : 0);
+    const effDex = d.dex + eq.dex + (pb ? num(pb.dex, 0) : 0);
+    const effLuk = d.luk + eq.luk + (pb ? num(pb.luk, 0) : 0);
+    const effVit = d.vit + eq.vit + (pb ? num(pb.vit, 0) : 0);
     const baseStatAtk = isMag ? (effInt * 3.8 + effDex * 1.2 + lv * 2.2) : (effStr * 3.4 + effDex * 1.4 + lv * 2.2);
     const flatOff = isMag
       ? Math.max(num(st.matk, 0), baseStatAtk) + eq.weaponMatk + eq.equipMatk
       : Math.max(num(st.atk, 0), baseStatAtk) + eq.weaponAtk + eq.equipAtk;
-    const offPct = isMag ? eq.matkPct : eq.atkPct;
+    const offPct = (isMag ? eq.matkPct : eq.atkPct) + (pb ? num(isMag ? pb.matkPct : pb.atkPct, 0) : 0);
     const effectiveAtk = Math.max(120, flatOff * (1 + offPct / 100));
 
     // Core skill rotation DPS factor from ref/skills.json (supports overrideLoadout)
     let rotDpsFactor = 4.2;
     let elemVsMul = 1.0;
-    let passiveBossDmgPct = 0;
+    let passiveBossDmgPct = pb ? num(pb.bossDmg, 0) : 0;
     let passiveSummonDmgPct = 0;
+    let selfEngineSummonDmgPct = 0;
+    let selfAllElemDmgPct = pb ? num(pb.allElemDmg, 0) : 0;
+    let selfNeutralDmgPct = 0;
+    let selfCritPct = pb ? num(pb.crit, 0) : 0;
+    let selfCritDmgPct = pb ? num(pb.critDmg, 0) : 0;
+    let selfOffPct = 0;
     const skById = STATE.normalizedCatalog && STATE.normalizedCatalog.skills && STATE.normalizedCatalog.skills.byId ? STATE.normalizedCatalog.skills.byId : null;
     const loadoutObj = isPlainObject(o.overrideLoadout) ? o.overrideLoadout : (hero && isPlainObject(hero.loadout) ? hero.loadout : {});
     const core = Array.isArray(loadoutObj.cores) ? loadoutObj.cores : (Array.isArray(loadoutObj.core) ? loadoutObj.core : []);
+    const supports = Array.isArray(loadoutObj.supports) ? loadoutObj.supports : (Array.isArray(loadoutObj.support) ? loadoutObj.support : []);
     const passives = Array.isArray(loadoutObj.passives) ? loadoutObj.passives : (Array.isArray(loadoutObj.passive) ? loadoutObj.passive : []);
     const skLevels = isPlainObject(loadoutObj.levels) ? loadoutObj.levels : {};
     const targetElem = String(tp.element || '').trim().toLowerCase();
+    const effCdr = eq.cdr + (pb ? num(pb.cdr, 0) : 0);
     const cdrCapPct = Math.min(85, 65 + Math.min(20, eq.gemCdrCap));
     if (skById && core.length > 0) {
       let sum = 0;
       let valid = 0;
       let elemSum = 0;
       let elemCnt = 0;
-      const cdrFrac = Math.min(cdrCapPct / 100, Math.max(0, eq.cdr / 100));
+      const cdrFrac = Math.min(cdrCapPct / 100, Math.max(0, effCdr / 100));
       for (let i = 0; i < core.length; i++) {
         const skId = String(core[i] || '').trim();
         const sk = skById[skId.toLowerCase()];
@@ -2380,54 +2513,90 @@
       if (valid > 0) rotDpsFactor = Math.max(1.5, (sum / valid) * 1.45);
       if (elemCnt > 0) elemVsMul = Math.max(0.5, Math.min(2.0, elemSum / elemCnt));
     }
-    if (skById && passives.length > 0) {
-      const isBossMode = mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss' || mode === 'covil';
-      for (let pi = 0; pi < passives.length; pi++) {
-        const pid = String(passives[pi] || '').trim();
+    const applySkillEffects = (skillList, isSelfEngine) => {
+      if (!skById || !skillList.length) return;
+      for (let pi = 0; pi < skillList.length; pi++) {
+        const pid = String(skillList[pi] || '').trim();
         const psk = skById[pid.toLowerCase()];
         if (!psk || !Array.isArray(psk.effects)) continue;
+        if (isSelfEngine && (psk.isPartyBuff || psk.scope === 'party') && pb) continue; // already applied via partyBuffs
         const plv = num(skLevels[pid], 0) > 0 ? num(skLevels[pid], 1) : num(psk.maxLevel, 5);
         for (let ei = 0; ei < psk.effects.length; ei++) {
           const ef = psk.effects[ei];
-          if (isBossMode && ef.stat === 'boss_dmg') passiveBossDmgPct += ef.perLv * plv * 100;
-          else if (isBossMode && ef.stat === 'boss_dmg_por_membro') passiveBossDmgPct += ef.perLv * plv * PARTY_SIZE * 100;
-          else if (ef.stat === 'summon_dmg') passiveSummonDmgPct += ef.perLv * plv * 100;
+          const amt = ef.perLv * plv * 100;
+          if (isBossMode && ef.stat === 'boss_dmg') passiveBossDmgPct += amt;
+          else if (isBossMode && ef.stat === 'boss_dmg_por_membro') passiveBossDmgPct += amt * PARTY_SIZE;
+          else if (ef.stat === 'summon_dmg') {
+            if (isSelfEngine) selfEngineSummonDmgPct += amt;
+            else passiveSummonDmgPct += amt;
+          } else if (ef.stat === 'all_elem_dmg' || ef.stat === 'reproduce_flag') selfAllElemDmgPct += amt;
+          else if (ef.stat === 'neutral_dmg') selfNeutralDmgPct += amt * 0.4;
+          else if (ef.stat === 'crit') selfCritPct += ef.perLv * plv;
+          else if (ef.stat === 'crit_dmg') selfCritDmgPct += amt;
+          else if ((ef.stat === 'atk_pct' && !isMag) || (ef.stat === 'matk_pct' && isMag)) selfOffPct += amt;
         }
       }
-    }
+    };
+    applySkillEffects(passives, false);
+    applySkillEffects(supports, true);
 
     const posAtk = Math.max(eq.shortAtk, eq.longAtk);
     const masteryPct = isMag ? eq.elemMastery + eq.magicDmg * 0.5 : eq.dotMastery * 0.6 + eq.dotDmg * 0.3 + eq.comboMastery * 0.35;
-    const cardBonusMul = 1 + Math.min(20, eq.cardCount) * 0.04;
+    const cardBonusMul = o.ignoreCards === true
+      ? (1 + Math.min(20, eq.cardSlotsTotal) * 0.035)
+      : (1 + Math.min(20, eq.cardCount) * 0.04);
     const gemBonusMul = 1 + Math.min(20, eq.gemCount) * 0.025;
+    const aspdMul = 1 + Math.min(0.6, Math.max(-0.5, eq.aspdPct / 100)) * 0.45;
+    const elemBonusMul = (1 + Math.max(0, eq.vsElemDmg) / 100) * (1 + Math.max(0, selfAllElemDmgPct + selfNeutralDmgPct) / 100);
     const critRateCap = Math.min(1.0, 0.80 + Math.min(0.20, eq.gemCritCap / 100));
-    const critChance = Math.min(critRateCap, Math.max(0.05, (10 + effLuk * 0.3 + eq.crit) / 100));
+    const critChance = Math.min(critRateCap, Math.max(0.05, (10 + effLuk * 0.34 + eq.crit + selfCritPct) / 100));
     // Official gamedata::De squared crit factor (E * E)
-    const critE = 1 + critChance * (0.4 + Math.max(0, eq.critDmg) / 100);
+    const critE = 1 + critChance * (0.4 + Math.max(0, eq.critDmg + selfCritDmgPct) / 100);
     const critMul = critE * critE;
     const arch = evaluateHeroArchetype(hero, invMap);
-    const archBaseW = (arch.active ? (Math.min(100, arch.channelPct) / 100) * 0.35 : 0) + num(eq.petArchetype, 0);
+    const archChanBonus = arch.id === 'alcateia' ? (eq.summonDmg / 6.3)
+      : (arch.id === 'regencia' ? (eq.buffPot / 5.2)
+      : (arch.id === 'letalidade' ? (eq.critDmg / 9.3)
+      : (arch.id === 'harmonia' ? ((eq.elemMastery + eq.vsElemDmg) / 5.8)
+      : (arch.id === 'encadear' ? ((eq.comboMastery + eq.comboDmg) / 5.0)
+      : ((eq.guardMastery + eq.hpPct * 0.5) / 9.6)))));
+    const archBaseW = (arch.active ? Math.min(5.51, (Math.min(100, arch.channelPct) / 100) * 0.35 + Math.max(0, archChanBonus) * 0.025) : 0) + num(eq.petArchetype, 0);
     const archMul = archBaseW > 0 ? (1 + archBaseW) * (1 + archBaseW) : 1.0;
 
+    // Official Di()/kn(maxHp) summon survival uptime & squared summonDmg (W * W)
+    const pbMaxHpPct = pb ? num(pb.maxHpPct, 0) : 0;
+    const baseHeroHp = lv >= 100
+      ? (1500 + lv * 105) * (1 + effVit * 0.01) * (hero.reborn !== false ? 1.25 : 1)
+      : (40 + lv * 12 + effVit * 12) * (hero.reborn ? 1.25 : 1);
+    const heroMaxHp = Math.max(5000, baseHeroHp * (1 + Math.max(-0.7, (eq.hpPct + pbMaxHpPct) / 100)) + eq.hpFlat);
     const homunSpecies = o.overrideHomunSpecies || (hero && isPlainObject(hero.loadout) && isPlainObject(hero.loadout.companion) && isPlainObject(hero.loadout.companion.homun) ? String(hero.loadout.companion.homun.species || '') : '');
     const homunLv = homunSpecies ? resolveHeroHomunLevel(hero, homunSpecies) : 0;
     const hasSummonSkill = passives.indexOf('GN_CALLHOMUN') >= 0 || core.indexOf('GN_SUMMONPLANT') >= 0;
     let summonMul = 1.0;
     if (homunLv >= 100 || hasSummonSkill) {
-      const speciesBossBonus = (mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss' || mode === 'covil') && homunSpecies === 'eleanor' ? 1.32 : ((mode === 'abismo' || mode === 'torre') && homunSpecies === 'bayeri' ? 1.18 : 1.0);
-      const baseSummon = (homunLv >= 100 ? 0.08 + ((homunLv - 100) / 130) * 0.16 : 0.08) * speciesBossBonus;
-      const sumW = 1 + Math.max(0, eq.summonDmg + passiveSummonDmgPct) / 100;
-      summonMul = 1 + baseSummon * sumW * sumW;
+      const speciesBossBonus = isBossMode && homunSpecies === 'eleanor' ? 1.32 : ((mode === 'abismo' || mode === 'torre') && homunSpecies === 'bayeri' ? 1.18 : 1.0);
+      const plantBoost = core.indexOf('GN_SUMMONPLANT') >= 0 ? 0.14 : 0;
+      const baseSummon = (homunLv >= 100 ? 0.14 + ((homunLv - 100) / 130) * 0.20 : 0.10) * speciesBossBonus + plantBoost;
+      let knUptime = 1.0;
+      if (isBossMode) {
+        const petMaxHp = heroMaxHp * 0.55;
+        const bossHitRate = 8000 * (1 - Math.min(0.6, (eq.dmgRed + eq.redGeral) / 100)) * 0.45;
+        const petRatio = petMaxHp / Math.max(1, bossHitRate);
+        knUptime = Math.max(0.15, Math.min(1.0, petRatio / (petRatio + 6.0)));
+      }
+      const sumW = 1 + Math.max(0, eq.summonDmg + passiveSummonDmgPct + selfEngineSummonDmgPct) / 100;
+      summonMul = 1 + baseSummon * knUptime * sumW * sumW;
     }
 
     const targetDef = Math.max(0, num(isMag ? tp.mdef : tp.def, 180));
+    const pbPierce = pb ? num(isMag ? (pb.defPierce + pb.mdefPierce) : pb.defPierce, 0) : 0;
     const pierceCap = Math.min(100, 85 + Math.min(15, isMag ? eq.gemDefPierceCap + eq.gemMdefPierceCap : eq.gemDefPierceCap));
-    const pierce = Math.min(pierceCap, Math.max(0, isMag ? eq.mdefPierce : eq.defPierce));
+    const pierce = Math.min(pierceCap, Math.max(0, (isMag ? eq.mdefPierce : eq.defPierce) + pbPierce));
     const defMit = 1 / (1 + (targetDef * (1 - pierce / 100)) / 300);
 
     const roleMul = role === 'dps' ? 2.4 : (role === 'support' ? 0.52 : 0.42);
     const wbMul = (mode === 'wb_morroc' || mode === 'wb_freya') ? 1.35 : 1.0;
-    const rawDps = effectiveAtk * rotDpsFactor * elemVsMul * (1 + eq.skillAtkPct / 100) * (1 + (eq.bossDmg + passiveBossDmgPct) / 100) * (1 + eq.raceDmg / 100) * (1 + eq.sizeDmg / 100) * (1 + posAtk / 100) * (1 + masteryPct / 100) * cardBonusMul * gemBonusMul * critMul * archMul * summonMul * defMit * roleMul * wbMul;
+    const rawDps = effectiveAtk * (1 + selfOffPct / 100) * rotDpsFactor * elemVsMul * elemBonusMul * aspdMul * (1 + eq.skillAtkPct / 100) * (1 + (eq.bossDmg + passiveBossDmgPct) / 100) * (1 + eq.raceDmg / 100) * (1 + eq.sizeDmg / 100) * (1 + posAtk / 100) * (1 + masteryPct / 100) * cardBonusMul * gemBonusMul * critMul * archMul * summonMul * defMit * roleMul * wbMul;
     return Math.max(1, Math.round(rawDps * (1 + Math.min(0, heroIdx))));
   }
 
@@ -2439,63 +2608,93 @@
     const ovCardMap = o.overrideCardsByHeroId || null;
     const ovLoadMap = o.overrideLoadoutByHeroId || null;
     const ovHomunMap = o.overrideHomunByHeroId || null;
+    const ignoreCards = o.ignoreCards === true;
     const skById = STATE.normalizedCatalog && STATE.normalizedCatalog.skills && STATE.normalizedCatalog.skills.byId ? STATE.normalizedCatalog.skills.byId : null;
 
+    // Aggregate official zn(support)-scaled partyBuffs from party-scoped ENGINE skills
+    const partyBuffs = {
+      atkPct: 0, matkPct: 0, str: 0, int: 0, dex: 0, vit: 0, agi: 0, luk: 0,
+      crit: 0, critDmg: 0, allElemDmg: 0, maxHpPct: 0, defPierce: 0, mdefPierce: 0, cdr: 0, bossDmg: 0,
+    };
     let totalSupportAmp = 0;
-    const rows = members.map((m) => {
+    for (let mi = 0; mi < members.length; mi++) {
+      const m = members[mi];
+      if (m.role !== 'support') continue;
+      const ovEq = ovEqMap && ovEqMap[m.heroId] ? ovEqMap[m.heroId] : null;
+      const ovGm = ovGmMap && ovGmMap[m.heroId] ? ovGmMap[m.heroId] : null;
+      const ovCd = ovCardMap && ovCardMap[m.heroId] ? ovCardMap[m.heroId] : null;
+      const ovLd = ovLoadMap && ovLoadMap[m.heroId] ? ovLoadMap[m.heroId] : null;
+      const eq = collectHeroEquipmentStats(m.hero, invMap, ovEq, ovGm, tp, save, ovCd, { ignoreCards });
+      const ld = ovLd || (m.hero && isPlainObject(m.hero.loadout) ? m.hero.loadout : {});
+      const sups = Array.isArray(ld.supports) ? ld.supports : (Array.isArray(ld.support) ? ld.support : []);
+      const pas = Array.isArray(ld.passives) ? ld.passives : (Array.isArray(ld.passive) ? ld.passive : []);
+      const lvs = isPlainObject(ld.levels) ? ld.levels : {};
+      let passiveBuffPot = 0;
+      if (skById) {
+        for (let pi = 0; pi < pas.length; pi++) {
+          const psk = skById[String(pas[pi] || '').trim().toLowerCase()];
+          if (!psk || !Array.isArray(psk.effects)) continue;
+          const plv = num(lvs[pas[pi]], 0) > 0 ? num(lvs[pas[pi]], 5) : num(psk.maxLevel, 5);
+          for (let ei = 0; ei < psk.effects.length; ei++) {
+            if (psk.effects[ei].stat === 'buff_potency') passiveBuffPot += psk.effects[ei].perLv * plv;
+          }
+        }
+      }
+      const znCaster = 1 + Math.max(0, passiveBuffPot) + Math.max(0, eq.buffPot / 100);
+      let contrib = 0;
+      if (skById) {
+        for (let si = 0; si < sups.length; si++) {
+          const sk = skById[String(sups[si] || '').trim().toLowerCase()];
+          if (!sk || (!sk.isPartyBuff && sk.scope !== 'party')) continue;
+          const lv = num(lvs[sups[si]], 0) > 0 ? num(lvs[sups[si]], 5) : num(sk.maxLevel, 5);
+          if (Array.isArray(sk.effects) && sk.effects.length > 0) {
+            for (let ei = 0; ei < sk.effects.length; ei++) {
+              const ef = sk.effects[ei];
+              const v = ef.perLv * lv * znCaster;
+              if (ef.stat === 'atk_pct') { partyBuffs.atkPct += v * 100; contrib += v; }
+              else if (ef.stat === 'matk_pct') { partyBuffs.matkPct += v * 100; contrib += v; }
+              else if (ef.stat === 'str') { partyBuffs.str += v; contrib += v / 120; }
+              else if (ef.stat === 'int') { partyBuffs.int += v; contrib += v / 120; }
+              else if (ef.stat === 'dex') { partyBuffs.dex += v; contrib += v / 120; }
+              else if (ef.stat === 'vit') { partyBuffs.vit += v; }
+              else if (ef.stat === 'agi') { partyBuffs.agi += v; }
+              else if (ef.stat === 'luk') { partyBuffs.luk += v; }
+              else if (ef.stat === 'crit') { partyBuffs.crit += v; contrib += v * 0.012; }
+              else if (ef.stat === 'crit_dmg') { partyBuffs.critDmg += v * 100; contrib += v * 1.1; }
+              else if (ef.stat === 'all_elem_dmg' || ef.stat === 'reproduce_flag') { partyBuffs.allElemDmg += v * 100; contrib += v; }
+              else if (ef.stat === 'max_hp_pct') { partyBuffs.maxHpPct += v * 100; contrib += v * 0.25; }
+              else if (ef.stat === 'def_pierce_buff') { partyBuffs.defPierce += v * 100; contrib += v * 0.5; }
+              else if (ef.stat === 'mdef_pierce_buff') { partyBuffs.mdefPierce += v * 100; contrib += v * 0.5; }
+              else if (ef.stat === 'cdr_pct') { partyBuffs.cdr += v * 100; contrib += v * 0.5; }
+              else if (ef.stat === 'boss_dmg') { partyBuffs.bossDmg += v * 100; contrib += v; }
+            }
+          } else {
+            contrib += 0.14 * znCaster;
+          }
+        }
+      }
+      totalSupportAmp += (mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss') ? contrib : contrib * 0.72;
+    }
+
+    let modeDps = 0;
+    const byHeroId = Object.create(null);
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i];
       const ovEq = ovEqMap && ovEqMap[m.heroId] ? ovEqMap[m.heroId] : null;
       const ovGm = ovGmMap && ovGmMap[m.heroId] ? ovGmMap[m.heroId] : null;
       const ovCd = ovCardMap && ovCardMap[m.heroId] ? ovCardMap[m.heroId] : null;
       const ovLd = ovLoadMap && ovLoadMap[m.heroId] ? ovLoadMap[m.heroId] : null;
       const ovHm = ovHomunMap && ovHomunMap[m.heroId] ? ovHomunMap[m.heroId] : '';
-      const personalDps = estimateHeroDps(m.hero, m.heroIndex, invMap, mode, {
+      const eff = estimateHeroDps(m.hero, m.heroIndex, invMap, mode, {
         overrideEquipBySlot: ovEq, overrideGemsBySlot: ovGm, overrideCardsBySlot: ovCd,
         overrideLoadout: ovLd, overrideHomunSpecies: ovHm, targetProfile: tp, save,
+        partyBuffs, ignoreCards,
       });
-      if (m.role === 'support') {
-        const eq = collectHeroEquipmentStats(m.hero, invMap, ovEq, ovGm, tp, save, ovCd);
-        const arch = evaluateHeroArchetype(m.hero, invMap);
-        const regenciaBonus = arch.id === 'regencia' && arch.active ? (arch.channelPct / 100) * 0.28 : 0;
-        // Include active party-buff skills (e.g. CG_MARIONETTE, AB_CLEMENTIA, AB_ODINSMASTERY)
-        let partySkillAmp = 0;
-        const ld = ovLd || (m.hero && isPlainObject(m.hero.loadout) ? m.hero.loadout : {});
-        const sups = Array.isArray(ld.supports) ? ld.supports : (Array.isArray(ld.support) ? ld.support : []);
-        const lvs = isPlainObject(ld.levels) ? ld.levels : {};
-        if (skById) {
-          for (let si = 0; si < sups.length; si++) {
-            const sk = skById[String(sups[si] || '').trim().toLowerCase()];
-            if (!sk || (!sk.isPartyBuff && sk.scope !== 'party')) continue;
-            const lv = num(lvs[sups[si]], 0) > 0 ? num(lvs[sups[si]], 5) : num(sk.maxLevel, 5);
-            if (Array.isArray(sk.effects) && sk.effects.length > 0) {
-              for (let ei = 0; ei < sk.effects.length; ei++) {
-                const ef = sk.effects[ei];
-                if (ef.stat === 'atk_pct' || ef.stat === 'matk_pct' || ef.stat === 'boss_dmg') partySkillAmp += ef.perLv * lv * 0.9;
-                else if (ef.stat === 'str' || ef.stat === 'int' || ef.stat === 'dex') partySkillAmp += (ef.perLv * lv) / 120;
-                else if (ef.stat === 'crit' || ef.stat === 'crit_dmg') partySkillAmp += ef.perLv * lv * 0.012;
-                else partySkillAmp += 0.04;
-              }
-            } else {
-              partySkillAmp += 0.14;
-            }
-          }
-        }
-        const buffPotMul = 1 + Math.min(2.0, eq.buffPot / 100);
-        const buffAmp = (0.24 + partySkillAmp) * buffPotMul + regenciaBonus;
-        totalSupportAmp += (mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss') ? buffAmp : buffAmp * 0.72;
-      }
-      return { heroId: m.heroId, role: m.role, personalDps };
-    });
-
-    const partyMul = 1 + Math.min(5.5, totalSupportAmp);
-    let modeDps = 0;
-    const byHeroId = Object.create(null);
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const eff = Math.round(r.personalDps * (r.role === 'dps' ? partyMul : (1 + totalSupportAmp * 0.25)));
-      byHeroId[r.heroId] = eff;
+      byHeroId[m.heroId] = eff;
       modeDps += eff;
     }
-    return { modeDps: Math.max(1, modeDps), byHeroId, partyMul };
+    const partyMul = 1 + Math.max(0, totalSupportAmp);
+    return { modeDps: Math.max(1, modeDps), byHeroId, partyMul, partyBuffs };
   }
 
   function analyzeEquipOptimizations(save, opts) {
@@ -2505,6 +2704,8 @@
     const targetSet = Array.isArray(o.heroIndices) && o.heroIndices.length ? new Set(o.heroIndices) : null;
     const mode = VALID_MODES.indexOf(o.mode) >= 0 ? o.mode : getMode();
     const tp = o.targetProfile || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
+    const ovLoadByHero = o.overrideLoadoutByHeroId || null;
+    const ovHomunByHero = o.overrideHomunByHeroId || null;
     const reservedUids = new Set();
 
     const equippedUids = new Set();
@@ -2600,15 +2801,16 @@
           if (reservedUids.has(cand.uid) || heroOwnUids.has(cand.uid) || cand.fromHeroIndex === h) continue;
           if (!canHeroEquipItem(hero, cand.item, slot, invMap).ok) continue;
           checked++;
-          shortlist.push({ cand, preScore: scoreItemForHero(hero, cand.item, slot, invMap) });
+          shortlist.push({ cand, preScore: scoreItemForHero(hero, cand.item, slot, invMap, { ignoreCards: true }) });
         }
         if (shortlist.length === 0) continue;
         shortlist.sort((a, b) => b.preScore - a.preScore);
         const topCands = shortlist.slice(0, 16);
 
-        // Rank shortlisted candidates by ACTUAL evaluateTeamDps (squared crit, buffPotency, party multiplier)
+        // Rank shortlisted candidates by ACTUAL evaluateTeamDps CARD-STRIPPED so old cards never bias base gear choice
         const baseDps = evaluateTeamDps(save, activeMembers, invMap, mode, {
           targetProfile: tp, overrideEquipByHeroId: rollingEquipByHeroId,
+          overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero, ignoreCards: true,
         }).modeDps;
         const minAcceptDps = cur.item ? baseDps * 1.003 : baseDps;
         let best = null;
@@ -2620,6 +2822,7 @@
           rollingEquipByHeroId[heroId] = nextHeroOv;
           const trialDps = evaluateTeamDps(save, activeMembers, invMap, mode, {
             targetProfile: tp, overrideEquipByHeroId: rollingEquipByHeroId,
+            overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero, ignoreCards: true,
           }).modeDps;
           if (prevHeroOv) rollingEquipByHeroId[heroId] = prevHeroOv;
           else delete rollingEquipByHeroId[heroId];
@@ -2632,6 +2835,16 @@
         rollingEquipByHeroId[heroId][slot] = best.cand.item;
         reservedUids.add(best.cand.uid);
         heroOwnUids.add(best.cand.uid);
+        // Return displaced piece to freeBySlot so later party members can reuse it if it boosts team DPS
+        if (cur.item && cur.uid && classifyEquipSwapSafety(cur.item).eligible) {
+          const retEntry = { uid: cur.uid, item: cur.item, slot, fromHeroName: heroName, fromHeroIndex: h };
+          if (slot === 'acc1' || slot === 'acc2') {
+            freeBySlot.acc1.push(retEntry);
+            freeBySlot.acc2.push(retEntry);
+          } else {
+            freeBySlot[slot].push(retEntry);
+          }
+        }
         const dpsDelta = Math.max(100, Math.round(best.trialDps - baseDps));
         candidates.push({
           id: `${h}:${slot}:${cur.uid || 'empty'}:${best.cand.uid}`,
@@ -2653,37 +2866,169 @@
         });
       }
     }
-    return { candidates };
+
+    // Pass 2: cross-party pairwise swaps (e.g. moving buffPotency gear onto best buffer or crit boots onto DPS)
+    const getEffPiece = (mem, slotKey) => {
+      const ov = rollingEquipByHeroId[mem.heroId];
+      if (ov && ov[slotKey] !== undefined) return ov[slotKey];
+      return resolveEquipEntry(mem.hero, slotKey, invMap).item;
+    };
+    const uidOriginHero = new Map();
+    for (let h = 0; h < heroes.length; h++) {
+      const hn = getHeroName(heroes[h], h);
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const eq = resolveEquipEntry(heroes[h], CANONICAL_EQUIP_SLOTS[s], invMap);
+        if (eq.uid) uidOriginHero.set(eq.uid, hn);
+      }
+    }
+    const deltaByKey = new Map();
+    candidates.forEach((c) => deltaByKey.set(`${c.heroId}:${c.slotKey}:${c.toUid}`, c.estimatedDpsDelta));
+
+    for (let iter = 0; iter < 2; iter++) {
+      let swappedThisIter = false;
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        for (let i = 0; i < orderedMembers.length; i++) {
+          for (let j = i + 1; j < orderedMembers.length; j++) {
+            const mA = orderedMembers[i];
+            const mB = orderedMembers[j];
+            const itemA = getEffPiece(mA, slot);
+            const itemB = getEffPiece(mB, slot);
+            const uidA = itemA ? getItemUid(itemA) : '';
+            const uidB = itemB ? getItemUid(itemB) : '';
+            if (uidA === uidB || (!itemA && !itemB)) continue;
+            if (itemA && (!classifyEquipSwapSafety(itemA).eligible || !canHeroEquipItem(mB.hero, itemA, slot, invMap).ok)) continue;
+            if (itemB && (!classifyEquipSwapSafety(itemB).eligible || !canHeroEquipItem(mA.hero, itemB, slot, invMap).ok)) continue;
+            const baseDps = evaluateTeamDps(save, activeMembers, invMap, mode, {
+              targetProfile: tp, overrideEquipByHeroId: rollingEquipByHeroId,
+              overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero, ignoreCards: true,
+            }).modeDps;
+            const prevA = rollingEquipByHeroId[mA.heroId];
+            const prevB = rollingEquipByHeroId[mB.heroId];
+            const nextA = Object.assign({}, prevA || {});
+            const nextB = Object.assign({}, prevB || {});
+            nextA[slot] = itemB || null;
+            nextB[slot] = itemA || null;
+            rollingEquipByHeroId[mA.heroId] = nextA;
+            rollingEquipByHeroId[mB.heroId] = nextB;
+            const trialDps = evaluateTeamDps(save, activeMembers, invMap, mode, {
+              targetProfile: tp, overrideEquipByHeroId: rollingEquipByHeroId,
+              overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero, ignoreCards: true,
+            }).modeDps;
+            if (trialDps > baseDps * 1.003) {
+              swappedThisIter = true;
+              const dlt = Math.max(100, Math.round(trialDps - baseDps));
+              if (uidB) deltaByKey.set(`${mA.heroId}:${slot}:${uidB}`, dlt);
+              if (uidA) deltaByKey.set(`${mB.heroId}:${slot}:${uidA}`, dlt);
+            } else {
+              if (prevA) rollingEquipByHeroId[mA.heroId] = prevA;
+              else delete rollingEquipByHeroId[mA.heroId];
+              if (prevB) rollingEquipByHeroId[mB.heroId] = prevB;
+              else delete rollingEquipByHeroId[mB.heroId];
+            }
+          }
+        }
+      }
+      if (!swappedThisIter) break;
+    }
+
+    // Derive final deduplicated candidates directly from rollingEquipByHeroId vs initial equip (zero stale/duplicate UIDs)
+    const finalCandidates = [];
+    const emittedUids = new Set();
+    for (let mi = 0; mi < orderedMembers.length; mi++) {
+      const mem = orderedMembers[mi];
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const slot = CANONICAL_EQUIP_SLOTS[s];
+        const orig = resolveEquipEntry(mem.hero, slot, invMap);
+        const finItem = getEffPiece(mem, slot);
+        if (!finItem) continue;
+        const finUid = getItemUid(finItem);
+        if (!finUid || finUid === (orig.uid || '') || emittedUids.has(finUid)) continue;
+        emittedUids.add(finUid);
+        const fromHeroName = uidOriginHero.get(finUid) || '';
+        const estDelta = deltaByKey.get(`${mem.heroId}:${slot}:${finUid}`) || 100;
+        finalCandidates.push({
+          id: `${mem.heroIndex}:${slot}:${orig.uid || 'empty'}:${finUid}`,
+          category: 'equip',
+          heroIndex: mem.heroIndex,
+          heroId: mem.heroId,
+          heroName: mem.name,
+          slotKey: slot,
+          fromUid: orig.uid || null,
+          fromLabel: formatItemLabel(orig.item, { showStars: true }),
+          toUid: finUid,
+          toItemId: getItemDefId(finItem),
+          fromHeroName,
+          toLabel: `${formatItemLabel(finItem, { showStars: true })}${fromHeroName ? ` (${fromHeroName})` : ''}`,
+          estimatedDpsDelta: estDelta,
+          originPt: fromHeroName ? `tirar de ${fromHeroName}` : 'da bolsa',
+          originEn: fromHeroName ? `take from ${fromHeroName}` : 'from bag',
+          costZeny: 0,
+        });
+      }
+    }
+    return { candidates: finalCandidates };
   }
 
-  function planCardSwapsForTeam(save, members, equipSwaps, mode, targetProfile) {
+  function planCardSwapsForTeam(save, members, equipSwaps, mode, targetProfile, opts) {
+    const o = opts || {};
     const s = save || {};
     const heroes = Array.isArray(s.heroes) ? s.heroes : [];
     const inv = Array.isArray(s.inventory) ? s.inventory : [];
     const invMap = flushInventoryIndexSync(s);
     const bazarSet = extractActiveBazarUidSet(s, STATE.gameModuleCache);
-    const activeIds = new Set((members || []).map((m) => m.heroId));
     const swaps = Array.isArray(equipSwaps) ? equipSwaps : [];
     const tp = targetProfile || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
+    const tElem = String(tp.element || '').toLowerCase();
     const isBossMode = mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss' || mode === 'covil';
+    const ovLoadByHero = o.overrideLoadoutByHeroId || null;
+    const ovHomunByHero = o.overrideHomunByHeroId || null;
+    const skById = STATE.normalizedCatalog && STATE.normalizedCatalog.skills && STATE.normalizedCatalog.skills.byId ? STATE.normalizedCatalog.skills.byId : null;
 
-    // Build pool from loose cards in inventory + releasable cards on benched heroes
+    const equippedUids = new Set();
+    for (let h = 0; h < heroes.length; h++) {
+      for (let si = 0; si < CANONICAL_EQUIP_SLOTS.length; si++) {
+        const eq = resolveEquipEntry(heroes[h], CANONICAL_EQUIP_SLOTS[si], invMap);
+        if (eq.uid) equippedUids.add(eq.uid);
+      }
+    }
+
+    // Build deduplicated pool from ALL 4 safe sources:
+    // 1) Loose cards in inventory
+    // 2) Cards socketed inside unequipped gear sitting in inventory
+    // 3) Cards socketed on benched heroes' gear
+    // 4) Cards socketed on active party members' gear (including swapped-off pieces)
     const pool = [];
+    const seenInst = new Set();
+    const pushCardInst = (instKey, uid, aegis, fromHeroName, fromPieceUid, fromSlotKey) => {
+      if (!aegis || seenInst.has(instKey)) return;
+      const stats = resolveCardStats(aegis);
+      if (!stats) return;
+      seenInst.add(instKey);
+      pool.push({ instKey, uid, aegis, stats, fromHeroName, fromPieceUid, fromSlotKey, used: false });
+    };
+
     for (let i = 0; i < inv.length; i++) {
       const it = inv[i];
       if (!it || typeof it !== 'object') continue;
-      if (inferItemSlotAndKind(it).category !== 'card') continue;
       if (!classifyEquipSwapSafety(it, bazarSet).eligible) continue;
-      const aegis = getItemDefId(it);
-      if (!aegis) continue;
-      const stats = resolveCardStats(aegis);
-      if (!stats) continue;
-      pool.push({ uid: getItemUid(it), aegis, stats, fromHeroName: '', fromPieceUid: '', fromSlotKey: '', used: false });
+      const inf = inferItemSlotAndKind(it);
+      if (inf.category === 'card') {
+        const uid = getItemUid(it);
+        pushCardInst(`loose:${uid || i}`, uid, getItemDefId(it), '', '', '');
+      } else if (inf.category === 'equip' && Array.isArray(it.cards) && it.cards.length > 0) {
+        const pUid = getItemUid(it);
+        if (!pUid || equippedUids.has(pUid)) continue;
+        for (let ci = 0; ci < it.cards.length; ci++) {
+          const cd = it.cards[ci];
+          const aegis = typeof cd === 'string' ? cd : getItemDefId(cd);
+          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, 'bolsa', pUid, inf.slot || '');
+        }
+      }
     }
+
     for (let h = 0; h < heroes.length; h++) {
       const bh = heroes[h];
-      const hid = getHeroId(bh, h);
-      if (activeIds.has(hid)) continue;
       const eq = bh && isPlainObject(bh.equip) ? bh.equip : {};
       const bName = getHeroName(bh, h);
       Object.keys(eq).forEach((sk) => {
@@ -2691,40 +3036,80 @@
         if (!piece || typeof piece !== 'object' || !Array.isArray(piece.cards) || !piece.cards.length) return;
         if (!classifyEquipSwapSafety(piece, bazarSet).eligible) return;
         const pUid = getItemUid(piece);
+        if (!pUid) return;
         const normSk = normalizeSlotKey(sk) || sk;
         for (let ci = 0; ci < piece.cards.length; ci++) {
           const cd = piece.cards[ci];
           const aegis = typeof cd === 'string' ? cd : getItemDefId(cd);
-          if (!aegis) continue;
-          const stats = resolveCardStats(aegis);
-          if (!stats) continue;
-          pool.push({ uid: getItemUid(cd), aegis, stats, fromHeroName: bName, fromPieceUid: pUid, fromSlotKey: normSk, used: false });
+          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, bName, pUid, normSk);
         }
       });
     }
 
-    const scoreCard = (cardStats, hero, role, isMag) => {
+    const isHeroSummoner = (mem) => {
+      const ld = (ovLoadByHero && ovLoadByHero[mem.heroId]) || (mem.hero && isPlainObject(mem.hero.loadout) ? mem.hero.loadout : {});
+      const cores = Array.isArray(ld.cores) ? ld.cores : [];
+      const pas = Array.isArray(ld.passives) ? ld.passives : [];
+      const hasHomun = !!(mem.hero && isPlainObject(mem.hero.loadout) && isPlainObject(mem.hero.loadout.companion) && isPlainObject(mem.hero.loadout.companion.homun) && mem.hero.loadout.companion.homun.species);
+      return hasHomun || cores.indexOf('GN_SUMMONPLANT') >= 0 || pas.indexOf('GN_CALLHOMUN') >= 0;
+    };
+
+    const scoreCard = (cardStats, hero, role, isMag, summonerFlag) => {
       if (!cardStats) return 0;
       const w = ROLE_WEIGHTS[role] || ROLE_WEIGHTS.dps;
       let sc = scoreEffectMapForHero(cardStats, w, role, isMag);
-      if (isBossMode && tp.race && cardStats[`raca_${String(tp.race).toLowerCase()}`]) sc += cardStats[`raca_${String(tp.race).toLowerCase()}`] * (role === 'dps' ? 28 : 4);
-      if (isBossMode && tp.size && cardStats[`tam_${String(tp.size).toLowerCase()}`]) sc += cardStats[`tam_${String(tp.size).toLowerCase()}`] * (role === 'dps' ? 24 : 4);
-      if (role === 'dps') sc += num(cardStats.critdmg, 0) * 14 + num(cardStats.crit, 0) * 12 + num(cardStats.bossdmg, 0) * 16;
-      if (role === 'support') sc += num(cardStats.buffpotency, 0) * 45 + num(cardStats.cdr, 0) * 18;
+      if (isBossMode && tp.race && cardStats[`raca_${String(tp.race).toLowerCase()}`]) sc += cardStats[`raca_${String(tp.race).toLowerCase()}`] * (role === 'dps' ? 32 : 4);
+      if (isBossMode && tp.size && cardStats[`tam_${String(tp.size).toLowerCase()}`]) sc += cardStats[`tam_${String(tp.size).toLowerCase()}`] * (role === 'dps' ? 28 : 4);
+      if (tElem && (cardStats[`vs_${tElem}`] || cardStats[`ele_${tElem}`])) sc += num(cardStats[`vs_${tElem}`] || cardStats[`ele_${tElem}`], 0) * (role === 'dps' ? 28 : 4);
+      if (role === 'dps') {
+        sc += num(cardStats.critdmg, 0) * 18 + num(cardStats.crit, 0) * 14 + num(cardStats.bossdmg, 0) * 20;
+        if (summonerFlag) sc += num(cardStats.summondmg, 0) * 42 + num(cardStats.hppct, 0) * 14;
+      }
+      if (role === 'support') sc += num(cardStats.buffpotency, 0) * 65 + num(cardStats.cdr, 0) * 20;
       return sc;
     };
 
+    const supportBuffScore = (mem) => {
+      const ld = (ovLoadByHero && ovLoadByHero[mem.heroId]) || (mem.hero && isPlainObject(mem.hero.loadout) ? mem.hero.loadout : {});
+      const sups = Array.isArray(ld.supports) ? ld.supports : [];
+      let pts = sups.length;
+      if (skById) {
+        for (let si = 0; si < sups.length; si++) {
+          const sk = skById[String(sups[si] || '').trim().toLowerCase()];
+          if (sk && (sk.isPartyBuff || sk.scope === 'party')) pts += 10;
+        }
+      }
+      return pts;
+    };
+
+    const ovEqByHero = Object.create(null);
+    for (let si = 0; si < swaps.length; si++) {
+      const sw = swaps[si];
+      const meta = invMap.get(String(sw.toUid));
+      if (!meta) continue;
+      if (!ovEqByHero[sw.heroId]) ovEqByHero[sw.heroId] = Object.create(null);
+      ovEqByHero[sw.heroId][sw.slotKey] = meta.item;
+    }
+
     const roleOrder = { dps: 0, support: 1, tank: 2 };
-    const ordered = (members || []).slice().sort((a, b) => (roleOrder[a.role] ?? 1) - (roleOrder[b.role] ?? 1));
+    const ordered = (members || []).slice().sort((a, b) => {
+      const ra = roleOrder[a.role] ?? 1;
+      const rb = roleOrder[b.role] ?? 1;
+      if (ra !== rb) return ra - rb;
+      if (a.role === 'support') return supportBuffScore(b) - supportBuffScore(a);
+      return 0;
+    });
     const liberar = [];
     const cardSwaps = [];
     const byHeroSlot = Object.create(null);
+    const rollingCards = Object.create(null);
 
     for (let mi = 0; mi < ordered.length; mi++) {
       const mem = ordered[mi];
       const hero = mem.hero;
       const role = mem.role;
       const isMag = isHeroMagicOriented(hero);
+      const summonerFlag = isHeroSummoner(mem);
       for (let si = 0; si < CANONICAL_EQUIP_SLOTS.length; si++) {
         const sk = CANONICAL_EQUIP_SLOTS[si];
         const eqSw = swaps.find((x) => x.heroId === mem.heroId && x.slotKey === sk);
@@ -2733,52 +3118,102 @@
         const pieceUid = getItemUid(piece);
         if (!pieceUid || !classifyEquipSwapSafety(piece, bazarSet).eligible) continue;
         const curCards = (Array.isArray(piece.cards) ? piece.cards : []).filter(Boolean).map((c) => (typeof c === 'string' ? c : getItemDefId(c)));
-        const meta = resolveItemWeaponMeta(piece);
         const catHit = lookupCatalogItem(piece);
         const maxCards = Math.max(curCards.length, Math.round(num(piece.slots !== undefined ? piece.slots : (catHit ? catHit.maxCards : 0), 0)));
         if (maxCards <= 0) continue;
 
-        const nextCards = curCards.slice(0, maxCards);
-        while (nextCards.length < maxCards) nextCards.push('');
+        const aliveOnPiece = pool.filter((pc) => pc.fromPieceUid === pieceUid && !pc.used);
+        const slotKept = new Array(maxCards).fill(null);
+        for (let ci = 0; ci < Math.min(maxCards, curCards.length); ci++) {
+          const matchIdx = aliveOnPiece.findIndex((pc) => pc.aegis === curCards[ci] && !slotKept.includes(pc));
+          if (matchIdx >= 0) slotKept[ci] = aliveOnPiece[matchIdx];
+        }
+
+        const nextCards = slotKept.map((x) => (x ? x.aegis : ''));
         const toAdd = [];
         const toRemove = [];
         const origins = [];
         let changed = false;
 
         for (let ci = 0; ci < maxCards; ci++) {
-          const oldCard = nextCards[ci];
-          const oldScore = oldCard ? scoreCard(resolveCardStats(oldCard), hero, role, isMag) : 0;
-          let best = null;
-          let bestScore = oldCard ? oldScore * 1.15 : 0;
+          const kept = slotKept[ci];
+          const keptPre = kept ? scoreCard(kept.stats, hero, role, isMag, summonerFlag) : 0;
+          const shortlist = [];
+          const seenAegis = new Set();
           for (let pi = 0; pi < pool.length; pi++) {
             const pc = pool[pi];
-            if (pc.used || pc.aegis === oldCard) continue;
+            if (pc.used || pc.fromPieceUid === pieceUid) continue;
             if (!isCardCompatibleWithSlot({ aegis: pc.aegis }, sk)) continue;
-            const sc = scoreCard(pc.stats, hero, role, isMag);
-            if (sc > bestScore) { bestScore = sc; best = pc; }
+            if (seenAegis.has(pc.aegis)) continue;
+            seenAegis.add(pc.aegis);
+            shortlist.push({ pc, sc: scoreCard(pc.stats, hero, role, isMag, summonerFlag) });
           }
-          if (!best) continue;
-          best.used = true;
-          changed = true;
-          if (oldCard) toRemove.push(oldCard);
-          toAdd.push(best.aegis);
-          origins.push(best.fromHeroName || 'bolsa');
-          nextCards[ci] = best.aegis;
-          if (best.fromPieceUid) {
-            liberar.push({ uid: best.fromPieceUid, carta: best.aegis, fromHeroName: best.fromHeroName, fromSlotKey: best.fromSlotKey });
+          shortlist.sort((a, b) => b.sc - a.sc);
+          const topList = shortlist.slice(0, 10);
+
+          let best = null;
+          let bestDps = 0;
+          if (topList.length > 0) {
+            if (!rollingCards[mem.heroId]) rollingCards[mem.heroId] = Object.create(null);
+            const trialBase = nextCards.slice();
+            trialBase[ci] = kept ? kept.aegis : '';
+            rollingCards[mem.heroId][sk] = trialBase.filter(Boolean);
+            const keptDps = evaluateTeamDps(s, members, invMap, mode, {
+              targetProfile: tp, overrideEquipByHeroId: ovEqByHero,
+              overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
+              overrideHomunByHeroId: ovHomunByHero,
+            }).modeDps;
+            const thresholdDps = kept ? keptDps * 1.001 : keptDps;
+            bestDps = thresholdDps;
+            for (let ti = 0; ti < topList.length; ti++) {
+              const cand = topList[ti].pc;
+              const trialArr = nextCards.slice();
+              trialArr[ci] = cand.aegis;
+              rollingCards[mem.heroId][sk] = trialArr.filter(Boolean);
+              const tDps = evaluateTeamDps(s, members, invMap, mode, {
+                targetProfile: tp, overrideEquipByHeroId: ovEqByHero,
+                overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
+                overrideHomunByHeroId: ovHomunByHero,
+              }).modeDps;
+              if (tDps > bestDps || (Math.abs(tDps - keptDps) < 1 && !kept && topList[ti].sc > keptPre)) {
+                bestDps = tDps;
+                best = cand;
+              }
+            }
           }
+
+          if (best) {
+            best.used = true;
+            nextCards[ci] = best.aegis;
+            changed = true;
+            if (curCards[ci]) toRemove.push(curCards[ci]);
+            toAdd.push(best.aegis);
+            origins.push(best.fromHeroName || 'bolsa');
+            if (best.fromPieceUid) {
+              liberar.push({ uid: best.fromPieceUid, carta: best.aegis, fromHeroName: best.fromHeroName, fromSlotKey: best.fromSlotKey });
+            }
+          } else if (kept) {
+            kept.used = true;
+            nextCards[ci] = kept.aegis;
+          } else if (curCards[ci]) {
+            changed = true;
+            toRemove.push(curCards[ci]);
+          }
+          if (!rollingCards[mem.heroId]) rollingCards[mem.heroId] = Object.create(null);
+          rollingCards[mem.heroId][sk] = nextCards.filter(Boolean);
         }
 
         if (changed) {
           const finalCards = nextCards.filter(Boolean);
           if (!byHeroSlot[mem.heroId]) byHeroSlot[mem.heroId] = Object.create(null);
           byHeroSlot[mem.heroId][sk] = finalCards;
+          const nonBagOrigins = origins.filter((oName) => oName && oName !== 'bolsa');
           cardSwaps.push({
             heroIndex: mem.heroIndex, heroId: mem.heroId, heroName: mem.name, slotKey: sk,
             pieceUid, pieceLabel: formatItemLabel(piece, { showStars: true }),
             fromCards: curCards, toCards: finalCards, toAdd, toRemove,
-            originPt: origins.some((o) => o !== 'bolsa') ? `tirar de ${origins.filter((o) => o !== 'bolsa').join(', ')}` : 'da bolsa',
-            originEn: origins.some((o) => o !== 'bolsa') ? `from ${origins.filter((o) => o !== 'bolsa').join(', ')}` : 'from bag',
+            originPt: nonBagOrigins.length ? `tirar de ${nonBagOrigins.join(', ')}` : 'da bolsa',
+            originEn: nonBagOrigins.length ? `from ${nonBagOrigins.join(', ')}` : 'from bag',
           });
         }
       }
@@ -2822,9 +3257,11 @@
     });
 
     const isLearned = (id) => num(curLevels[id], 0) > 0 || curCores.indexOf(id) >= 0 || curSups.indexOf(id) >= 0 || curPass.indexOf(id) >= 0;
+    const firstLvCost = (sk) => (Array.isArray(sk.costPerLv) && sk.costPerLv.length > 0 ? Math.max(1, num(sk.costPerLv[0], 1)) : 1);
 
     const scoreCore = (sk) => {
-      if (isBossMode && (sk.isHeal || /HEAL|SANCTUARY|RESURRECT|BASILICA/i.test(sk.id))) return 10;
+      // Pure heal/resurrection skills belong at the bottom in boss DPS modes (HP_BASILICA stays an attack core!)
+      if (isBossMode && (sk.isHeal || /^(AC_HEAL|AL_HEAL|PR_SANCTUARY|PR_RESURRECTION)$/i.test(sk.id))) return 0.01;
       let sc = (Math.max(0.5, num(sk.multiplier, 1)) * Math.max(1, num(sk.hits, 1))) / Math.max(0.4, num(sk.cooldown, 2.5));
       if (sk.tier === '3') sc *= 1.35;
       const el = String(sk.element || '').toLowerCase();
@@ -2844,12 +3281,15 @@
         if (ef.stat === 'atk_pct' || ef.stat === 'matk_pct') sc += v * (isParty ? 650 : 250);
         else if (ef.stat === 'boss_dmg') sc += v * (isBossMode ? 550 : 120);
         else if (ef.stat === 'str' || ef.stat === 'int' || ef.stat === 'dex') sc += v * (isParty ? 3.5 : 1.5);
-        else if (ef.stat === 'crit' || ef.stat === 'crit_dmg') sc += v * 4.0;
+        else if (ef.stat === 'crit_dmg') sc += v * (isParty ? 1200 : 400);
+        else if (ef.stat === 'crit') sc += v * (isParty ? 18 : 6);
         else if (ef.stat === 'summon_dmg' || ef.stat === 'dot_dmg' || ef.stat === 'neutral_dmg') sc += v * 280;
+        else if (ef.stat === 'reproduce_flag') sc += isParty ? (140 + v * 650) : 20;
+        else if (ef.stat === 'max_hp_pct') sc += isParty ? 60 + v * 120 : 12;
         else if (ef.stat === 'aspd') sc += v * 0.4;
         else if (ef.stat === 'flee' || ef.stat === 'move_spd') sc += isBossMode ? 4 : 30;
       }
-      if (/MARIONETTE|CLEMENTIA|ODIN|HELLPLANT|MERCHMASTERY|SOULFALCON|SL_STAR/i.test(sk.id)) sc += 35;
+      if (/MARIONETTE|CLEMENTIA|ODIN|HELLPLANT|MERCHMASTERY|SOULFALCON|SL_STAR|MI_TALENT/i.test(sk.id)) sc += 35;
       if (!isLearned(sk.id)) sc *= 0.85;
       return sc;
     };
@@ -2860,37 +3300,58 @@
       for (let i = 0; i < efs.length; i++) {
         const ef = efs[i];
         const v = ef.perLv * Math.max(1, num(curLevels[sk.id], sk.maxLevel || 5));
-        if (ef.stat === 'boss_dmg') sc += isBossMode ? 120 + v * 500 : 15;
+        if (ef.stat === 'buff_potency') sc += role === 'support' ? (180 + v * 1400) : (10 + v * 60);
+        else if (ef.stat === 'boss_dmg') sc += isBossMode ? 120 + v * 500 : 15;
         else if (ef.stat === 'boss_dmg_por_membro') sc += isBossMode ? 140 + v * PARTY_SIZE * 500 : 15;
         else if (ef.stat === 'summon_dmg') sc += 40 + v * 160;
         else if (ef.stat === 'str_to_int' || ef.stat === 'int_to_str') sc += 90 + v * 200;
         else if (ef.stat === 'atk_pct' || ef.stat === 'matk_pct' || ef.stat === 'dot_dmg') sc += 30 + v * 150;
-        else if (ef.stat === 'max_sp_pct' || ef.stat === 'ghost_dmg') sc += isBossMode ? 12 : 35;
+        else if (ef.stat === 'shadow_dmg' || ef.stat === 'all_elem_dmg' || ef.stat === 'holy_dmg' || ef.stat === 'fire_dmg' || ef.stat === 'water_dmg' || ef.stat === 'wind_dmg' || ef.stat === 'earth_dmg') sc += 35 + v * 220;
+        else if (ef.stat === 'ghost_dmg') sc += 20 + v * 140;
+        else if (ef.stat === 'max_sp_pct') sc += isBossMode ? 10 : 35;
         else if (ef.stat === 'flat_matk') sc += role === 'dps' ? 18 : 8;
         else sc += 15;
       }
       if (isBossMode && /BOSSMASTERY|TK_POWER|EXORCISMMASTERY|CHEMMASTERY|CALLHOMUN/i.test(sk.id)) sc += 80;
+      if (role === 'support' && /MUSICMASTERY|LONGINGFREEDOM|SUPPORTMASTERY/i.test(sk.id)) sc += 120;
       if (sk.tier === '3') sc += 20;
-      if (!isLearned(sk.id) && freePts <= 0 && num(curLevels[sk.id], 0) === 0 && !/BOSSMASTERY|TK_POWER|EXORCISMMASTERY|MARIONETTE/i.test(sk.id)) sc *= 0.45;
+      if (!isLearned(sk.id) && freePts <= 0 && num(curLevels[sk.id], 0) === 0) sc *= 0.45;
       return sc;
     };
 
+    // Never slot an unlearned skill that cannot be learned with the hero's remaining freePts
+    let ptsBudget = freePts;
     const pickTop = (slotName, scorer, count, fallbackArr) => {
       const cands = eligible.filter((sk) => sk.slot === slotName);
       if (cands.length === 0) return fallbackArr.slice(0, count);
       cands.sort((a, b) => scorer(b) - scorer(a));
-      return cands.slice(0, count).map((x) => x.id);
+      const picked = [];
+      for (let i = 0; i < cands.length && picked.length < count; i++) {
+        const sk = cands[i];
+        if (isLearned(sk.id)) {
+          picked.push(sk.id);
+        } else if (ptsBudget >= firstLvCost(sk)) {
+          ptsBudget -= firstLvCost(sk);
+          picked.push(sk.id);
+        }
+      }
+      // If fewer than count picked, pad with already-learned skills from fallbackArr
+      for (let fi = 0; fi < fallbackArr.length && picked.length < count; fi++) {
+        if (picked.indexOf(fallbackArr[fi]) < 0) picked.push(fallbackArr[fi]);
+      }
+      return picked;
     };
 
-    const nextCores = pickTop('CORE', scoreCore, 3, curCores);
-    const nextSups = pickTop('ENGINE', scoreSupport, 2, curSups);
+    // Priority order for spending freePts: SPICE (boss passives) -> ENGINE (party buffs) -> CORE
     const nextPass = pickTop('SPICE', scorePassive, 3, curPass);
+    const nextSups = pickTop('ENGINE', scoreSupport, 2, curSups);
+    const nextCores = pickTop('CORE', scoreCore, 3, curCores);
 
-    // Recommend learning unlearned chosen skills (up to freePts when known, or flagged as recommendation)
+    // Spend available freePts: 1) learn unlearned chosen skills, 2) top up already-learned chosen skills (SPICE -> ENGINE -> CORE)
     const learn = [];
     const nextLevels = Object.assign({}, curLevels);
     let ptsLeft = freePts;
-    const chosen = nextCores.concat(nextSups, nextPass);
+    const chosen = nextPass.concat(nextSups, nextCores);
     for (let i = 0; i < chosen.length; i++) {
       const sid = chosen[i];
       const curLv = Math.round(num(nextLevels[sid], 0));
@@ -2899,19 +3360,49 @@
       if (!sk) continue;
       const maxLv = Math.max(1, num(sk.maxLevel, 5));
       const costs = Array.isArray(sk.costPerLv) && sk.costPerLv.length ? sk.costPerLv : [1];
-      let targetLv = maxLv;
-      if (freePts > 0) {
-        targetLv = 0;
-        for (let lv = 0; lv < maxLv; lv++) {
-          const c = num(costs[lv], 1);
-          if (ptsLeft >= c) { ptsLeft -= c; targetLv++; } else break;
-        }
+      let targetLv = 0;
+      for (let lv = 0; lv < maxLv; lv++) {
+        const c = num(costs[lv], 1);
+        if (ptsLeft >= c) { ptsLeft -= c; targetLv++; } else break;
       }
       if (targetLv > 0) {
         nextLevels[sid] = targetLv;
         learn.push({ skillId: sid, name: sk.name || sid, fromLv: 0, toLv: targetLv });
       }
     }
+    for (let i = 0; i < chosen.length && ptsLeft > 0; i++) {
+      const sid = chosen[i];
+      const curLv = Math.round(num(nextLevels[sid], 0));
+      const sk = eligible.find((x) => x.id === sid);
+      if (!sk || curLv <= 0) continue;
+      const maxLv = Math.max(1, num(sk.maxLevel, 5));
+      if (curLv >= maxLv) continue;
+      const costs = Array.isArray(sk.costPerLv) && sk.costPerLv.length ? sk.costPerLv : [1];
+      let targetLv = curLv;
+      for (let lv = curLv; lv < maxLv; lv++) {
+        const c = num(costs[lv], 1);
+        if (ptsLeft >= c) { ptsLeft -= c; targetLv++; } else break;
+      }
+      if (targetLv > curLv) {
+        nextLevels[sid] = targetLv;
+        learn.push({ skillId: sid, name: sk.name || sid, fromLv: curLv, toLv: targetLv });
+      }
+    }
+
+    const hasSummonChosen = chosen.indexOf('GN_CALLHOMUN') >= 0 || chosen.indexOf('GN_SUMMONPLANT') >= 0;
+    const hasPartyBuffChosen = nextSups.some((sid) => {
+      const sk = eligible.find((x) => x.id === sid);
+      return !!(sk && (sk.isPartyBuff || sk.scope === 'party'));
+    });
+    const archIdToOfficial = {
+      alcateia: 'INVOCADOR', letalidade: 'LETALIDADE', encadear: 'COMBO',
+      harmonia: 'ELEMENTAL', sentinela: 'GUARDIAO', regencia: 'REGENCIA',
+    };
+    const recommendedArchetype = hasSummonChosen
+      ? 'INVOCADOR'
+      : (role === 'support' && hasPartyBuffChosen
+        ? 'REGENCIA'
+        : String(curLo.arquetipo || archIdToOfficial[evaluateHeroArchetype(hero).id] || ''));
 
     const eqArr = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
     const changed = !eqArr(curCores, nextCores) || !eqArr(curSups, nextSups) || !eqArr(curPass, nextPass) || learn.length > 0;
@@ -2919,9 +3410,9 @@
     nextCores.concat(nextSups, nextPass).forEach((id) => {
       if (curCores.indexOf(id) < 0 && curSups.indexOf(id) < 0 && curPass.indexOf(id) < 0) diffNames.push(id);
     });
-    const summaryPt = changed ? `${diffNames.length ? `+${diffNames.slice(0, 3).join(', ')}` : 'reordenar cores'}${learn.length ? ` (aprender ${learn.length})` : ''}` : '';
-    const summaryEn = changed ? `${diffNames.length ? `+${diffNames.slice(0, 3).join(', ')}` : 'reorder cores'}${learn.length ? ` (learn ${learn.length})` : ''}` : '';
-    return { changed, cores: nextCores, supports: nextSups, passives: nextPass, levels: nextLevels, learn, summaryPt, summaryEn };
+    const summaryPt = changed ? `${diffNames.length ? `+${diffNames.slice(0, 3).join(', ')}` : 'reordenar cores'}${learn.length ? ` (aprender/upar ${learn.length})` : ''}` : '';
+    const summaryEn = changed ? `${diffNames.length ? `+${diffNames.slice(0, 3).join(', ')}` : 'reorder cores'}${learn.length ? ` (learn/upgrade ${learn.length})` : ''}` : '';
+    return { changed, cores: nextCores, supports: nextSups, passives: nextPass, levels: nextLevels, learn, recommendedArchetype, summaryPt, summaryEn };
   }
 
   function optimizeHeroCompanionForMode(hero, mode) {
@@ -3463,10 +3954,8 @@
     const members = (q.best && q.best.members) ? q.best.members : [];
     const heroIndices = members.map((m) => m.heroIndex);
     const tp = resolveCatalogTargetProfile(mode, o.target !== undefined ? o.target : getTarget()) || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
-    const eqPlan = analyzeEquipOptimizations(save, { heroIndices, members, mode, targetProfile: tp });
-    const items = eqPlan.candidates;
-    const cardPlan = planCardSwapsForTeam(save, members, items, mode, tp);
 
+    // Optimize skills & companion FIRST so equipment and card rankings reflect final party buffs & summons
     const skillPlan = Object.create(null);
     const companionPlan = Object.create(null);
     const ovLoadByHero = Object.create(null);
@@ -3480,6 +3969,15 @@
       companionPlan[m.heroId] = cp;
       if (cp.changed && cp.toSpecies) ovHomunByHero[m.heroId] = cp.toSpecies;
     }
+
+    const eqPlan = analyzeEquipOptimizations(save, {
+      heroIndices, members, mode, targetProfile: tp,
+      overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero,
+    });
+    const items = eqPlan.candidates;
+    const cardPlan = planCardSwapsForTeam(save, members, items, mode, tp, {
+      overrideLoadoutByHeroId: ovLoadByHero, overrideHomunByHeroId: ovHomunByHero,
+    });
 
     const beforeEval = evaluateTeamDps(save, members, invMap, mode, { targetProfile: tp });
     const draftReport = {
@@ -3585,12 +4083,13 @@
     if (typeof st.hydrateInventoryFromServer === 'function') { try { await st.hydrateInventoryFromServer(); } catch (_) { /* ignore */ } }
     if (Array.isArray(plan && plan.party) && typeof st.setParty === 'function') { st.setParty(plan.party); results.push('setParty'); }
 
-    // Liberate cards
+    // Liberate cards (search both equipped hero slots AND unequipped inventory)
     const unsocket = resolveExactGameRpc(esm, 'inv_unsocket_card');
     if (Array.isArray(plan && plan.liberar) && unsocket) {
       for (let i = 0; i < plan.liberar.length; i++) {
         const lib = plan.liberar[i];
-        const piece = (st.heroes || []).reduce((acc, h) => acc || Object.values(h.equip || {}).find((e) => e && e.uid === lib.uid), null);
+        const piece = (st.heroes || []).reduce((acc, h) => acc || Object.values((h && h.equip) || {}).find((e) => e && getItemUid(e) === lib.uid), null)
+          || (st.inventory || []).find((x) => x && getItemUid(x) === lib.uid);
         if (piece && Array.isArray(piece.cards)) {
           const pos = piece.cards.indexOf(lib.carta);
           if (pos >= 0) { await unsocket(lib.uid, pos + 1); results.push('inv_unsocket_card'); }
@@ -3598,7 +4097,7 @@
       }
     }
 
-    // Per-hero equip, cards, skills, loadout, species, stats
+    // Per-hero equip, cards, skills, loadout, archetype, species, stats
     const socketFn = resolveExactGameRpc(esm, 'inv_socket_card');
     if (Array.isArray(plan && plan.herois)) {
       for (let i = 0; i < plan.herois.length; i++) {
@@ -3608,12 +4107,15 @@
           Object.keys(hp.equip).forEach((sk) => { st.equipItem(hp.id, hp.equip[sk], sk); results.push('equipItem'); });
         }
         if (hp.cartas && socketFn) {
-          Object.keys(hp.cartas).forEach((pieceUid) => {
-            (hp.cartas[pieceUid] || []).forEach((cardAegis) => {
-              const cardObj = (st.inventory || []).find((x) => x && x.aegis === cardAegis);
-              if (cardObj) { socketFn(pieceUid, cardObj.uid); results.push('inv_socket_card'); }
-            });
-          });
+          const pUids = Object.keys(hp.cartas);
+          for (let pi = 0; pi < pUids.length; pi++) {
+            const pieceUid = pUids[pi];
+            const cardList = hp.cartas[pieceUid] || [];
+            for (let ci = 0; ci < cardList.length; ci++) {
+              const cardObj = (store.getState().inventory || []).find((x) => x && getItemDefId(x) === cardList[ci]);
+              if (cardObj) { await socketFn(pieceUid, getItemUid(cardObj)); results.push('inv_socket_card'); }
+            }
+          }
         }
         if (Array.isArray(hp.aprender) && typeof st.levelTreeSkill === 'function') {
           hp.aprender.forEach((ap) => {
@@ -3621,7 +4123,20 @@
             for (let lv = curLv; lv < num(ap.para, 0); lv++) { st.levelTreeSkill(hp.id, ap.skill); results.push('levelTreeSkill'); }
           });
         }
-        if (hp.loadout && typeof st.setLoadout === 'function') { st.setLoadout(hp.id, hp.loadout); results.push('setLoadout'); }
+        if (hp.loadout && typeof st.setLoadout === 'function') {
+          if (st.setLoadout.length >= 3) {
+            if (Array.isArray(hp.loadout.cores)) st.setLoadout(hp.id, 'core', hp.loadout.cores);
+            if (Array.isArray(hp.loadout.supports)) st.setLoadout(hp.id, 'support', hp.loadout.supports);
+            if (Array.isArray(hp.loadout.passives)) st.setLoadout(hp.id, 'passive', hp.loadout.passives);
+          } else {
+            st.setLoadout(hp.id, hp.loadout);
+          }
+          results.push('setLoadout');
+        }
+        if (hp.arquetipo && typeof st.travarArquetipo === 'function') {
+          st.travarArquetipo(hp.id, hp.arquetipo);
+          results.push('travarArquetipo');
+        }
         if (hp.especie && typeof st.setCompanionSpecies === 'function') { st.setCompanionSpecies(hp.id, hp.especie); results.push('setCompanionSpecies'); }
         if (hp.atributos && typeof st.allocStatMany === 'function' && hero) {
           Object.keys(hp.atributos).forEach((sk) => {
@@ -3750,62 +4265,69 @@
       const reasons = [];
 
       if (doEquip) {
-        if (items.length === 0) {
+        const hasSecondaryActions = !!(
+          (sim.cardPlan && Array.isArray(sim.cardPlan.swaps) && sim.cardPlan.swaps.length > 0) ||
+          (sim.skillPlan && Object.keys(sim.skillPlan).some((k) => sim.skillPlan[k] && (sim.skillPlan[k].changed || sim.skillPlan[k].recommendedArchetype))) ||
+          (sim.companionPlan && Object.keys(sim.companionPlan).some((k) => sim.companionPlan[k] && sim.companionPlan[k].changed))
+        );
+        if (items.length === 0 && (!stLive || !hasSecondaryActions)) {
           setStep('equip', 'done', 'Equipar itens (nenhuma troca pendente)', 'Equip items (no pending swaps)');
         } else {
           setStep('equip', 'running', `Equipar itens (0/${items.length})`, `Equip items (0/${items.length})`);
           updateProg(20, L(`Iniciando trocas... faltam ${items.length} item(ns).`, `Starting swaps... ${items.length} item(s) left.`), `Starting swaps... ${items.length} item(s) left.`);
-          if (stLive && typeof stLive.equipItem === 'function') {
+          if (stLive) {
             if (getWhoGoesMode() !== 'current_party' && typeof stLive.setParty === 'function') {
               const pIds = (sim.proposedTeamSlots || []).map((sl) => sl.heroId).filter(Boolean);
               if (pIds.length === PARTY_SIZE) { try { stLive.setParty(pIds); await waitMs(80); } catch (_) { /* ignore */ } }
             }
-            for (let i = 0; i < items.length; i++) {
-              const it = items[i];
-              const leftAfter = items.length - i - 1;
-              const pct = 20 + ((i + 1) / Math.max(1, items.length)) * (doGems ? 35 : 60);
-              setStep('equip', 'running', `Equipar itens (${i + 1}/${items.length})`, `Equip items (${i + 1}/${items.length})`);
-              updateProg(pct, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · faltam ${leftAfter}`, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · ${leftAfter} left`);
-              if (!it.heroId || !it.toUid || !it.slotKey) continue;
-              const curSt = esmStore.getState();
-              const targetUid = String(it.toUid);
-              // If item is currently equipped on another hero, unequip it first so game accepts equipItem.
-              if (typeof curSt.unequipSlot === 'function' && Array.isArray(curSt.heroes)) {
-                for (let bh = 0; bh < curSt.heroes.length; bh++) {
-                  const other = curSt.heroes[bh];
-                  if (!other || other.id === it.heroId || !isPlainObject(other.equip)) continue;
-                  const eqKeys = Object.keys(other.equip);
-                  for (let ek = 0; ek < eqKeys.length; ek++) {
-                    const sk = eqKeys[ek];
-                    const eqObj = other.equip[sk];
-                    if (eqObj && getItemUid(eqObj) === targetUid) {
-                      try { curSt.unequipSlot(other.id, sk); await waitMs(40); } catch (_) { /* ignore */ }
+            if (items.length > 0 && typeof stLive.equipItem === 'function') {
+              for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                const leftAfter = items.length - i - 1;
+                const pct = 20 + ((i + 1) / Math.max(1, items.length)) * (doGems ? 35 : 60);
+                setStep('equip', 'running', `Equipar itens (${i + 1}/${items.length})`, `Equip items (${i + 1}/${items.length})`);
+                updateProg(pct, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · faltam ${leftAfter}`, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · ${leftAfter} left`);
+                if (!it.heroId || !it.toUid || !it.slotKey) continue;
+                const curSt = esmStore.getState();
+                const targetUid = String(it.toUid);
+                if (typeof curSt.unequipSlot === 'function' && Array.isArray(curSt.heroes)) {
+                  for (let bh = 0; bh < curSt.heroes.length; bh++) {
+                    const other = curSt.heroes[bh];
+                    if (!other || other.id === it.heroId || !isPlainObject(other.equip)) continue;
+                    const eqKeys = Object.keys(other.equip);
+                    for (let ek = 0; ek < eqKeys.length; ek++) {
+                      const sk = eqKeys[ek];
+                      const eqObj = other.equip[sk];
+                      if (eqObj && getItemUid(eqObj) === targetUid) {
+                        try { curSt.unequipSlot(other.id, sk); await waitMs(40); } catch (_) { /* ignore */ }
+                      }
                     }
                   }
                 }
-              }
-              try {
-                curSt.equipItem(it.heroId, targetUid, it.slotKey, true);
-                await waitMs(60);
-                const afterHero = (esmStore.getState().heroes || []).find((h) => h && h.id === it.heroId);
-                const actualEq = afterHero && isPlainObject(afterHero.equip) ? afterHero.equip[it.slotKey] : null;
-                if (actualEq && getItemUid(actualEq) === targetUid) appliedEquip++;
-                else { skippedEquip++; reasons.push(`${it.heroName}:${it.slotKey}:nao_aceito`); }
-              } catch (_) {
-                skippedEquip++;
-                reasons.push(`${it.heroName}:${it.slotKey}:erro`);
+                try {
+                  curSt.equipItem(it.heroId, targetUid, it.slotKey, true);
+                  await waitMs(60);
+                  const afterHero = (esmStore.getState().heroes || []).find((h) => h && h.id === it.heroId);
+                  const actualEq = afterHero && isPlainObject(afterHero.equip) ? afterHero.equip[it.slotKey] : null;
+                  if (actualEq && getItemUid(actualEq) === targetUid) appliedEquip++;
+                  else { skippedEquip++; reasons.push(`${it.heroName}:${it.slotKey}:nao_aceito`); }
+                } catch (_) {
+                  skippedEquip++;
+                  reasons.push(`${it.heroName}:${it.slotKey}:erro`);
+                }
               }
             }
             if (typeof stLive.hydrateInventoryFromServer === 'function') { try { await stLive.hydrateInventoryFromServer(); await waitMs(100); } catch (_) { /* ignore */ } }
-            // Apply planned card swaps (unsocket + socket via PERMITIDAS exact RPCs)
+            // Apply planned card swaps (unsocket from heroes OR inventory + socket via PERMITIDAS exact RPCs)
             if (sim.cardPlan && Array.isArray(sim.cardPlan.swaps) && sim.cardPlan.swaps.length > 0) {
               const unsockRpc = resolveExactGameRpc(esmMod, 'inv_unsocket_card');
               const sockRpc = resolveExactGameRpc(esmMod, 'inv_socket_card');
+              const findPieceAny = (stAny, pUid) => (stAny.heroes || []).reduce((acc, h) => acc || Object.values((h && h.equip) || {}).find((e) => e && getItemUid(e) === pUid), null)
+                || (stAny.inventory || []).find((x) => x && getItemUid(x) === pUid);
               if (unsockRpc && Array.isArray(sim.cardPlan.liberar)) {
                 for (let li = 0; li < sim.cardPlan.liberar.length; li++) {
                   const lb = sim.cardPlan.liberar[li];
-                  const curSt = esmStore.getState();
-                  const pc = (curSt.heroes || []).reduce((acc, h) => acc || Object.values((h && h.equip) || {}).find((e) => e && getItemUid(e) === lb.uid), null);
+                  const pc = findPieceAny(esmStore.getState(), lb.uid);
                   if (pc && Array.isArray(pc.cards)) {
                     const pos = pc.cards.indexOf(lb.carta);
                     if (pos >= 0) { try { await unsockRpc(lb.uid, pos + 1); await waitMs(60); } catch (_) { /* ignore */ } }
@@ -3816,8 +4338,7 @@
                 for (let ci = 0; ci < sim.cardPlan.swaps.length; ci++) {
                   const cs = sim.cardPlan.swaps[ci];
                   if (unsockRpc && Array.isArray(cs.toRemove) && cs.toRemove.length > 0) {
-                    const curSt = esmStore.getState();
-                    const pc = (curSt.heroes || []).reduce((acc, h) => acc || Object.values((h && h.equip) || {}).find((e) => e && getItemUid(e) === cs.pieceUid), null);
+                    const pc = findPieceAny(esmStore.getState(), cs.pieceUid);
                     if (pc && Array.isArray(pc.cards)) {
                       for (let ri = 0; ri < cs.toRemove.length; ri++) {
                         const pos = pc.cards.indexOf(cs.toRemove[ri]);
@@ -3827,8 +4348,7 @@
                   }
                   for (let ai = 0; ai < (cs.toAdd || []).length; ai++) {
                     const cardAegis = cs.toAdd[ai];
-                    const curSt = esmStore.getState();
-                    const cardObj = (curSt.inventory || []).find((x) => x && getItemDefId(x) === cardAegis);
+                    const cardObj = (esmStore.getState().inventory || []).find((x) => x && getItemDefId(x) === cardAegis);
                     if (cardObj && getItemUid(cardObj)) {
                       try { await sockRpc(cs.pieceUid, getItemUid(cardObj)); await waitMs(60); } catch (_) { /* ignore */ }
                     }
@@ -3836,22 +4356,37 @@
                 }
               }
             }
-            // Apply optimized skill loadouts & learn free-point skills
-            if (sim.skillPlan && typeof stLive.setLoadout === 'function') {
+            // Apply optimized skill loadouts, learn/upgrade free-point skills & lock archetype
+            if (sim.skillPlan && (typeof stLive.setLoadout === 'function' || typeof stLive.travarArquetipo === 'function')) {
               const skIds = Object.keys(sim.skillPlan);
               for (let si = 0; si < skIds.length; si++) {
                 const hid = skIds[si];
                 const sp = sim.skillPlan[hid];
-                if (!sp || !sp.changed) continue;
-                if (typeof stLive.levelTreeSkill === 'function' && Array.isArray(sp.learn)) {
-                  for (let li = 0; li < sp.learn.length; li++) {
-                    const ap = sp.learn[li];
-                    for (let lv = num(ap.fromLv, 0); lv < num(ap.toLv, 0); lv++) {
-                      try { stLive.levelTreeSkill(hid, ap.skillId); } catch (_) { /* ignore */ }
+                if (!sp) continue;
+                if (sp.changed) {
+                  if (typeof stLive.levelTreeSkill === 'function' && Array.isArray(sp.learn)) {
+                    for (let li = 0; li < sp.learn.length; li++) {
+                      const ap = sp.learn[li];
+                      for (let lv = num(ap.fromLv, 0); lv < num(ap.toLv, 0); lv++) {
+                        try { stLive.levelTreeSkill(hid, ap.skillId); } catch (_) { /* ignore */ }
+                      }
                     }
                   }
+                  if (typeof stLive.setLoadout === 'function') {
+                    try {
+                      if (stLive.setLoadout.length >= 3) {
+                        stLive.setLoadout(hid, 'core', sp.cores);
+                        stLive.setLoadout(hid, 'support', sp.supports);
+                        stLive.setLoadout(hid, 'passive', sp.passives);
+                      } else {
+                        stLive.setLoadout(hid, { cores: sp.cores, supports: sp.supports, passives: sp.passives });
+                      }
+                    } catch (_) { /* ignore */ }
+                  }
                 }
-                try { stLive.setLoadout(hid, { cores: sp.cores, supports: sp.supports, passives: sp.passives }); } catch (_) { /* ignore */ }
+                if (sp.recommendedArchetype && typeof stLive.travarArquetipo === 'function') {
+                  try { stLive.travarArquetipo(hid, sp.recommendedArchetype); } catch (_) { /* ignore */ }
+                }
               }
             }
             // Apply homunculus species switch (e.g. bayeri -> eleanor for WB)
@@ -4065,8 +4600,11 @@
         .map((id) => [id, Math.round(num(lvSrc[id], 0))])
         .filter((p) => p[1] > 0);
 
-      const ascCount = Math.max(1, Math.min(999, Math.round(num(hero.ascensions, 1))));
-      const ascTier = Math.max(0, Math.min(999, Math.round(num(hero.ascAuto !== undefined ? hero.ascAuto : hero.ascTier, 0))));
+      const look = isPlainObject(hero.look) ? hero.look : null;
+      const hair = Math.max(1, Math.min(24, Math.round(num(look ? look.hair : hero.hair, 1))));
+      const hairColor = Math.max(0, Math.min(8, Math.round(num(look ? look.hairColor : hero.hairColor, 0))));
+      const mounted = (look ? !!look.mounted : !!hero.mounted) ? 1 : 0;
+      const outfit = (look ? num(look.outfit, 0) : num(hero.outfit, 0)) === 1 ? 1 : 0;
       const entry = {
         v: 1,
         c: String(hero.classKey || (clsObj ? clsObj.builderKey : 'Swordman|A|third')),
@@ -4074,9 +4612,12 @@
         s: [d.str, d.agi, d.vit, d.int, d.dex, d.luk],
         e,
         k,
-        l: [ascCount, ascTier, 0, 0],
         x: ascPairs,
       };
+      if (look || hair !== 1 || hairColor !== 0 || mounted || outfit) entry.l = [hair, hairColor, mounted, outfit];
+      const recArch = String((spHero && spHero.recommendedArchetype) || (hero.loadout && hero.loadout.arquetipo) || '').trim();
+      if (recArch) entry.a = recArch;
+      if (hero.loadout && hero.loadout.ramo === 'NIN') entry.r = 'NIN';
       if (isPlainObject(hero.loadout)) {
         const o = {};
         const coreArr = (spHero && spHero.changed && Array.isArray(spHero.cores)) ? spHero.cores : (Array.isArray(hero.loadout.cores) ? hero.loadout.cores : (Array.isArray(hero.loadout.core) ? hero.loadout.core : []));
@@ -4095,10 +4636,10 @@
             const hLv = resolveHeroHomunLevel(hero, targetSp);
             yObj.h = [targetSp, hLv >= 100 ? hLv : 100];
           }
-          if (typeof comp.elem === 'string' && comp.elem) yObj.elem = comp.elem;
-          if (typeof comp.turret === 'string' && comp.turret) yObj.turret = comp.turret;
-          if (typeof comp.brisa === 'string' && comp.brisa) yObj.brisa = comp.brisa;
-          if (typeof comp.talisma === 'string' && comp.talisma) yObj.talisma = comp.talisma;
+          if (typeof comp.elem === 'string' && comp.elem) yObj.e = comp.elem;
+          if (typeof comp.turret === 'string' && comp.turret) yObj.t = comp.turret;
+          if (typeof comp.brisa === 'string' && comp.brisa) yObj.b = comp.brisa;
+          if (typeof comp.talisma === 'string' && comp.talisma) yObj.k = comp.talisma;
           if (Object.keys(yObj).length) entry.y = yObj;
         }
       }
