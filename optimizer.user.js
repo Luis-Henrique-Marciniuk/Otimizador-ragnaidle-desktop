@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.1
-// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, readback de 6 dominios e tempo de licenca ativa.
+// @version      1.1.3
+// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas, Builder #z e tempo de licenca ativa.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
 // @run-at       document-idle
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.3';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -308,7 +308,9 @@
   function normalizeRole(r) { const x = String(r || '').trim().toLowerCase(); return VALID_ROLES.indexOf(x) >= 0 ? x : 'dps'; }
   function normalizeActiveTab(raw) { const t = String(raw || 'optimize').trim().toLowerCase(); return VALID_TABS.indexOf(t) >= 0 ? t : 'optimize'; }
   function postDesktop(type, payload) {
-    try { window.chrome.webview.postMessage(Object.assign({ source: HOST_SOURCE, type }, payload || {})); } catch (_) { /* ignore */ }
+    try {
+      window.chrome.webview.postMessage(JSON.stringify(Object.assign({ source: HOST_SOURCE, type }, payload || {})));
+    } catch (_) { /* ignore */ }
   }
   function safeSection(name, fn, fallback) {
     try { return fn(); } catch (err) {
@@ -347,6 +349,9 @@
     saveUuidMasked: '',
     saveSeq: null,
     worldEpoch: null,
+    saveSource: 'localStorage',
+    lastSaveRefreshAt: 0,
+    lastEquipUidSig: '',
     rawHash: '',
     rawLength: 0,
     save: null,
@@ -426,14 +431,79 @@
 
   function findActiveSaveKey() {
     try {
-      const best = [];
+      // Prefer game's own active owner pointer (not an auth token) when present and valid.
+      const owner = String(lsRawGet('idle-ragnarok-owner') || '').trim();
+      if (owner && owner.toLowerCase() !== 'guest') {
+        const ownerKey = `${SAVE_PREFIX}${owner}`;
+        const ownerRaw = lsRawGet(ownerKey);
+        if (ownerRaw && ownerRaw.length > 10) return ownerKey;
+      }
+      let bestKey = '';
+      let bestSeq = -1;
+      let bestTick = -1;
+      let bestLen = -1;
       for (let i = 0; i < window.localStorage.length; i++) {
         const k = window.localStorage.key(i);
         if (!k || !k.startsWith(SAVE_PREFIX) || k.endsWith('::guest')) continue;
-        best.push(k);
+        const raw = lsRawGet(k);
+        if (!raw) continue;
+        const seqM = raw.match(/"saveSeq"\s*:\s*(\d+)/);
+        const tickM = raw.match(/"lastTick"\s*:\s*(\d+)/);
+        const seq = seqM ? Number(seqM[1]) : 0;
+        const tick = tickM ? Number(tickM[1]) : 0;
+        const len = raw.length;
+        if (
+          !bestKey ||
+          seq > bestSeq ||
+          (seq === bestSeq && tick > bestTick) ||
+          (seq === bestSeq && tick === bestTick && len > bestLen)
+        ) {
+          bestKey = k;
+          bestSeq = seq;
+          bestTick = tick;
+          bestLen = len;
+        }
       }
-      return best[0] || '';
+      return bestKey;
     } catch (_) { return ''; }
+  }
+
+  function readLiveEsmStoreSnapshot() {
+    const store = resolveNativeGameStore(STATE.gameModuleCache);
+    if (!store || typeof store.getState !== 'function') return null;
+    try {
+      const st = store.getState();
+      if (!st || !Array.isArray(st.heroes) || st.heroes.length === 0 || !Array.isArray(st.inventory)) return null;
+      return {
+        heroes: st.heroes,
+        inventory: st.inventory,
+        party: st.party,
+        matFav: st.matFav,
+        saveSeq: st.saveSeq,
+        worldEpoch: st.worldEpoch,
+        lastTick: st.lastTick,
+        currentMap: st.currentMap,
+        ascension: st.ascension,
+        ascensionCrystals: st.ascensionCrystals,
+        vocationCrystals: st.vocationCrystals,
+        bazarListings: st.bazarListings,
+      };
+    } catch (_) { return null; }
+  }
+
+  function buildEquipUidSig(save) {
+    const heroes = save && Array.isArray(save.heroes) ? save.heroes : [];
+    const parts = [];
+    for (let h = 0; h < heroes.length; h++) {
+      const eq = heroes[h] && isPlainObject(heroes[h].equip) ? heroes[h].equip : {};
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const sk = CANONICAL_EQUIP_SLOTS[s];
+        const v = eq[sk];
+        if (!v) continue;
+        parts.push(`${h}:${sk}:${typeof v === 'object' ? getItemUid(v) : String(v)}:${typeof v === 'object' ? getItemRefine(v) : 0}:${typeof v === 'object' ? getItemAwakening(v) : 0}`);
+      }
+    }
+    return fastHash(parts.join('|'));
   }
 
   function extractSaveMeta(save) {
@@ -477,33 +547,74 @@
 
   function readSaveReadOnly(force) {
     const key = findActiveSaveKey();
-    if (!key) {
+    const raw = key ? lsRawGet(key) : null;
+    let parsed = null;
+    let hash = '';
+    let rawLen = 0;
+    if (raw && raw.length <= 15 * 1024 * 1024) {
+      hash = fastHash(raw);
+      rawLen = raw.length;
+      try {
+        const obj = JSON.parse(raw);
+        if (isPlainObject(obj)) parsed = obj;
+      } catch (_) { parsed = null; }
+    }
+
+    const live = readLiveEsmStoreSnapshot();
+    let useLive = false;
+    if (live) {
+      if (!parsed) {
+        useLive = true;
+      } else {
+        const localSeq = num(parsed.saveSeq, 0);
+        const liveSeq = num(live.saveSeq, 0);
+        const localTick = num(parsed.lastTick, 0);
+        const liveTick = num(live.lastTick, 0);
+        const localInvLen = Array.isArray(parsed.inventory) ? parsed.inventory.length : 0;
+        if (liveSeq >= localSeq || liveTick > localTick || live.inventory.length !== localInvLen) {
+          useLive = true;
+        }
+      }
+    }
+
+    const effective = useLive ? Object.assign({}, parsed || {}, live) : parsed;
+    if (!effective) {
       STATE.saveKey = '';
       STATE.save = null;
+      STATE.saveSource = 'localStorage';
       return { found: false, dirty: false, save: null };
     }
-    const raw = lsRawGet(key);
-    if (!raw || raw.length > 15 * 1024 * 1024) return { found: false, dirty: false, save: null };
-    const hash = fastHash(raw);
-    if (!force && key === STATE.saveKey && hash === STATE.rawHash && STATE.save) {
+
+    const eqSig = buildEquipUidSig(effective);
+    const invLen = Array.isArray(effective.inventory) ? effective.inventory.length : 0;
+    const effSeq = effective.saveSeq !== undefined ? num(effective.saveSeq, null) : null;
+    const effSource = useLive ? 'live_esm_store' : 'localStorage';
+    const effHash = useLive ? fastHash(`${hash}|${String(effSeq)}|${invLen}|${eqSig}`) : hash;
+
+    if (
+      !force &&
+      key === STATE.saveKey &&
+      effHash === STATE.rawHash &&
+      eqSig === STATE.lastEquipUidSig &&
+      effSource === STATE.saveSource &&
+      STATE.save
+    ) {
       return { found: true, dirty: false, save: STATE.save };
     }
-    try {
-      const parsed = JSON.parse(raw);
-      if (!isPlainObject(parsed)) return { found: false, dirty: false, save: null };
-      const meta = extractSaveMeta(parsed);
-      STATE.saveKey = key;
-      STATE.saveUuidMasked = maskUuid(key.slice(SAVE_PREFIX.length));
-      STATE.saveSeq = meta.saveSeq;
-      STATE.worldEpoch = meta.worldEpoch;
-      STATE.rawHash = hash;
-      STATE.rawLength = raw.length;
-      STATE.save = parsed;
-      auditGameStorageKeys(key);
-      return { found: true, dirty: true, save: parsed };
-    } catch (_) {
-      return { found: false, dirty: false, save: null };
-    }
+
+    const meta = extractSaveMeta(effective);
+    STATE.saveKey = key;
+    STATE.saveUuidMasked = key ? maskUuid(key.slice(SAVE_PREFIX.length)) : 'esm';
+    STATE.saveSeq = meta.saveSeq;
+    STATE.worldEpoch = meta.worldEpoch;
+    STATE.saveSource = effSource;
+    STATE.lastSaveRefreshAt = Date.now();
+    STATE.lastEquipUidSig = eqSig;
+    STATE.rawHash = effHash;
+    STATE.rawLength = rawLen;
+    STATE.save = effective;
+    auditGameStorageKeys(key);
+    return { found: true, dirty: true, save: effective };
   }
 
   // ------------------------------------------------ Catalog Sync & Schema Check
@@ -732,15 +843,67 @@
     return SLOT_ALIASES[k] || (CANONICAL_EQUIP_SLOTS.indexOf(String(raw || '')) >= 0 ? String(raw) : '');
   }
 
+  const MARCO_NAME_MAP = {
+    baluarte: 'Baluarte', vigor: 'Vigor', regencia: 'Regencia', espinhos: 'Espinhos',
+    barreira: 'Barreira', furia: 'Furia', letalidade: 'Letalidade', harmonia: 'Harmonia',
+    sentinela: 'Sentinela', alcateia: 'Alcateia', encadear: 'Encadear',
+  };
+  function normalizeMarcoName(raw) {
+    if (!raw) return '';
+    if (typeof raw === 'object') {
+      raw = raw.trait || raw.name || raw.id || raw.key || '';
+    }
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const low = s.toLowerCase();
+    return MARCO_NAME_MAP[low] || (s.charAt(0).toUpperCase() + s.slice(1));
+  }
   function getItemRefine(it) { return Math.max(0, Math.round(num(it && (it.refine !== undefined ? it.refine : it.ref), 0))); }
-  function getItemAwakening(it) { return Math.max(0, Math.min(10, Math.round(num(it && (it.awakening !== undefined ? it.awakening : (it.stars !== undefined ? it.stars : it.despertar)), 0)))); }
+  function getItemAwakening(it) {
+    if (!it || typeof it !== 'object') return 0;
+    const cands = [it.awaken, it.awakening, it.stars, it.star, it.despertar, it.awk];
+    for (let i = 0; i < cands.length; i++) {
+      const v = cands[i];
+      if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v))) {
+        return Math.max(0, Math.min(10, Math.round(Number(v))));
+      }
+    }
+    return 0;
+  }
+  function getItemMarcos(it) {
+    if (!it || typeof it !== 'object') return [];
+    const src = it.awakenTraits !== undefined ? it.awakenTraits : (it.marcos !== undefined ? it.marcos : it.milestones);
+    if (!src) return [];
+    if (Array.isArray(src)) {
+      return src.map((x) => normalizeMarcoName(x));
+    }
+    if (isPlainObject(src)) {
+      return [3, 6, 9].map((tier) => normalizeMarcoName(src[tier] !== undefined ? src[tier] : src[String(tier)]));
+    }
+    return [];
+  }
   function getItemUid(it) { return it && typeof it === 'object' ? String(it.uid || it.id || '') : (it !== null && it !== undefined ? String(it) : ''); }
   function getItemDefId(it) { return it && typeof it === 'object' ? String(it.aegis || it.defId || it.itemId || it.name || '').trim() : String(it || '').trim(); }
-  function formatItemLabel(it) {
+  function lookupCatalogItem(it) {
+    const cat = STATE.normalizedCatalog;
+    const byId = cat && cat.items && cat.items.byId ? cat.items.byId : null;
+    if (!byId || !it || typeof it !== 'object') return null;
+    const keys = [it.aegis, it.defId, it.id];
+    for (let i = 0; i < keys.length; i++) {
+      if (!keys[i]) continue;
+      const hit = byId[String(keys[i]).trim().toLowerCase()];
+      if (hit && typeof hit === 'object') return hit;
+    }
+    return null;
+  }
+  function formatItemLabel(it, opts) {
     if (!it) return L('(vazio)', '(empty)');
     const rf = getItemRefine(it);
-    const nm = String(it.name || it.aegis || it.defId || it.uid || '?');
-    return rf > 0 ? `+${rf} ${nm}` : nm;
+    const catHit = lookupCatalogItem(it);
+    const nm = String((catHit && catHit.name) || it.name || it.aegis || it.defId || it.uid || '?');
+    const star = (opts && opts.showStars) ? getItemAwakening(it) : 0;
+    const base = rf > 0 ? `+${rf} ${nm}` : nm;
+    return star > 0 ? `${base} ★${star}` : base;
   }
 
   function extractActiveBazarUidSet(save, esmMod) {
@@ -794,9 +957,15 @@
       return { eligible: false, vetoReason: 'matFav' };
     }
     if (item.identified === false) return { eligible: false, vetoReason: 'unidentified' };
-    const minRef = minRefineOpt !== undefined ? num(minRefineOpt, getMinRefineProtect()) : getMinRefineProtect();
-    if (getItemRefine(item) >= minRef) return { eligible: false, vetoReason: 'minRefineProtect' };
+    const minRef = minRefineOpt === Infinity
+      ? Infinity
+      : (minRefineOpt !== undefined ? num(minRefineOpt, getMinRefineProtect()) : getMinRefineProtect());
+    if (Number.isFinite(minRef) && getItemRefine(item) >= minRef) return { eligible: false, vetoReason: 'minRefineProtect' };
     return { eligible: true, vetoReason: '' };
+  }
+
+  function classifyEquipSwapSafety(item, bazarSetOpt) {
+    return classifyItemSafety(item, Infinity, bazarSetOpt);
   }
 
   function inferItemSlotAndKind(item) {
@@ -869,18 +1038,22 @@
   }
 
   function resolveItemWeaponMeta(item) {
-    if (!item || typeof item !== 'object') return { subType: '', loc: '', locLow: '', reqLv: 0, onlyClass: '', onlyLine: '', effects: null, jobs: null };
+    if (!item || typeof item !== 'object') return { subType: '', loc: '', locLow: '', reqLv: 0, onlyClass: '', onlyLine: '', effects: null, refineFx: null, rarity: '', catalogStats: null, catalogName: '', jobs: null };
     let subType = String(item.subType || item.sub || item.weaponType || '').trim().toLowerCase();
     let loc = String(item.loc || '').trim();
     let reqLv = Math.max(0, Math.round(num(item.reqLv, 0)));
     let onlyClass = String(item.onlyClass || '').trim();
     let onlyLine = String(item.onlyLine || '').trim();
     let effects = isPlainObject(item.effects) ? item.effects : null;
+    let refineFx = isPlainObject(item.refineFx) ? item.refineFx : null;
+    let rarity = String(item.rarity || '').trim().toLowerCase();
+    let catalogStats = null;
+    let catalogName = '';
     const rawJobs = item.jobs || item.allowedJobs || item.classReq;
     const jobs = Array.isArray(rawJobs) ? rawJobs.map((j) => String(j || '').trim().toLowerCase()).filter(Boolean) : null;
     const cat = STATE.normalizedCatalog;
     const byId = cat && cat.items && cat.items.byId ? cat.items.byId : null;
-    if (byId && (!subType || !loc || reqLv === 0 || !onlyClass || !onlyLine || !effects)) {
+    if (byId) {
       const keys = [item.aegis, item.defId, item.id, item.name];
       for (let i = 0; i < keys.length; i++) {
         if (!keys[i]) continue;
@@ -892,6 +1065,10 @@
           if (!onlyClass && hit.onlyClass) onlyClass = String(hit.onlyClass).trim();
           if (!onlyLine && hit.onlyLine) onlyLine = String(hit.onlyLine).trim();
           if (!effects && isPlainObject(hit.effects)) effects = hit.effects;
+          if (!refineFx && isPlainObject(hit.refineFx)) refineFx = hit.refineFx;
+          if (!rarity && hit.rarity) rarity = String(hit.rarity).trim().toLowerCase();
+          if (!catalogStats && isPlainObject(hit.stats)) catalogStats = hit.stats;
+          if (!catalogName && hit.name) catalogName = String(hit.name).trim();
           break;
         }
       }
@@ -901,7 +1078,18 @@
       if (inf.subType) subType = inf.subType;
       if (!loc && inf.loc) loc = inf.loc;
     }
-    return { subType, loc, locLow: loc.toLowerCase(), reqLv, onlyClass, onlyLine, effects, jobs };
+    return { subType, loc, locLow: loc.toLowerCase(), reqLv, onlyClass, onlyLine, effects, refineFx, rarity, catalogStats, catalogName, jobs };
+  }
+
+  function resolveItemRefineFx(meta, refine) {
+    const rfx = meta && isPlainObject(meta.refineFx) ? meta.refineFx : null;
+    if (!rfx) return null;
+    const rf = num(refine, 0);
+    if (rf >= 20 && isPlainObject(rfx[20])) return rfx[20];
+    if (rf >= 15 && isPlainObject(rfx[15])) return rfx[15];
+    if (rf >= 10 && isPlainObject(rfx[10])) return rfx[10];
+    if (rf >= 5 && isPlainObject(rfx[5])) return rfx[5];
+    return null;
   }
 
   function getHeroBaseLine(hero) {
@@ -1066,11 +1254,28 @@
 
   // ------------------------------------------------ Native ESM Store & Anti-Loss Snapshot
   function discoverGameEsmUrl() {
+    const re = /\/assets\/jogo-[^/?#\s"']+\.js/i;
+    try {
+      if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
+        const entries = performance.getEntriesByType('resource') || [];
+        for (let i = 0; i < entries.length; i++) {
+          const n = entries[i] && entries[i].name ? String(entries[i].name) : '';
+          if (re.test(n)) return new URL(n, GAME_ORIGIN).href;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      const scripts = document.scripts || [];
+      for (let i = 0; i < scripts.length; i++) {
+        const s = scripts[i] && scripts[i].src ? String(scripts[i].src) : '';
+        if (re.test(s)) return new URL(s, GAME_ORIGIN).href;
+      }
+    } catch (_) { /* ignore */ }
     try {
       const els = document.querySelectorAll('script[type="module"][src], link[rel="modulepreload"][href]');
       for (let i = 0; i < els.length; i++) {
         const raw = els[i].getAttribute('src') || els[i].getAttribute('href') || '';
-        if (/\/assets\/jogo-[^"'?\s]+\.js/i.test(raw)) return new URL(raw, GAME_ORIGIN).href;
+        if (re.test(raw)) return new URL(raw, GAME_ORIGIN).href;
       }
     } catch (_) { /* ignore */ }
     return '';
@@ -1103,12 +1308,17 @@
     const mod = esmMod || STATE.gameModuleCache;
     if (!mod || typeof mod !== 'object') return null;
     const keys = Object.keys(mod);
+    let fallbackStore = null;
     for (let i = 0; i < keys.length; i++) {
-      const fn = mod[keys[i]];
-      if (typeof fn === 'function' && typeof fn.getState === 'function') return fn;
-      if (fn && typeof fn === 'object' && typeof fn.getState === 'function') return fn;
+      const v = mod[keys[i]];
+      if (!v || (typeof v !== 'function' && typeof v !== 'object') || typeof v.getState !== 'function') continue;
+      if (!fallbackStore) fallbackStore = v;
+      try {
+        const st = v.getState();
+        if (st && typeof st.equipItem === 'function') return v;
+      } catch (_) { /* ignore */ }
     }
-    return null;
+    return fallbackStore;
   }
 
   function resolveExactGameRpc(esmMod, rpcName) {
@@ -1118,8 +1328,23 @@
     if (mod.actions && typeof mod.actions[rpcName] === 'function') return mod.actions[rpcName];
     const store = resolveNativeGameStore(mod);
     if (store && typeof store.getState === 'function') {
-      const st = store.getState();
-      if (st && typeof st[rpcName] === 'function') return st[rpcName].bind(st);
+      try {
+        const st = store.getState();
+        if (st && typeof st[rpcName] === 'function') return st[rpcName].bind(st);
+      } catch (_) { /* ignore */ }
+    }
+    // Safe minified rpcExato lookup: function source < 220 chars calling EXACTLY one snake_case RPC string.
+    const vals = Object.values(mod);
+    const expectedQuoted = `"${rpcName}"`;
+    for (let i = 0; i < vals.length; i++) {
+      const fn = vals[i];
+      if (typeof fn !== 'function') continue;
+      try {
+        const src = String(fn);
+        if (src.length >= 220) continue;
+        const calls = src.match(/"[a-z][a-z0-9_]*_[a-z0-9_]+"/g) || [];
+        if (calls.length === 1 && calls[0] === expectedQuoted) return fn;
+      } catch (_) { /* ignore */ }
     }
     return null;
   }
@@ -1261,66 +1486,459 @@
     return { id: archId, namePt: names[archId] || archId, nameEn: names[archId] || archId, reqStat, floorMet, active, channelPct };
   }
 
+  const RARITY_SCORE_BONUS = { mythic: 140, legendary: 90, epic: 45, rare: 15 };
+
+  function scoreEffectMapForHero(fx, w, role, isMag) {
+    if (!isPlainObject(fx)) return 0;
+    return (
+      num(fx.str, 0) * w.str +
+      num(fx.agi, 0) * w.agi +
+      num(fx.vit, 0) * w.vit +
+      num(fx.int, 0) * w.int +
+      num(fx.dex, 0) * w.dex +
+      num(fx.luk, 0) * w.luk +
+      num(fx.crit, 0) * w.crit +
+      num(fx.critdmg !== undefined ? fx.critdmg : fx.critDmg, 0) * w.critDmg +
+      num(fx.aspd, 0) * w.aspd +
+      num(fx.atk, 0) * w.atk +
+      num(fx.matk, 0) * w.matk +
+      num(fx.def, 0) * w.def +
+      num(fx.mdef, 0) * w.mdef +
+      num(fx.hp, 0) * w.hp +
+      num(fx.atkpct !== undefined ? fx.atkpct : fx.atk_pct, 0) * (role === 'dps' && !isMag ? 32 : (role === 'dps' ? 14 : 6)) +
+      num(fx.matkpct !== undefined ? fx.matkpct : fx.matk_pct, 0) * (isMag ? 32 : 6) +
+      num(fx.bossdmg !== undefined ? fx.bossdmg : (fx.boss_dmg !== undefined ? fx.boss_dmg : fx.chefe), 0) * (role === 'dps' ? 28 : 8) +
+      num(fx.raca_demon, 0) * (role === 'dps' ? 14 : 4) +
+      num(fx.raca_angel, 0) * (role === 'dps' ? 14 : 4) +
+      num(fx.raca_demihuman, 0) * (role === 'dps' ? 14 : 4) +
+      num(fx.tam_large, 0) * (role === 'dps' ? 16 : 4) +
+      num(fx.tam_medium, 0) * (role === 'dps' ? 14 : 4) +
+      num(fx.tam_small, 0) * (role === 'dps' ? 12 : 4) +
+      num(fx.defpierce !== undefined ? fx.defpierce : fx.def_pierce, 0) * (role === 'dps' && !isMag ? 26 : 6) +
+      num(fx.mdefpierce !== undefined ? fx.mdefpierce : fx.mdef_pierce, 0) * (isMag ? 26 : 6) +
+      num(fx.elemmastery !== undefined ? fx.elemmastery : fx.ele_mastery, 0) * (isMag ? 24 : 8) +
+      num(fx.dot_mastery !== undefined ? fx.dot_mastery : fx.dotmastery, 0) * (role === 'dps' ? 22 : 6) +
+      num(fx.shortatk !== undefined ? fx.shortatk : fx.dano_perto, 0) * (role === 'dps' && !isMag ? 22 : 6) +
+      num(fx.longatk !== undefined ? fx.longatk : fx.dano_longe, 0) * (role === 'dps' && !isMag ? 22 : 6) +
+      num(fx.skillatkpct, 0) * (role === 'dps' ? 3.2 : 1.0) +
+      num(fx.hpdmg, 0) * (role === 'tank' ? 18 : 10) +
+      num(fx.hppct !== undefined ? fx.hppct : fx.hp_pct, 0) * (role === 'tank' ? 26 : 8) +
+      num(fx.buffpot !== undefined ? fx.buffpot : fx.buff_pot, 0) * (role === 'support' ? 40 : 8) +
+      num(fx.guardmastery !== undefined ? fx.guardmastery : fx.guard_mastery, 0) * (role === 'tank' ? 40 : 8) +
+      num(fx.dmgred !== undefined ? fx.dmgred : fx.dmg_red, 0) * (role === 'tank' ? 28 : 10) +
+      num(fx.redgeral !== undefined ? fx.redgeral : fx.red_geral, 0) * (role === 'tank' ? 26 : 10) +
+      num(fx.cdr, 0) * (role === 'support' ? 22 : 14)
+    );
+  }
+
+  function extractNestedEffectBonus(item, w, role, isMag) {
+    let total = 0;
+    const nests = [item.affixes, item.effects, item.rolls];
+    for (let ni = 0; ni < nests.length; ni++) {
+      const n = nests[ni];
+      if (!n) continue;
+      if (isPlainObject(n)) total += scoreEffectMapForHero(n, w, role, isMag);
+      else if (Array.isArray(n)) {
+        for (let ai = 0; ai < n.length; ai++) {
+          const entry = n[ai];
+          if (!isPlainObject(entry)) continue;
+          if (entry.stat && Number.isFinite(Number(entry.val !== undefined ? entry.val : entry.value))) {
+            const tmp = {};
+            tmp[String(entry.stat).toLowerCase()] = Number(entry.val !== undefined ? entry.val : entry.value);
+            total += scoreEffectMapForHero(tmp, w, role, isMag);
+          } else {
+            total += scoreEffectMapForHero(entry, w, role, isMag);
+          }
+        }
+      }
+    }
+    return total;
+  }
+
   function scoreItemForHero(hero, item, slotKey) {
     if (!hero || !item || typeof item !== 'object') return 0;
     const role = getHeroRole(hero);
+    const isMag = isHeroMagicOriented(hero);
     const w = ROLE_WEIGHTS[role] || ROLE_WEIGHTS.dps;
+    const meta = resolveItemWeaponMeta(item);
+    const catSt = meta.catalogStats || {};
     const st = isPlainObject(item.stats) ? item.stats : item;
-    const fx = resolveItemWeaponMeta(item).effects || {};
+    const refine = getItemRefine(item);
+    const rfx = resolveItemRefineFx(meta, refine);
     const awkMul = 1 + getItemAwakening(item) * 0.08;
-    const base =
-      num(st.atk, 0) * w.atk +
-      num(st.matk, 0) * w.matk +
-      num(st.def, 0) * w.def +
-      num(st.mdef, 0) * w.mdef +
-      num(st.hp, 0) * w.hp +
-      num(st.str || fx.str, 0) * w.str +
-      num(st.agi || fx.agi, 0) * w.agi +
-      num(st.vit || fx.vit, 0) * w.vit +
-      num(st.int || fx.int, 0) * w.int +
-      num(st.dex || fx.dex, 0) * w.dex +
-      num(st.luk || fx.luk, 0) * w.luk +
-      num(st.crit || fx.crit, 0) * w.crit +
-      num(st.critDmg || st.critdmg || fx.critdmg, 0) * w.critDmg +
-      num(st.aspd || fx.aspd, 0) * w.aspd +
-      num(st.atk_pct || fx.atkpct, 0) * (role === 'dps' ? 32 : 6) +
-      num(st.matk_pct || fx.matkpct, 0) * (isHeroMagicOriented(hero) ? 32 : 8) +
-      num(fx.bossdmg, 0) * (role === 'dps' ? 28 : 8) +
-      num(fx.defpierce, 0) * (role === 'dps' ? 26 : 6) +
-      num(fx.elemmastery, 0) * (isHeroMagicOriented(hero) ? 24 : 8) +
-      num(fx.hppct, 0) * (role === 'tank' ? 26 : 8) +
-      num(st.buff_pot || fx.buffpot, 0) * (role === 'support' ? 40 : 8) +
-      num(st.guard_mastery || fx.guardmastery, 0) * (role === 'tank' ? 40 : 8) +
-      getItemRefine(item) * w.refine +
-      (Array.isArray(item.cards) ? item.cards.filter(Boolean).length * w.card : 0) +
-      (Array.isArray(item.gems) ? item.gems.filter(Boolean).length * w.gem : 0);
+    const rarityBonus = RARITY_SCORE_BONUS[meta.rarity] || 0;
+    const refBaseScale = refine * (slotKey === 'rightHand' ? 14 : 6);
+
+    const pickStat = (a, b) => (num(a, 0) !== 0 ? num(a, 0) : num(b, 0));
+    const statBase =
+      pickStat(st.atk, catSt.atk) * w.atk +
+      pickStat(st.matk, catSt.matk) * w.matk +
+      pickStat(st.def, catSt.def) * w.def +
+      pickStat(st.mdef, catSt.mdef) * w.mdef +
+      pickStat(st.hp, catSt.hp) * w.hp +
+      pickStat(st.str, catSt.str) * w.str +
+      pickStat(st.agi, catSt.agi) * w.agi +
+      pickStat(st.vit, catSt.vit) * w.vit +
+      pickStat(st.int, catSt.int) * w.int +
+      pickStat(st.dex, catSt.dex) * w.dex +
+      pickStat(st.luk, catSt.luk) * w.luk +
+      pickStat(st.crit, catSt.crit) * w.crit +
+      pickStat(st.critDmg !== undefined ? st.critDmg : st.critdmg, catSt.critdmg) * w.critDmg +
+      pickStat(st.aspd, catSt.aspd) * w.aspd +
+      num(st.atk_pct, 0) * (role === 'dps' && !isMag ? 32 : 6) +
+      num(st.matk_pct, 0) * (isMag ? 32 : 6) +
+      num(st.buff_pot, 0) * (role === 'support' ? 40 : 8) +
+      num(st.guard_mastery, 0) * (role === 'tank' ? 40 : 8);
+
+    const fxScore = scoreEffectMapForHero(meta.effects, w, role, isMag) + scoreEffectMapForHero(rfx, w, role, isMag) + extractNestedEffectBonus(item, w, role, isMag);
+
+    let cardScore = 0;
+    const cat = STATE.normalizedCatalog;
+    const cardById = cat && cat.cards && cat.cards.byId ? cat.cards.byId : null;
+    if (Array.isArray(item.cards)) {
+      for (let ci = 0; ci < item.cards.length; ci++) {
+        const cd = item.cards[ci];
+        if (!cd) continue;
+        cardScore += w.card;
+        if (cardById) {
+          const cKey = (typeof cd === 'string' ? cd : getItemDefId(cd)).toLowerCase();
+          const cHit = cardById[cKey];
+          if (cHit && isPlainObject(cHit.stats)) cardScore += scoreEffectMapForHero(cHit.stats, w, role, isMag);
+        }
+      }
+    }
+
+    let gemScore = 0;
+    const gemList = Array.isArray(item.gemas) ? item.gemas : (Array.isArray(item.gems) ? item.gems : []);
+    for (let gi = 0; gi < gemList.length; gi++) {
+      const gm = gemList[gi];
+      if (!gm) continue;
+      gemScore += w.gem;
+      if (isPlainObject(gm)) gemScore += scoreEffectMapForHero(isPlainObject(gm.stats) ? gm.stats : gm, w, role, isMag);
+    }
+
+    const base = statBase + refBaseScale + refine * w.refine + rarityBonus + fxScore + cardScore + gemScore;
     const slotBonus = slotKey === 'rightHand' ? 1.25 : (slotKey === 'armor' || slotKey === 'leftHand' ? 1.08 : 1.0);
     return Math.max(0, base * awkMul * slotBonus);
   }
 
-  function estimateHeroDps(hero, heroIdx, invMap, mode) {
+  const GEM_SLOT_TO_TIPO = {
+    rightHand: 'arma', leftHand: 'escudo', armor: 'armadura', garment: 'capa',
+    shoes: 'calcado', headTop: 'topo', headMid: 'meio', headLow: 'base',
+    acc1: 'acessorio', acc2: 'acessorio',
+  };
+
+  const MARCO_COMBAT_BONUSES = {
+    vigor: { atkpct: 6, matkpct: 6 },
+    furia: { critdmg: 12 },
+    regencia: { buffpot: 8 },
+    baluarte: { hppct: 10, dmgred: 4 },
+    barreira: { dmgred: 6, redgeral: 4 },
+    espinhos: { hpdmg: 8 },
+    letalidade: { crit: 5, critdmg: 8 },
+    harmonia: { elemmastery: 8 },
+  };
+
+  function extractGemLines(gem) {
+    if (!gem) return { rarity: 'rare', lines: [], tipo: '' };
+    if (Array.isArray(gem) && gem.length >= 2) {
+      const rar = String(gem[0] || 'rare').toLowerCase();
+      const rawLines = Array.isArray(gem[1]) ? gem[1] : [];
+      const lines = rawLines
+        .filter((pair) => Array.isArray(pair) && pair.length >= 2 && Number.isFinite(Number(pair[1])))
+        .map((pair) => [String(pair[0]).trim().toLowerCase(), Number(pair[1])]);
+      return { rarity: rar, lines, tipo: '' };
+    }
+    if (isPlainObject(gem)) {
+      const rar = String(gem.rarity || gem.rar || 'rare').toLowerCase();
+      const tipo = String(gem.tipo || gem.slotType || gem.type || '').trim().toLowerCase();
+      const lines = [];
+      const rawLines = Array.isArray(gem.lines) ? gem.lines : (Array.isArray(gem.linhas) ? gem.linhas : (Array.isArray(gem.rolls) ? gem.rolls : (Array.isArray(gem.affixes) ? gem.affixes : null)));
+      if (rawLines) {
+        for (let i = 0; i < rawLines.length; i++) {
+          const r = rawLines[i];
+          if (Array.isArray(r) && r.length >= 2 && Number.isFinite(Number(r[1]))) {
+            lines.push([String(r[0]).trim().toLowerCase(), Number(r[1])]);
+          } else if (isPlainObject(r)) {
+            const k = r.stat || r.s || r.key || r.k;
+            const v = r.val !== undefined ? r.val : (r.value !== undefined ? r.value : r.v);
+            if (k && Number.isFinite(Number(v))) lines.push([String(k).trim().toLowerCase(), Number(v)]);
+          }
+        }
+      }
+      if (lines.length === 0) {
+        const srcObj = isPlainObject(gem.stats) ? gem.stats : (isPlainObject(gem.bonuses) ? gem.bonuses : gem);
+        const ks = Object.keys(srcObj);
+        const skip = new Set(['uid', 'id', 'aegis', 'name', 'kind', 'type', 'tipo', 'rarity', 'rar', 'tier', 'refine', 'ref', 'awaken', 'identified', 'matfav', 'favorite', 'bazarlisted', 'listed', 'onmarket', 'slot', 'loc']);
+        for (let i = 0; i < ks.length; i++) {
+          const low = ks[i].trim().toLowerCase();
+          if (skip.has(low)) continue;
+          const v = Number(srcObj[ks[i]]);
+          if (Number.isFinite(v) && v !== 0) lines.push([low, v]);
+        }
+      }
+      return { rarity: rar, lines, tipo };
+    }
+    return { rarity: 'rare', lines: [], tipo: '' };
+  }
+
+  function addStatBucket(bucket, keyRaw, val) {
+    const k = String(keyRaw || '').trim().toLowerCase();
+    const v = Number(val);
+    if (!k || !Number.isFinite(v) || v === 0) return;
+    bucket[k] = (bucket[k] || 0) + v;
+  }
+
+  function collectHeroEquipmentStats(hero, invMap, overrideEquipBySlot, overrideGemsBySlot, targetProfile, save) {
+    const b = Object.create(null);
+    const tp = targetProfile || {};
+    const tRace = String(tp.race || '').toLowerCase();
+    const tSize = String(tp.size || '').toLowerCase();
+    let cardCount = 0;
+    let gemCount = 0;
+    let weaponAtk = 0;
+    let weaponMatk = 0;
+    let equipAtk = 0;
+    let equipMatk = 0;
+    let equipDef = 0;
+    let equipMdef = 0;
+
+    const applyMap = (obj, mul) => {
+      if (!isPlainObject(obj)) return;
+      const ks = Object.keys(obj);
+      for (let i = 0; i < ks.length; i++) {
+        const v = Number(obj[ks[i]]);
+        if (Number.isFinite(v) && v !== 0) addStatBucket(b, ks[i], v * mul);
+      }
+    };
+
+    const cardById = STATE.normalizedCatalog && STATE.normalizedCatalog.cards && STATE.normalizedCatalog.cards.byId ? STATE.normalizedCatalog.cards.byId : null;
+
+    for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+      const sk = CANONICAL_EQUIP_SLOTS[s];
+      const ov = overrideEquipBySlot && overrideEquipBySlot[sk] !== undefined ? overrideEquipBySlot[sk] : undefined;
+      const it = ov !== undefined ? ov : resolveEquipEntry(hero, sk, invMap).item;
+      if (!it || typeof it !== 'object') continue;
+      const meta = resolveItemWeaponMeta(it);
+      const catSt = meta.catalogStats || {};
+      const st = isPlainObject(it.stats) ? it.stats : it;
+      const refine = getItemRefine(it);
+      const awkMul = 1 + getItemAwakening(it) * 0.08;
+      const isWeap = (sk === 'rightHand' || sk === 'leftHand') && (num(st.atk || catSt.atk, 0) + num(st.matk || catSt.matk, 0) > 0);
+      const refScale = refine * (sk === 'rightHand' ? 18 : 8);
+
+      const atkVal = num(st.atk, 0) || num(catSt.atk, 0);
+      const matkVal = num(st.matk, 0) || num(catSt.matk, 0);
+      const defVal = num(st.def, 0) || num(catSt.def, 0);
+      const mdefVal = num(st.mdef, 0) || num(catSt.mdef, 0);
+      if (isWeap) {
+        weaponAtk += (atkVal + refScale) * awkMul;
+        weaponMatk += (matkVal + refScale) * awkMul;
+      } else {
+        equipAtk += atkVal * awkMul;
+        equipMatk += matkVal * awkMul;
+        equipDef += (defVal + refine * 3) * awkMul;
+        equipMdef += (mdefVal + refine * 2) * awkMul;
+      }
+
+      ['str', 'agi', 'vit', 'int', 'dex', 'luk', 'crit', 'critdmg', 'aspd', 'hp'].forEach((k) => {
+        const val = num(st[k], 0) || num(catSt[k], 0);
+        if (val !== 0) addStatBucket(b, k, val * awkMul);
+      });
+      if (meta.effects) applyMap(meta.effects, awkMul);
+      const rfx = resolveItemRefineFx(meta, refine);
+      if (rfx) applyMap(rfx, awkMul);
+
+      // Nested save v3 affixes / effects / rolls
+      [it.affixes, it.effects, it.rolls].forEach((n) => {
+        if (isPlainObject(n)) applyMap(n, 1);
+        else if (Array.isArray(n)) {
+          n.forEach((e) => {
+            if (!isPlainObject(e)) return;
+            if (e.stat && Number.isFinite(Number(e.val !== undefined ? e.val : e.value))) addStatBucket(b, e.stat, Number(e.val !== undefined ? e.val : e.value));
+            else applyMap(e, 1);
+          });
+        }
+      });
+
+      // Awakening milestone traits (awakenTraits / marcos)
+      const marcos = getItemMarcos(it);
+      for (let mi = 0; mi < marcos.length; mi++) {
+        const mb = MARCO_COMBAT_BONUSES[String(marcos[mi] || '').toLowerCase()];
+        if (mb) applyMap(mb, 1);
+      }
+
+      // Socketed cards
+      const cards = Array.isArray(it.cards) ? it.cards : [];
+      for (let ci = 0; ci < cards.length; ci++) {
+        const cd = cards[ci];
+        if (!cd) continue;
+        cardCount++;
+        if (cardById) {
+          const cHit = cardById[(typeof cd === 'string' ? cd : getItemDefId(cd)).toLowerCase()];
+          if (cHit && isPlainObject(cHit.stats)) applyMap(cHit.stats, 1);
+        }
+      }
+
+      // Socketed gems + virtual planned gems
+      const curGems = Array.isArray(it.gemas) ? it.gemas : (Array.isArray(it.gems) ? it.gems : []);
+      const extraGems = (overrideGemsBySlot && Array.isArray(overrideGemsBySlot[sk])) ? overrideGemsBySlot[sk] : [];
+      const allGems = curGems.concat(extraGems);
+      for (let gi = 0; gi < allGems.length; gi++) {
+        const gm = allGems[gi];
+        if (!gm) continue;
+        gemCount++;
+        const parsed = extractGemLines(gm);
+        for (let li = 0; li < parsed.lines.length; li++) addStatBucket(b, parsed.lines[li][0], parsed.lines[li][1]);
+      }
+    }
+
+    // Account Ascension nodes from save.ascension × catalog ascensionNodes
+    const asc = save && isPlainObject(save.ascension) ? save.ascension : null;
+    const ascDefs = (STATE.normalizedCatalog && Array.isArray(STATE.normalizedCatalog.ascensionNodes)) ? STATE.normalizedCatalog.ascensionNodes : [];
+    if (asc && ascDefs.length > 0) {
+      for (let i = 0; i < ascDefs.length; i++) {
+        const nd = ascDefs[i];
+        const lv = Math.max(0, Math.round(num(asc[nd.id], 0)));
+        if (lv <= 0 || !nd.ch) continue;
+        const val = lv * num(nd.per, 0);
+        if (nd.ch.startsWith('rc_') || nd.id.startsWith('rc_')) {
+          const rc = (nd.id.startsWith('rc_') ? nd.id.slice(3) : nd.ch.slice(3)).toLowerCase();
+          if (!tRace || rc === tRace || (tRace === 'demihuman' && rc === 'demihuman')) addStatBucket(b, 'raca_dmg', val);
+        } else if (nd.ch.startsWith('sz_') || nd.id.startsWith('sz_')) {
+          const sz = (nd.id.startsWith('sz_') ? nd.id.slice(3) : nd.ch.slice(3)).toLowerCase();
+          if (!tSize || sz === tSize) addStatBucket(b, 'tam_dmg', val);
+        } else {
+          addStatBucket(b, nd.ch, val);
+        }
+      }
+    }
+
+    const raceDmg = num(b.raca_dmg, 0) + (tRace ? num(b[`raca_${tRace}`], 0) : (num(b.raca_demon, 0) + num(b.raca_angel, 0) + num(b.raca_demihuman, 0)) * 0.35);
+    const sizeDmg = num(b.tam_dmg, 0) + (tSize ? num(b[`tam_${tSize}`], 0) : (num(b.tam_large, 0) + num(b.tam_medium, 0) + num(b.tam_small, 0)) * 0.35);
+
+    return {
+      weaponAtk, weaponMatk, equipAtk, equipMatk, equipDef, equipMdef,
+      str: num(b.str, 0), agi: num(b.agi, 0), vit: num(b.vit, 0), int: num(b.int, 0), dex: num(b.dex, 0), luk: num(b.luk, 0),
+      atkPct: num(b.atkpct, 0) + num(b.atk_pct, 0),
+      matkPct: num(b.matkpct, 0) + num(b.matk_pct, 0),
+      bossDmg: num(b.bossdmg, 0) + num(b.boss_dmg, 0) + num(b.chefe, 0),
+      raceDmg, sizeDmg,
+      shortAtk: num(b.shortatk, 0) + num(b.dano_perto, 0),
+      longAtk: num(b.longatk, 0) + num(b.dano_longe, 0),
+      skillAtkPct: num(b.skillatkpct, 0),
+      dotMastery: num(b.dot_mastery, 0) + num(b.dotmastery, 0),
+      elemMastery: num(b.elemmastery, 0) + num(b.ele_mastery, 0),
+      buffPot: num(b.buffpot, 0) + num(b.buff_pot, 0),
+      guardMastery: num(b.guardmastery, 0) + num(b.guard_mastery, 0),
+      defPierce: num(b.defpierce, 0) + num(b.def_pierce, 0),
+      mdefPierce: num(b.mdefpierce, 0) + num(b.mdef_pierce, 0),
+      crit: num(b.crit, 0),
+      critDmg: num(b.critdmg, 0) + num(b.crit_dmg, 0),
+      cdr: num(b.cdr, 0) + num(b.cast, 0) * 0.5,
+      hpPct: num(b.hppct, 0) + num(b.hp_pct, 0),
+      dmgRed: num(b.dmgred, 0) + num(b.dmg_red, 0),
+      redGeral: num(b.redgeral, 0) + num(b.red_geral, 0),
+      cardCount, gemCount,
+    };
+  }
+
+  function estimateHeroDps(hero, heroIdx, invMap, mode, opts) {
+    const o = opts || {};
     const role = getHeroRole(hero);
+    const isMag = isHeroMagicOriented(hero);
     const d = getHeroDistributedStats(hero);
     const st = hero && isPlainObject(hero.stats) ? hero.stats : {};
     const lv = Math.max(1, num(hero.baseLevel || hero.level, 100));
-    let gearScore = 0;
-    for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
-      const sk = CANONICAL_EQUIP_SLOTS[s];
-      const eq = resolveEquipEntry(hero, sk, invMap);
-      if (eq.item) gearScore += scoreItemForHero(hero, eq.item, sk);
+    const save = o.save || STATE.save;
+    const tp = o.targetProfile || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
+    const eq = collectHeroEquipmentStats(hero, invMap, o.overrideEquipBySlot, o.overrideGemsBySlot, tp, save);
+
+    const effStr = d.str + eq.str;
+    const effInt = d.int + eq.int;
+    const effDex = d.dex + eq.dex;
+    const effLuk = d.luk + eq.luk;
+    const baseStatAtk = isMag ? (effInt * 3.8 + effDex * 1.2 + lv * 2.2) : (effStr * 3.4 + effDex * 1.4 + lv * 2.2);
+    const flatOff = isMag
+      ? Math.max(num(st.matk, 0), baseStatAtk) + eq.weaponMatk + eq.equipMatk
+      : Math.max(num(st.atk, 0), baseStatAtk) + eq.weaponAtk + eq.equipAtk;
+    const offPct = isMag ? eq.matkPct : eq.atkPct;
+    const effectiveAtk = Math.max(120, flatOff * (1 + offPct / 100));
+
+    // Core skill rotation DPS factor from ref/skills.json when available
+    let rotDpsFactor = 4.2;
+    const skById = STATE.normalizedCatalog && STATE.normalizedCatalog.skills && STATE.normalizedCatalog.skills.byId ? STATE.normalizedCatalog.skills.byId : null;
+    const core = hero && hero.loadout && Array.isArray(hero.loadout.core) ? hero.loadout.core : [];
+    if (skById && core.length > 0) {
+      let sum = 0;
+      let valid = 0;
+      const cdrFrac = Math.min(0.65, Math.max(0, eq.cdr / 100));
+      for (let i = 0; i < core.length; i++) {
+        const sk = skById[String(core[i] || '').trim().toLowerCase()];
+        if (!sk) continue;
+        const cd = Math.max(0.35, num(sk.cooldown, 2.5) * (1 - cdrFrac));
+        sum += (Math.max(1, num(sk.multiplier, 2.2)) * Math.max(1, num(sk.hits, 1))) / cd;
+        valid++;
+      }
+      if (valid > 0) rotDpsFactor = Math.max(1.5, (sum / valid) * 1.45);
     }
-    const baseOff = Math.max(100, num(st.atk, 0) + num(st.matk, 0) * (isHeroMagicOriented(hero) ? 1.15 : 0.4) + (d.str + d.int + d.dex) * 8 + lv * 14);
+
+    const posAtk = Math.max(eq.shortAtk, eq.longAtk);
+    const masteryPct = isMag ? eq.elemMastery : eq.dotMastery * 0.6;
+    const cardBonusMul = 1 + Math.min(20, eq.cardCount) * 0.04;
+    const gemBonusMul = 1 + Math.min(20, eq.gemCount) * 0.025;
+    const critChance = Math.min(1, Math.max(0.05, (10 + effLuk * 0.3 + eq.crit) / 100));
+    const critMul = 1 + critChance * (0.4 + Math.max(0, eq.critDmg) / 100);
     const arch = evaluateHeroArchetype(hero, invMap);
-    const archMul = arch.active ? 1 + (arch.channelPct / 100) * 0.35 : 1.0;
-    const roleMul = role === 'dps' ? 1.65 : (role === 'support' ? 0.55 : 0.45);
-    const wbMul = (mode === 'wb_morroc' || mode === 'wb_freya') ? 1.25 : 1.0;
-    return Math.max(1, Math.round((baseOff + gearScore * 1.4) * archMul * roleMul * wbMul * (1 + Math.min(200, heroIdx * 0))));
+    const archMul = arch.active ? 1 + (arch.channelPct / 100) * 0.45 : 1.0;
+    const targetDef = Math.max(0, num(isMag ? tp.mdef : tp.def, 180));
+    const pierce = Math.min(95, Math.max(0, isMag ? eq.mdefPierce : eq.defPierce));
+    const defMit = 1 / (1 + (targetDef * (1 - pierce / 100)) / 300);
+
+    const roleMul = role === 'dps' ? 2.4 : (role === 'support' ? 0.52 : 0.42);
+    const wbMul = (mode === 'wb_morroc' || mode === 'wb_freya') ? 1.35 : 1.0;
+    const rawDps = effectiveAtk * rotDpsFactor * (1 + eq.skillAtkPct / 100) * (1 + eq.bossDmg / 100) * (1 + eq.raceDmg / 100) * (1 + eq.sizeDmg / 100) * (1 + posAtk / 100) * (1 + masteryPct / 100) * cardBonusMul * gemBonusMul * critMul * archMul * defMit * roleMul * wbMul;
+    return Math.max(1, Math.round(rawDps * (1 + Math.min(0, heroIdx))));
+  }
+
+  function evaluateTeamDps(save, members, invMap, mode, opts) {
+    const o = opts || {};
+    const tp = o.targetProfile || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
+    const ovEqMap = o.overrideEquipByHeroId || null;
+    const ovGmMap = o.overrideGemsByHeroId || null;
+
+    let totalSupportAmp = 0;
+    const rows = members.map((m) => {
+      const ovEq = ovEqMap && ovEqMap[m.heroId] ? ovEqMap[m.heroId] : null;
+      const ovGm = ovGmMap && ovGmMap[m.heroId] ? ovGmMap[m.heroId] : null;
+      const personalDps = estimateHeroDps(m.hero, m.heroIndex, invMap, mode, {
+        overrideEquipBySlot: ovEq, overrideGemsBySlot: ovGm, targetProfile: tp, save,
+      });
+      if (m.role === 'support') {
+        const eq = collectHeroEquipmentStats(m.hero, invMap, ovEq, ovGm, tp, save);
+        const arch = evaluateHeroArchetype(m.hero, invMap);
+        const regenciaBonus = arch.id === 'regencia' && arch.active ? (arch.channelPct / 100) * 0.28 : 0;
+        const buffAmp = 0.24 + Math.min(1.1, eq.buffPot / 100) * 0.65 + regenciaBonus;
+        totalSupportAmp += (mode === 'wb_morroc' || mode === 'wb_freya' || mode === 'guild_boss') ? buffAmp : buffAmp * 0.72;
+      }
+      return { heroId: m.heroId, role: m.role, personalDps };
+    });
+
+    const partyMul = 1 + Math.min(3.5, totalSupportAmp);
+    let modeDps = 0;
+    const byHeroId = Object.create(null);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const eff = Math.round(r.personalDps * (r.role === 'dps' ? partyMul : (1 + totalSupportAmp * 0.25)));
+      byHeroId[r.heroId] = eff;
+      modeDps += eff;
+    }
+    return { modeDps: Math.max(1, modeDps), byHeroId, partyMul };
   }
 
   function analyzeEquipOptimizations(save, opts) {
     const o = opts || {};
     const invMap = flushInventoryIndexSync(save);
-    const minRefine = getMinRefineProtect();
     const heroes = Array.isArray(save && save.heroes) ? save.heroes : [];
     const targetSet = Array.isArray(o.heroIndices) && o.heroIndices.length ? new Set(o.heroIndices) : null;
     const reservedUids = new Set();
@@ -1339,13 +1957,13 @@
 
     invMap.forEach((meta, uid) => {
       if (equippedUids.has(uid) || seen.has(uid)) return;
-      if (meta.category !== 'equip' || !meta.slot || !classifyItemSafety(meta.item, minRefine).eligible) return;
+      if (meta.category !== 'equip' || !meta.slot || !classifyEquipSwapSafety(meta.item).eligible) return;
       seen.add(uid);
       if (meta.slot === 'acc1' || meta.slot === 'acc2') {
-        freeBySlot.acc1.push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '' });
-        freeBySlot.acc2.push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '' });
+        freeBySlot.acc1.push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '', fromHeroIndex: -1 });
+        freeBySlot.acc2.push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '', fromHeroIndex: -1 });
       } else if (freeBySlot[meta.slot]) {
-        freeBySlot[meta.slot].push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '' });
+        freeBySlot[meta.slot].push({ uid, item: meta.item, slot: meta.slot, fromHeroName: '', fromHeroIndex: -1 });
       }
     });
 
@@ -1359,22 +1977,29 @@
           const sk = CANONICAL_EQUIP_SLOTS[s];
           const bCur = resolveEquipEntry(bHero, sk, invMap);
           if (!bCur.item || !bCur.uid || seen.has(bCur.uid)) continue;
-          if (!classifyItemSafety(bCur.item, minRefine).eligible) continue;
+          if (!classifyEquipSwapSafety(bCur.item).eligible) continue;
           seen.add(bCur.uid);
           if (sk === 'acc1' || sk === 'acc2') {
-            freeBySlot.acc1.push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName });
-            freeBySlot.acc2.push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName });
+            freeBySlot.acc1.push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName, fromHeroIndex: bh });
+            freeBySlot.acc2.push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName, fromHeroIndex: bh });
           } else {
-            freeBySlot[sk].push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName });
+            freeBySlot[sk].push({ uid: bCur.uid, item: bCur.item, slot: sk, fromHeroName: bName, fromHeroIndex: bh });
           }
         }
       }
     }
 
-    const quickRank = (x) => getItemRefine(x.item) * 14 + getItemAwakening(x.item) * 20 + num((x.item.stats && (x.item.stats.atk || x.item.stats.matk || x.item.stats.def)) || x.item.atk || x.item.def, 0);
+    const quickRank = (x) => {
+      const m = resolveItemWeaponMeta(x.item);
+      const rar = RARITY_SCORE_BONUS[m.rarity] || 0;
+      const fxCount = (m.effects ? Object.keys(m.effects).length : 0) + (m.refineFx ? Object.keys(m.refineFx).length * 2 : 0);
+      const catSt = m.catalogStats || {};
+      const baseAtk = num((x.item.stats && (x.item.stats.atk || x.item.stats.matk || x.item.stats.def)) || x.item.atk || x.item.matk || x.item.def || catSt.atk || catSt.matk || catSt.def, 0);
+      return getItemRefine(x.item) * 18 + getItemAwakening(x.item) * 30 + rar + fxCount * 22 + baseAtk;
+    };
     Object.keys(freeBySlot).forEach((sk) => {
       freeBySlot[sk].sort((a, b) => quickRank(b) - quickRank(a));
-      if (freeBySlot[sk].length > 128) freeBySlot[sk] = freeBySlot[sk].slice(0, 128);
+      if (freeBySlot[sk].length > 256) freeBySlot[sk] = freeBySlot[sk].slice(0, 256);
     });
 
     const candidates = [];
@@ -1384,17 +2009,22 @@
       if (!hero || typeof hero !== 'object') continue;
       const heroId = getHeroId(hero, h);
       const heroName = getHeroName(hero, h);
+      const heroOwnUids = new Set();
+      for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
+        const eqOwn = resolveEquipEntry(hero, CANONICAL_EQUIP_SLOTS[s], invMap);
+        if (eqOwn.uid) heroOwnUids.add(eqOwn.uid);
+      }
       for (let s = 0; s < CANONICAL_EQUIP_SLOTS.length; s++) {
         const slot = CANONICAL_EQUIP_SLOTS[s];
         const cur = resolveEquipEntry(hero, slot, invMap);
-        if (cur.item && !classifyItemSafety(cur.item, minRefine).eligible) continue;
+        if (cur.item && !classifyEquipSwapSafety(cur.item).eligible) continue;
         const curScore = cur.item ? scoreItemForHero(hero, cur.item, slot) : 0;
         const pool = freeBySlot[slot] || [];
         let best = null;
         let checked = 0;
-        for (let i = 0; i < pool.length && checked < 24; i++) {
+        for (let i = 0; i < pool.length && checked < 64; i++) {
           const cand = pool[i];
-          if (reservedUids.has(cand.uid)) continue;
+          if (reservedUids.has(cand.uid) || heroOwnUids.has(cand.uid) || cand.fromHeroIndex === h) continue;
           if (!canHeroEquipItem(hero, cand.item, slot, invMap).ok) continue;
           checked++;
           const sc = scoreItemForHero(hero, cand.item, slot);
@@ -1403,6 +2033,7 @@
         }
         if (!best) continue;
         reservedUids.add(best.cand.uid);
+        heroOwnUids.add(best.cand.uid);
         const dpsDelta = Math.max(100, Math.round((best.sc - curScore) * 1.4));
         candidates.push({
           id: `${h}:${slot}:${cur.uid || 'empty'}:${best.cand.uid}`,
@@ -1412,11 +2043,11 @@
           heroName,
           slotKey: slot,
           fromUid: cur.uid || null,
-          fromLabel: formatItemLabel(cur.item),
+          fromLabel: formatItemLabel(cur.item, { showStars: true }),
           toUid: best.cand.uid,
           toItemId: getItemDefId(best.cand.item),
           fromHeroName: best.cand.fromHeroName || '',
-          toLabel: `${formatItemLabel(best.cand.item)}${best.cand.fromHeroName ? ` (${best.cand.fromHeroName})` : ''}`,
+          toLabel: `${formatItemLabel(best.cand.item, { showStars: true })}${best.cand.fromHeroName ? ` (${best.cand.fromHeroName})` : ''}`,
           estimatedDpsDelta: dpsDelta,
           originPt: best.cand.fromHeroName ? `tirar de ${best.cand.fromHeroName}` : 'da bolsa',
           originEn: best.cand.fromHeroName ? `take from ${best.cand.fromHeroName}` : 'from bag',
@@ -1707,7 +2338,7 @@
         }
         if (curStar >= 3) {
           const pref = marcoByRole[role] || marcoByRole.dps;
-          const curMarcos = Array.isArray(eq.item.marcos) ? eq.item.marcos : [];
+          const curMarcos = getItemMarcos(eq.item);
           const swaps = [3, 6, 9].filter((t) => curStar >= t).map((tier, ti) => ({ star: tier, from: String(curMarcos[ti] || pref.alt), to: pref.pref })).filter((sw) => sw.from.toLowerCase() !== sw.to.toLowerCase());
           if (swaps.length > 0) marcos.push({ itemKey, itemName: formatItemLabel(eq.item), curStar, heroName: ps.name, slotKey, gainPct: Number((swaps.length * 1.7).toFixed(1)), swaps });
         }
@@ -1739,7 +2370,7 @@
       };
     }).filter(Boolean);
 
-    const freeCrystals = Math.max(0, Math.round(num(s.ascensionCrystals || (s.ascension && s.ascension.freeCrystals), 0)));
+    const freeCrystals = Math.max(0, Math.round(num(s.ascensionCrystals !== undefined ? s.ascensionCrystals : (s.ascension && s.ascension.freeCrystals !== undefined ? s.ascension.freeCrystals : s.vocationCrystals), 0)));
     const curAsc = isPlainObject(s.ascension) ? s.ascension : {};
     const catAsc = (STATE.normalizedCatalog && Array.isArray(STATE.normalizedCatalog.ascensionNodes) && STATE.normalizedCatalog.ascensionNodes.length > 0)
       ? STATE.normalizedCatalog.ascensionNodes
@@ -1813,26 +2444,160 @@
     };
   }
 
+  function planLooseGemsForTeam(save, simReport) {
+    const s = save || {};
+    const inv = Array.isArray(s.inventory) ? s.inventory : [];
+    const heroes = Array.isArray(s.heroes) ? s.heroes : [];
+    const invMap = flushInventoryIndexSync(s);
+    const bazarSet = extractActiveBazarUidSet(s, STATE.gameModuleCache);
+    const proposed = (simReport && Array.isArray(simReport.proposedTeamSlots)) ? simReport.proposedTeamSlots : [];
+    const swaps = (simReport && Array.isArray(simReport.items)) ? simReport.items : [];
+
+    // Exclude any gem UID already socketed on heroes
+    const socketedUids = new Set();
+    for (let h = 0; h < heroes.length; h++) {
+      const eq = heroes[h] && isPlainObject(heroes[h].equip) ? heroes[h].equip : {};
+      Object.keys(eq).forEach((sk) => {
+        const it = eq[sk];
+        if (!it || typeof it !== 'object') return;
+        const gs = Array.isArray(it.gemas) ? it.gemas : (Array.isArray(it.gems) ? it.gems : []);
+        gs.forEach((g) => { if (g && typeof g === 'object' && getItemUid(g)) socketedUids.add(getItemUid(g)); });
+      });
+    }
+
+    const looseGems = [];
+    for (let i = 0; i < inv.length; i++) {
+      const it = inv[i];
+      if (!it || typeof it !== 'object') continue;
+      if (inferItemSlotAndKind(it).category !== 'gem') continue;
+      const uid = getItemUid(it);
+      if (!uid || socketedUids.has(uid)) continue;
+      if (!classifyEquipSwapSafety(it, bazarSet).eligible) continue;
+      const parsed = extractGemLines(it);
+      looseGems.push({ uid, item: it, rarity: parsed.rarity, lines: parsed.lines, tipo: parsed.tipo });
+    }
+
+    if (looseGems.length === 0 || proposed.length === 0) return { steps: [], looseGemsCount: looseGems.length };
+
+    // Order heroes: DPS first, then support, then tank
+    const ordered = proposed.slice().sort((a, b) => (a.role === 'dps' ? 0 : (a.role === 'support' ? 1 : 2)) - (b.role === 'dps' ? 0 : (b.role === 'support' ? 1 : 2)));
+    const usedGemUids = new Set();
+    const steps = [];
+
+    for (let hi = 0; hi < ordered.length; hi++) {
+      const ps = ordered[hi];
+      const hIdx = heroes.findIndex((h, idx) => getHeroId(h, idx) === ps.heroId);
+      const hero = hIdx >= 0 ? heroes[hIdx] : null;
+      if (!hero) continue;
+      const role = getHeroRole(hero);
+      const isMag = isHeroMagicOriented(hero);
+      const w = ROLE_WEIGHTS[role] || ROLE_WEIGHTS.dps;
+
+      for (let si = 0; si < CANONICAL_EQUIP_SLOTS.length; si++) {
+        const sk = CANONICAL_EQUIP_SLOTS[si];
+        const swapHit = swaps.find((sw) => sw.heroId === ps.heroId && sw.slotKey === sk);
+        const piece = swapHit && invMap.has(String(swapHit.toUid)) ? invMap.get(String(swapHit.toUid)).item : resolveEquipEntry(hero, sk, invMap).item;
+        if (!piece || typeof piece !== 'object') continue;
+        const pieceUid = getItemUid(piece);
+        if (!pieceUid) continue;
+        const meta = resolveItemWeaponMeta(piece);
+        const curGems = (Array.isArray(piece.gemas) ? piece.gemas : (Array.isArray(piece.gems) ? piece.gems : [])).filter(Boolean).length;
+        const defaultMax = (meta.rarity === 'mythic' || meta.rarity === 'legendary' || meta.rarity === 'epic' || meta.reqLv >= 100) ? 2 : 1;
+        const maxGemSlots = Math.max(0, Math.round(num(piece.gemSlots !== undefined ? piece.gemSlots : piece.maxGems, defaultMax)));
+        let openSlots = Math.max(0, maxGemSlots - curGems);
+        const slotTipo = GEM_SLOT_TO_TIPO[sk] || '';
+
+        while (openSlots > 0) {
+          let best = null;
+          let bestScore = -1;
+          for (let gi = 0; gi < looseGems.length; gi++) {
+            const g = looseGems[gi];
+            if (usedGemUids.has(g.uid)) continue;
+            if (g.tipo && slotTipo && g.tipo !== slotTipo && g.tipo !== 'qualquer') continue;
+            const statObj = {};
+            g.lines.forEach(([k, v]) => { statObj[k] = (statObj[k] || 0) + v; });
+            const sc = (RARITY_SCORE_BONUS[g.rarity] || 10) + scoreEffectMapForHero(statObj, w, role, isMag);
+            if (sc > bestScore) { bestScore = sc; best = g; }
+          }
+          if (!best) break;
+          usedGemUids.add(best.uid);
+          openSlots--;
+          const summary = best.lines.slice(0, 3).map(([k, v]) => `${k} +${v}`).join(', ') || best.rarity;
+          steps.push({
+            heroIndex: hIdx, heroId: ps.heroId, heroName: ps.name, slotKey: sk,
+            pieceUid, pieceLabel: formatItemLabel(piece, { showStars: true }),
+            gemUid: best.uid, gemLabel: formatItemLabel(best.item), gemRarity: best.rarity,
+            gemCompact: [best.rarity, best.lines],
+            statsSummary: summary, score: Math.round(bestScore),
+          });
+        }
+      }
+    }
+    return { steps, looseGemsCount: looseGems.length };
+  }
+
   function buildDetailedSimulationReport(save, opts) {
     const o = opts || {};
     const mode = VALID_MODES.indexOf(o.mode) >= 0 ? o.mode : getMode();
+    const invMap = flushInventoryIndexSync(save);
     const q = simulateQuartets(save, { mode });
     const members = (q.best && q.best.members) ? q.best.members : [];
     const heroIndices = members.map((m) => m.heroIndex);
     const eqPlan = analyzeEquipOptimizations(save, { heroIndices, mode });
     const items = eqPlan.candidates;
-    const beforeDps = Math.max(1, members.reduce((a, m) => a + m.dps, 0));
-    const deltaAbs = items.reduce((a, it) => a + num(it.estimatedDpsDelta, 0), 0);
-    const afterDps = beforeDps + deltaAbs;
+    const tp = resolveCatalogTargetProfile(mode, o.target !== undefined ? o.target : getTarget()) || BOSS_PROFILES[mode] || BOSS_PROFILES.wb_morroc;
+
+    const beforeEval = evaluateTeamDps(save, members, invMap, mode, { targetProfile: tp });
+    const draftReport = {
+      proposedTeamSlots: members.map((m, idx) => ({
+        slotNum: idx + 1, created: true, heroId: m.heroId, name: m.name, role: m.role, classId: m.classId, dpsEst: beforeEval.byHeroId[m.heroId] || m.dps,
+      })),
+      items,
+    };
+    const gemPlan = planLooseGemsForTeam(save, draftReport);
+
+    // Build virtual AFTER state (swaps + planned loose gems)
+    const ovEqByHero = Object.create(null);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const meta = invMap.get(String(it.toUid));
+      if (!meta) continue;
+      if (!ovEqByHero[it.heroId]) ovEqByHero[it.heroId] = Object.create(null);
+      ovEqByHero[it.heroId][it.slotKey] = meta.item;
+    }
+    const ovGmByHero = Object.create(null);
+    for (let i = 0; i < gemPlan.steps.length; i++) {
+      const gs = gemPlan.steps[i];
+      if (!ovGmByHero[gs.heroId]) ovGmByHero[gs.heroId] = Object.create(null);
+      if (!ovGmByHero[gs.heroId][gs.slotKey]) ovGmByHero[gs.heroId][gs.slotKey] = [];
+      ovGmByHero[gs.heroId][gs.slotKey].push(gs.gemCompact);
+    }
+
+    const afterEval = evaluateTeamDps(save, members, invMap, mode, {
+      targetProfile: tp, overrideEquipByHeroId: ovEqByHero, overrideGemsByHeroId: ovGmByHero,
+    });
+    const beforeDps = beforeEval.modeDps;
+    const afterDps = Math.max(beforeDps, afterEval.modeDps);
+    const deltaAbs = afterDps - beforeDps;
     const deltaPct = beforeDps > 0 ? (deltaAbs / beforeDps) * 100 : 0;
+
+    // Distribute realistic per-swap DPS delta proportionally when available
+    const rawSum = items.reduce((a, it) => a + Math.max(1, num(it.estimatedDpsDelta, 1)), 0);
+    if (deltaAbs > 0 && rawSum > 0 && items.length > 0) {
+      items.forEach((it) => {
+        it.estimatedDpsDelta = Math.max(100, Math.round((Math.max(1, num(it.estimatedDpsDelta, 1)) / rawSum) * deltaAbs));
+      });
+    }
+
     const proposedTeamSlots = members.map((m, idx) => ({
-      slotNum: idx + 1, created: true, heroId: m.heroId, name: m.name, role: m.role, classId: m.classId, dpsEst: m.dps,
+      slotNum: idx + 1, created: true, heroId: m.heroId, name: m.name, role: m.role, classId: m.classId, dpsEst: afterEval.byHeroId[m.heroId] || beforeEval.byHeroId[m.heroId] || m.dps,
     }));
     const report = {
       mode,
       target: String(o.target !== undefined ? o.target : getTarget()),
       proposedTeamSlots,
       items,
+      gemPlan,
       dps: { before: { modeDps: beforeDps }, after: { modeDps: afterDps }, deltaAbs, deltaPct },
       abyssSimulation: mode === 'abismo' ? simulateAbyssNightmareMap(save, { mapId: getAbyssMap(), difficulty: getAbyssDifficulty() }) : null,
       extendedPlanning: {
@@ -1958,67 +2723,375 @@
     return { ok: savedDecks.length > 0, savedDecks, reason: savedDecks.length ? 'ok' : 'esm_action_unavailable' };
   }
 
-  async function applyPlanNowAsync() {
-    if (!STATE.save || STATE.approvalRunning) return;
+  function waitMs(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  async function applyPlanWithScopeAsync(scope, opts) {
+    const o = opts || {};
+    const effScope = (scope === 'equip_only' || scope === 'gems_only') ? scope : 'all_with_gems';
+    const doEquip = effScope === 'all_with_gems' || effScope === 'equip_only';
+    const doGems = effScope === 'all_with_gems' || effScope === 'gems_only';
+    if (!STATE.save || STATE.approvalRunning) return { ok: false, reason: 'busy_or_no_save' };
     const lock = detectActiveCombatOrInstanceLock(STATE.save);
-    if (lock.locked) { showToast(L(`Bloqueado em combate (${lock.reasonCode}).`, `Locked in combat (${lock.reasonCode}).`), 'warn'); return; }
+    if (lock.locked) {
+      showToast(L(`Bloqueado em combate (${lock.reasonCode}).`, `Locked in combat (${lock.reasonCode}).`), 'warn');
+      return { ok: false, reason: 'combat_locked', lockReason: lock.reasonCode };
+    }
     STATE.approvalRunning = true;
-    STATE.executionProgress = { active: true, pct: 20, labelPt: 'Preparando backup e verificando classe/arma...', labelEn: 'Preparing backup and checking class/weapon...' };
-    scheduleRender();
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { force: true });
+    const items = Array.isArray(sim.items) ? sim.items : [];
+    const plannedGemsCount = (sim.gemPlan && Array.isArray(sim.gemPlan.steps)) ? sim.gemPlan.steps.length : 0;
+
+    const progSteps = [
+      { id: 'connect', status: 'running', labelPt: 'Conectar ao jogo e fazer backup', labelEn: 'Connect to game and backup' },
+    ];
+    if (doEquip) progSteps.push({ id: 'equip', status: 'pending', labelPt: `Equipar itens (0/${items.length})`, labelEn: `Equip items (0/${items.length})` });
+    if (doGems) progSteps.push({ id: 'gems', status: 'pending', labelPt: `Engastar gemas (0/${plannedGemsCount})`, labelEn: `Socket gems (0/${plannedGemsCount})` });
+    progSteps.push({ id: 'verify', status: 'pending', labelPt: 'Salvar no servidor e conferir itens', labelEn: 'Save to server and verify items' });
+
+    const setStep = (id, status, labelPt, labelEn) => {
+      const s = progSteps.find((x) => x.id === id);
+      if (!s) return;
+      s.status = status;
+      if (labelPt !== undefined) s.labelPt = labelPt;
+      if (labelEn !== undefined) s.labelEn = labelEn;
+    };
+    const updateProg = (pct, detailPt, detailEn, optsP) => {
+      const p = optsP || {};
+      STATE.executionProgress = {
+        active: !p.done,
+        done: !!p.done,
+        warn: !!p.warn,
+        pct: Math.max(0, Math.min(100, Math.round(pct))),
+        titlePt: p.titlePt || L('Executando no jogo...', 'Running in game...'),
+        titleEn: p.titleEn || 'Running in game...',
+        detailPt: detailPt || '',
+        detailEn: detailEn || detailPt || '',
+        steps: progSteps.map((x) => Object.assign({}, x)),
+      };
+      scheduleRender();
+    };
+
+    const totalRemainingCount = (doEquip ? items.length : 0) + (doGems ? plannedGemsCount : 0);
+    updateProg(8, L(`Conectando... faltam ${totalRemainingCount} acao(oes).`, `Connecting... ${totalRemainingCount} action(s) left.`), `Connecting... ${totalRemainingCount} action(s) left.`);
+
+    let hasWarn = false;
+    let finalSummaryPt = '';
+    let finalSummaryEn = '';
     try {
-      const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { force: true });
-      const raw = lsRawGet(STATE.saveKey);
+      const esmMod = o.esmMod || STATE.gameModuleCache || (await loadGameEsmModuleAsync()).module;
+      const raw = STATE.saveKey ? lsRawGet(STATE.saveKey) : null;
       if (raw) lsRawSet(`${STORAGE_KEYS.saveBackupPrefix}${getProfileId()}`, raw);
-      const beforeSnap = captureAccountInventorySnapshot(STATE.save);
-      const clone = JSON.parse(JSON.stringify(STATE.save));
-      const invMap = flushInventoryIndexSync(clone);
-      const expectedChecks = { equip: [], skills: [] };
-      let mutated = 0;
-      const items = Array.isArray(sim.items) ? sim.items : [];
-      for (let i = 0; i < items.length; i++) {
-        const it = items[i];
-        const hero = clone.heroes && clone.heroes[it.heroIndex];
-        if (!hero || !it.toUid) continue;
-        const candMeta = invMap.get(String(it.toUid));
-        const candObj = candMeta ? candMeta.item : null;
-        if (!candObj || !canHeroEquipItem(hero, candObj, it.slotKey, invMap).ok) continue;
-        if (!isPlainObject(hero.equip)) hero.equip = {};
-        const cur = resolveEquipEntry(hero, it.slotKey, invMap);
-        const nk = cur.nativeKey || it.slotKey;
-        const prevUid = cur.uid || '';
-        hero.equip[nk] = typeof cur.item === 'object' ? candObj : String(it.toUid);
-        expectedChecks.equip.push({ stepId: it.id, heroIndex: it.heroIndex, heroName: it.heroName, slotKey: it.slotKey, prevUid, expectedUid: String(it.toUid) });
-        mutated++;
+
+      const esmStore = resolveNativeGameStore(esmMod);
+      const stLive = esmStore && typeof esmStore.getState === 'function' ? esmStore.getState() : null;
+      const beforeSnap = captureAccountInventorySnapshot(stLive || STATE.save);
+      setStep('connect', 'done', stLive ? 'Conectado ao jogo + backup salvo' : 'Backup local salvo (modo save)', stLive ? 'Connected to game + backup saved' : 'Local backup saved (save mode)');
+
+      let appliedEquip = 0;
+      let skippedEquip = 0;
+      let appliedGems = 0;
+      const reasons = [];
+
+      if (doEquip) {
+        if (items.length === 0) {
+          setStep('equip', 'done', 'Equipar itens (nenhuma troca pendente)', 'Equip items (no pending swaps)');
+        } else {
+          setStep('equip', 'running', `Equipar itens (0/${items.length})`, `Equip items (0/${items.length})`);
+          updateProg(20, L(`Iniciando trocas... faltam ${items.length} item(ns).`, `Starting swaps... ${items.length} item(s) left.`), `Starting swaps... ${items.length} item(s) left.`);
+          if (stLive && typeof stLive.equipItem === 'function') {
+            if (getWhoGoesMode() !== 'current_party' && typeof stLive.setParty === 'function') {
+              const pIds = (sim.proposedTeamSlots || []).map((sl) => sl.heroId).filter(Boolean);
+              if (pIds.length === PARTY_SIZE) { try { stLive.setParty(pIds); await waitMs(80); } catch (_) { /* ignore */ } }
+            }
+            for (let i = 0; i < items.length; i++) {
+              const it = items[i];
+              const leftAfter = items.length - i - 1;
+              const pct = 20 + ((i + 1) / Math.max(1, items.length)) * (doGems ? 35 : 60);
+              setStep('equip', 'running', `Equipar itens (${i + 1}/${items.length})`, `Equip items (${i + 1}/${items.length})`);
+              updateProg(pct, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · faltam ${leftAfter}`, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · ${leftAfter} left`);
+              if (!it.heroId || !it.toUid || !it.slotKey) continue;
+              const curSt = esmStore.getState();
+              const targetUid = String(it.toUid);
+              // If item is currently equipped on another hero, unequip it first so game accepts equipItem.
+              if (typeof curSt.unequipSlot === 'function' && Array.isArray(curSt.heroes)) {
+                for (let bh = 0; bh < curSt.heroes.length; bh++) {
+                  const other = curSt.heroes[bh];
+                  if (!other || other.id === it.heroId || !isPlainObject(other.equip)) continue;
+                  const eqKeys = Object.keys(other.equip);
+                  for (let ek = 0; ek < eqKeys.length; ek++) {
+                    const sk = eqKeys[ek];
+                    const eqObj = other.equip[sk];
+                    if (eqObj && getItemUid(eqObj) === targetUid) {
+                      try { curSt.unequipSlot(other.id, sk); await waitMs(40); } catch (_) { /* ignore */ }
+                    }
+                  }
+                }
+              }
+              try {
+                curSt.equipItem(it.heroId, targetUid, it.slotKey, true);
+                await waitMs(60);
+                const afterHero = (esmStore.getState().heroes || []).find((h) => h && h.id === it.heroId);
+                const actualEq = afterHero && isPlainObject(afterHero.equip) ? afterHero.equip[it.slotKey] : null;
+                if (actualEq && getItemUid(actualEq) === targetUid) appliedEquip++;
+                else { skippedEquip++; reasons.push(`${it.heroName}:${it.slotKey}:nao_aceito`); }
+              } catch (_) {
+                skippedEquip++;
+                reasons.push(`${it.heroName}:${it.slotKey}:erro`);
+              }
+            }
+            if (typeof stLive.hydrateInventoryFromServer === 'function') { try { await stLive.hydrateInventoryFromServer(); await waitMs(100); } catch (_) { /* ignore */ } }
+            if (typeof stLive.allocStatMany === 'function' && sim.actionablePlans && sim.actionablePlans.jaDaPraFazer) {
+              const attrs = sim.actionablePlans.jaDaPraFazer.attributes || [];
+              attrs.forEach((a) => {
+                if (!a.freePoints || !a.withFreePoints || !a.withFreePoints.deltaByStat) return;
+                const heroObj = (esmStore.getState().heroes || []).find((h) => h && h.name === a.heroName);
+                if (!heroObj) return;
+                Object.keys(a.withFreePoints.deltaByStat).forEach((sk) => {
+                  const delta = Math.round(num(a.withFreePoints.deltaByStat[sk], 0));
+                  if (delta > 0) { try { stLive.allocStatMany(heroObj.id, sk, delta); } catch (_) { /* ignore */ } }
+                });
+              });
+            }
+            if (typeof stLive.persistNow === 'function') { try { stLive.persistNow(); } catch (_) { /* ignore */ } }
+          } else if (STATE.saveKey) {
+            // Offline/localStorage fallback when ESM store isn't loaded
+            const clone = JSON.parse(JSON.stringify(STATE.save));
+            const invMap = flushInventoryIndexSync(clone);
+            const expectedChecks = { equip: [], skills: [] };
+            for (let i = 0; i < items.length; i++) {
+              const it = items[i];
+              const leftAfter = items.length - i - 1;
+              const pct = 20 + ((i + 1) / Math.max(1, items.length)) * (doGems ? 35 : 60);
+              setStep('equip', 'running', `Equipar itens (${i + 1}/${items.length})`, `Equip items (${i + 1}/${items.length})`);
+              updateProg(pct, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · faltam ${leftAfter}`, `${i + 1}/${items.length} · ${it.heroName} (${humanSlot(it.slotKey)}) · ${leftAfter} left`);
+              const hero = clone.heroes && clone.heroes[it.heroIndex];
+              if (!hero || !it.toUid) continue;
+              const candMeta = invMap.get(String(it.toUid));
+              const candObj = candMeta ? candMeta.item : null;
+              if (!candObj || !canHeroEquipItem(hero, candObj, it.slotKey, invMap).ok) continue;
+              if (!isPlainObject(hero.equip)) hero.equip = {};
+              const cur = resolveEquipEntry(hero, it.slotKey, invMap);
+              const nk = cur.nativeKey || it.slotKey;
+              hero.equip[nk] = typeof cur.item === 'object' ? candObj : String(it.toUid);
+              expectedChecks.equip.push({ stepId: it.id, heroIndex: it.heroIndex, heroName: it.heroName, slotKey: it.slotKey, prevUid: cur.uid || '', expectedUid: String(it.toUid) });
+              appliedEquip++;
+            }
+            if (appliedEquip > 0) {
+              clone.saveSeq = num(clone.saveSeq, 0) + 1;
+              clone.lastTick = Date.now();
+              lsRawSet(STATE.saveKey, JSON.stringify(clone));
+              verifyCommittedSaveReadback(STATE.saveKey, expectedChecks);
+            }
+          }
+          if (skippedEquip > 0) hasWarn = true;
+          setStep(
+            'equip',
+            skippedEquip > 0 ? 'warn' : 'done',
+            `Equipar itens (${appliedEquip}/${items.length}${skippedEquip ? ` · ${skippedEquip} pulado(s)` : ''})`,
+            `Equip items (${appliedEquip}/${items.length}${skippedEquip ? ` · ${skippedEquip} skipped` : ''})`
+          );
+        }
       }
-      if (mutated === 0) {
-        showToast(L('Nenhuma troca elegivel pendente.', 'No eligible pending swaps.'), 'ok');
-        return;
+
+      if (doGems) {
+        const curState = esmStore ? esmStore.getState() : STATE.save;
+        const freshGemPlan = planLooseGemsForTeam(curState, sim);
+        const totalGems = freshGemPlan.steps.length;
+        if (totalGems > 0) {
+          setStep('gems', 'running', `Engastar gemas (0/${totalGems})`, `Socket gems (0/${totalGems})`);
+          updateProg(doEquip ? 60 : 25, L(`Preparando ${totalGems} gema(s)...`, `Preparing ${totalGems} gem(s)...`), `Preparing ${totalGems} gem(s)...`);
+          const gemRpc = resolveExactGameRpc(esmMod, 'gema_engastar');
+          if (!gemRpc) {
+            hasWarn = true;
+            reasons.push('gema_engastar_unavailable');
+            setStep('gems', 'warn', `Engastar gemas (acao do jogo nao encontrada)`, `Socket gems (game action not found)`);
+            showToast(L('Nao encontrei gema_engastar do jogo — carregue o jogo e clique Atualizar.', 'Could not find gema_engastar — wait for game load and Refresh.'), 'warn');
+          } else {
+            for (let gi = 0; gi < totalGems; gi++) {
+              const step = freshGemPlan.steps[gi];
+              const leftAfter = totalGems - gi - 1;
+              const basePct = doEquip ? 60 : 25;
+              const spanPct = doEquip ? 25 : 60;
+              const pct = basePct + ((gi + 1) / totalGems) * spanPct;
+              setStep('gems', 'running', `Engastar gemas (${gi + 1}/${totalGems})`, `Socket gems (${gi + 1}/${totalGems})`);
+              updateProg(pct, `${gi + 1}/${totalGems} · ${step.heroName} (${humanSlot(step.slotKey)}) · faltam ${leftAfter}`, `${gi + 1}/${totalGems} · ${step.heroName} (${humanSlot(step.slotKey)}) · ${leftAfter} left`);
+              try {
+                await gemRpc(step.pieceUid, step.gemUid);
+                appliedGems++;
+                await waitMs(80);
+              } catch (_) {
+                hasWarn = true;
+                reasons.push(`gem:${step.gemUid}:erro`);
+              }
+            }
+            if (stLive && typeof stLive.hydrateInventoryFromServer === 'function') { try { await stLive.hydrateInventoryFromServer(); } catch (_) { /* ignore */ } }
+            if (stLive && typeof stLive.persistNow === 'function') { try { stLive.persistNow(); } catch (_) { /* ignore */ } }
+            setStep('gems', appliedGems < totalGems ? 'warn' : 'done', `Engastar gemas (${appliedGems}/${totalGems})`, `Socket gems (${appliedGems}/${totalGems})`);
+          }
+        } else {
+          setStep('gems', 'done', 'Engastar gemas (nenhuma gema solta elegivel)', 'Socket gems (no eligible loose gems)');
+          if (effScope === 'gems_only') {
+            showToast(L('Nenhuma gema solta elegivel para engastar.', 'No eligible loose gems to socket.'), 'ok');
+          }
+        }
       }
-      clone.saveSeq = num(clone.saveSeq, 0) + 1;
-      clone.lastTick = Date.now();
-      lsRawSet(STATE.saveKey, JSON.stringify(clone));
-      const readback = verifyCommittedSaveReadback(STATE.saveKey, expectedChecks);
-      const afterSnap = captureAccountInventorySnapshot(clone);
-      verifyAccountInventorySnapshot(beforeSnap, afterSnap);
-      STATE.lastExecutionLog = { timestamp: new Date().toISOString(), mutated, readback };
+
+      setStep('verify', 'running', 'Salvando e conferindo itens...', 'Saving and verifying items...');
+      updateProg(92, L('Conferindo snapshot anti-perda...', 'Verifying anti-loss snapshot...'), 'Verifying anti-loss snapshot...');
+      const afterSnap = captureAccountInventorySnapshot(esmStore ? esmStore.getState() : STATE.save);
+      const audit = verifyAccountInventorySnapshot(beforeSnap, afterSnap);
+      if (!audit.ok) hasWarn = true;
+      setStep('verify', audit.ok ? 'done' : 'warn', audit.ok ? 'Conferido: nenhum item/carta/gema perdido' : 'Atencao: divergencia no snapshot (veja Diag.)', audit.ok ? 'Verified: no item/card/gem lost' : 'Warning: snapshot mismatch (see Diag.)');
+
+      STATE.lastExecutionLog = { timestamp: new Date().toISOString(), scope: effScope, appliedEquip, skippedEquip, appliedGems, reasons, audit };
       lsSet(`${STORAGE_KEYS.lastExecLogPrefix}${getProfileId()}`, STATE.lastExecutionLog);
-      STATE.needsGameReloadHint = !readback.ok;
+      STATE.needsGameReloadHint = !audit.ok || (doEquip && !stLive && appliedEquip > 0);
       readSaveReadOnly(true);
       STATE.lastSimulation = buildDetailedSimulationReport(STATE.save, { force: true });
-      showToast(readback.ok ? L(`${mutated} troca(s) confirmada(s) no save!`, `${mutated} swap(s) confirmed!`) : L('O jogo reverteu parte das trocas — veja Diag.', 'Game reverted changes — check Diag.'), readback.ok ? 'ok' : 'warn');
+
+      const partsPt = [];
+      const partsEn = [];
+      if (doEquip) {
+        partsPt.push(`Equip: ${appliedEquip}${skippedEquip ? ` (${skippedEquip} pul.)` : ''}`);
+        partsEn.push(`Gear: ${appliedEquip}${skippedEquip ? ` (${skippedEquip} skip)` : ''}`);
+      }
+      if (doGems) {
+        partsPt.push(`Gemas: ${appliedGems}`);
+        partsEn.push(`Gems: ${appliedGems}`);
+      }
+      finalSummaryPt = `${partsPt.join(' · ')} — aguardando novo comando`;
+      finalSummaryEn = `${partsEn.join(' · ')} — waiting for next command`;
+      if (partsPt.length > 0 && !(effScope === 'gems_only' && appliedGems === 0 && reasons.indexOf('gema_engastar_unavailable') < 0)) {
+        showToast(audit.ok ? `${partsPt.join(' · ')} aplicado(s)!` : `${partsPt.join(' · ')} — verifique Diag.`, audit.ok && skippedEquip === 0 ? 'ok' : 'warn');
+      }
+      return { ok: audit.ok, scope: effScope, appliedEquip, skippedEquip, appliedGems, reasons, audit };
     } finally {
       STATE.approvalRunning = false;
-      STATE.executionProgress = null;
-      scheduleRender();
+      updateProg(
+        100,
+        finalSummaryPt || L('Processo finalizado — aguardando novo comando', 'Process finished — waiting for next command'),
+        finalSummaryEn || 'Process finished — waiting for next command',
+        {
+          done: true,
+          warn: hasWarn,
+          titlePt: hasWarn ? 'Concluido com avisos' : 'Concluido — nada pendente',
+          titleEn: hasWarn ? 'Finished with warnings' : 'Done — nothing left',
+        }
+      );
     }
   }
 
+  function buildOfficialBuilderPayload(save, simReport) {
+    const s = save || STATE.save || {};
+    const heroes = Array.isArray(s.heroes) ? s.heroes : [];
+    const invMap = flushInventoryIndexSync(s);
+    const sim = simReport || STATE.lastSimulation || buildDetailedSimulationReport(s, { force: true });
+    const proposed = (sim && Array.isArray(sim.proposedTeamSlots)) ? sim.proposedTeamSlots : [];
+    const swaps = (sim && Array.isArray(sim.items)) ? sim.items : [];
+    const gemSteps = (sim && sim.gemPlan && Array.isArray(sim.gemPlan.steps)) ? sim.gemPlan.steps : [];
+
+    const ascObj = isPlainObject(s.ascension) ? s.ascension : {};
+    const ascPairs = Object.keys(ascObj)
+      .map((k) => [k, Math.round(num(ascObj[k], 0))])
+      .filter((p) => p[1] > 0);
+
+    const b = [];
+    for (let pi = 0; pi < Math.min(PARTY_SIZE, proposed.length); pi++) {
+      const ps = proposed[pi];
+      const hIdx = heroes.findIndex((h, idx) => getHeroId(h, idx) === ps.heroId);
+      const hero = hIdx >= 0 ? heroes[hIdx] : null;
+      if (!hero) continue;
+      const clsId = matchHeroClassId(hero);
+      const clsObj = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
+      const d = getHeroDistributedStats(hero);
+      const e = [];
+      for (let si = 0; si < CANONICAL_EQUIP_SLOTS.length; si++) {
+        const sk = CANONICAL_EQUIP_SLOTS[si];
+        const sw = swaps.find((x) => x.heroId === ps.heroId && x.slotKey === sk);
+        const piece = sw && invMap.has(String(sw.toUid)) ? invMap.get(String(sw.toUid)).item : resolveEquipEntry(hero, sk, invMap).item;
+        if (!piece || typeof piece !== 'object') continue;
+        const aegis = getItemDefId(piece);
+        if (!aegis) continue;
+        const cards = (Array.isArray(piece.cards) ? piece.cards : []).filter(Boolean).map((c) => (typeof c === 'string' ? c : getItemDefId(c)));
+        const traits = getItemMarcos(piece).map((t) => String(t).toLowerCase());
+        const curGems = (Array.isArray(piece.gemas) ? piece.gemas : (Array.isArray(piece.gems) ? piece.gems : [])).filter(Boolean).map((g) => {
+          const pg = extractGemLines(g);
+          return [pg.rarity, pg.lines];
+        });
+        const extraGems = gemSteps.filter((gs) => gs.heroId === ps.heroId && gs.slotKey === sk).map((gs) => gs.gemCompact);
+        e.push([sk, aegis, getItemRefine(piece), getItemAwakening(piece), cards, traits, curGems.concat(extraGems)]);
+      }
+
+      const lvSrc = (hero.loadout && isPlainObject(hero.loadout.levels)) ? hero.loadout.levels : (isPlainObject(hero.skills) ? hero.skills : {});
+      const k = Object.keys(lvSrc)
+        .map((id) => [id, Math.round(num(lvSrc[id], 0))])
+        .filter((p) => p[1] > 0);
+
+      const entry = {
+        v: 1,
+        c: String(hero.classKey || (clsObj ? clsObj.builderKey : 'Swordman|A|third')),
+        g: String(hero.gender || '').toLowerCase().startsWith('f') ? 'f' : 'm',
+        s: [d.str, d.agi, d.vit, d.int, d.dex, d.luk],
+        e,
+        k,
+        l: [Math.max(1, Math.round(num(hero.ascensions, 1))), Math.round(num(hero.ascAuto, 0)), Math.round(num(hero.ascEm, 0)), 0],
+        x: ascPairs,
+      };
+      if (isPlainObject(hero.loadout)) {
+        const o = {};
+        if (Array.isArray(hero.loadout.core) && hero.loadout.core.length) o.c = hero.loadout.core.slice();
+        if (Array.isArray(hero.loadout.support) && hero.loadout.support.length) o.s = hero.loadout.support.slice();
+        if (Array.isArray(hero.loadout.passive) && hero.loadout.passive.length) o.p = hero.loadout.passive.slice();
+        if (Object.keys(o).length) entry.o = o;
+        if (hero.loadout.companion && hero.loadout.companion.homun && hero.loadout.companion.homun.species) {
+          entry.y = { h: [String(hero.loadout.companion.homun.species), Math.max(1, Math.round(num(hero.loadout.companion.homun.level, 1)))] };
+        }
+      }
+      if (hero.pet && hero.pet.aegis) entry.q = String(hero.pet.aegis);
+      b.push(entry);
+    }
+    return { v: 3, b, g: PARTY_SIZE, c: null };
+  }
+
+  function bytesToBase64Url(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function encodeBuilderHashAsync(payloadObj) {
+    const json = JSON.stringify(payloadObj || { v: 3, b: [], g: 4, c: null });
+    const raw = (typeof TextEncoder === 'function')
+      ? new TextEncoder().encode(json)
+      : new Uint8Array(json.split('').map((c) => c.charCodeAt(0) & 0xff));
+    if (typeof window.__rioTestDeflateRaw === 'function') {
+      const comp = window.__rioTestDeflateRaw(raw);
+      return bytesToBase64Url(comp instanceof Uint8Array ? comp : new Uint8Array(comp));
+    }
+    if (typeof CompressionStream === 'function') {
+      try {
+        const cs = new CompressionStream('deflate-raw');
+        const writer = cs.writable.getWriter();
+        writer.write(raw);
+        writer.close();
+        const resp = new Response(cs.readable);
+        const ab = await resp.arrayBuffer();
+        return bytesToBase64Url(new Uint8Array(ab));
+      } catch (_) { /* fall through */ }
+    }
+    return bytesToBase64Url(raw);
+  }
+
   async function openOfficialBuilderForTeam() {
-    if (!STATE.save) return;
-    const url = `${GAME_ORIGIN}/wiki/builder`;
+    if (!STATE.save) return '';
+    const sim = STATE.lastSimulation || buildDetailedSimulationReport(STATE.save, { force: true });
+    const payload = buildOfficialBuilderPayload(STATE.save, sim);
+    const hash = await encodeBuilderHashAsync(payload);
+    const url = `${GAME_ORIGIN}/wiki/builder#z=${hash}`;
     try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).catch(() => {}); } catch (_) { /* ignore */ }
     postDesktop('open_external_url', { url });
-    showToast(L('Simulador Oficial aberto.', 'Official Builder opened.'), 'ok');
+    showToast(L('Builder oficial aberto com a build otimizada! (link copiado)', 'Official Builder opened with optimized build! (link copied)'), 'ok');
+    return url;
   }
 
   // --------------------------------------------------- Minimalist Site-Parity UI
@@ -2114,6 +3187,20 @@
 #${ROOT_ID} .rio-bar { height:5px; background:#1c2544; border-radius:999px; overflow:hidden; margin-top:2px; }
 #${ROOT_ID} .rio-bar > div { height:100%; background:linear-gradient(90deg,var(--gold),var(--ok)); }
 #${ROOT_ID} .rio-kpi { background:#0d1326; border:1px solid var(--bdr); border-radius:7px; padding:6px 8px; }
+@keyframes rio-spin { to { transform:rotate(360deg); } }
+#${ROOT_ID} .rio-loading-card { background:#111a36; border-bottom:1.5px solid var(--gold); padding:8px 11px; }
+#${ROOT_ID} .rio-loading-card.done { background:#0f1d2e; border-bottom-color:var(--ok); }
+#${ROOT_ID} .rio-loading-card.warn { background:#1e1918; border-bottom-color:var(--warn); }
+#${ROOT_ID} .rio-spinner { width:12px; height:12px; border:2px solid rgba(230,184,76,0.28); border-top-color:var(--goldHi); border-radius:999px; display:inline-block; animation:rio-spin 0.8s linear infinite; flex:0 0 12px; }
+#${ROOT_ID} .rio-prog-bar { height:7px; background:#090d1b; border:1px solid rgba(90,108,160,0.45); border-radius:999px; overflow:hidden; margin:5px 0 4px; }
+#${ROOT_ID} .rio-prog-fill { height:100%; background:linear-gradient(90deg,var(--gold),var(--ok)); transition:width 0.18s ease; }
+#${ROOT_ID} .rio-step-list { display:flex; flex-direction:column; gap:2px; margin-top:4px; }
+#${ROOT_ID} .rio-step-item { display:flex; align-items:center; gap:6px; font-size:10px; color:var(--muted); }
+#${ROOT_ID} .rio-step-item.done { color:#8af0ab; }
+#${ROOT_ID} .rio-step-item.running { color:var(--goldHi); font-weight:700; }
+#${ROOT_ID} .rio-step-item.warn { color:#ffd486; }
+#${ROOT_ID} .rio-prog-close { background:transparent; border:1px solid rgba(154,167,204,0.4); color:var(--muted); border-radius:4px; padding:0 5px; font-size:10px; cursor:pointer; }
+#${ROOT_ID} .rio-prog-close:hover { color:#fff; border-color:var(--gold); }
 `;
     document.head.appendChild(s);
   }
@@ -2202,7 +3289,12 @@
       const statKeys = [{ k: 'str', l: 'FOR' }, { k: 'agi', l: 'AGI' }, { k: 'vit', l: 'VIT' }, { k: 'int', l: 'INT' }, { k: 'dex', l: 'DES' }, { k: 'luk', l: 'SOR' }];
       const attrs = ap.jaDaPraFazer.attributes.map((a) => `<div class="rio-diff"><strong style="font-size:10.5px;">${esc(a.heroName)}</strong> <span class="rio-sub">· ${a.freePoints} ${L('livres', 'free')}</span><div class="rio-stat-grid">${statKeys.map((sk) => { const d = num(a.ifReset.deltaByStat[sk.k], 0); return `<div class="rio-stat ${d ? 'chg' : ''}"><div class="k">${sk.l}</div><div class="v">${a.ifReset.targetStats[sk.k]}</div>${d ? `<div class="d ${d < 0 ? 'neg' : ''}">${d > 0 ? '+' : ''}${d}</div>` : ''}</div>`; }).join('')}</div></div>`).join('');
       const asc = ap.jaDaPraFazer.ascension;
+      const gmSteps = (sim.gemPlan && Array.isArray(sim.gemPlan.steps)) ? sim.gemPlan.steps : [];
+      const gemHtml = gmSteps.length > 0
+        ? `<div class="rio-sub-lbl">${L(`Gemas para engastar (${gmSteps.length})`, `Gems to socket (${gmSteps.length})`)}</div>` + gmSteps.slice(0, 12).map((g) => `<div class="rio-diff-row"><strong style="color:#c9b8ff;">${esc(g.heroName)} · ${esc(humanSlot(g.slotKey))}</strong> <span class="rio-badge ${esc(g.gemRarity)}">${esc(g.gemRarity)}</span><div class="rio-sub">${esc(g.pieceLabel)} ← ${esc(g.statsSummary)}</div></div>`).join('')
+        : '';
       body = `<div class="rio-sub-lbl">${L('Trocas de equipamento (Antes → Depois)', 'Gear swaps (Before → After)')}</div>${renderHeroDiffHtml(sim)}
+        ${gemHtml}
         <div class="rio-sub-lbl">${L('Upar agora', 'Upgrade now')}</div>${up}
         <div class="rio-sub-lbl">${L('Atributos (se resetar)', 'Attributes (if reset)')}</div>${attrs}
         <details class="rio-details"><summary><span>${L(`Ascensao (${asc.freeCrystals} cristais livres)`, `Ascension (${asc.freeCrystals} free)`)}</span><span>›</span></summary><div class="rio-details-body">${asc.nextBestNodes.map((n) => `<div class="rio-sub">${esc(n.namePt)} · custo ${n.cost} · +${n.gainPct}%</div>`).join('')}</div></details>`;
@@ -2259,9 +3351,15 @@
     const prog = STATE.executionProgress && STATE.executionProgress.active ? `<div class="rio-sub" style="color:var(--goldHi);margin-top:5px;">${esc(getLang() === 'en' ? STATE.executionProgress.labelEn : STATE.executionProgress.labelPt)}</div>` : '';
     const rel = STATE.needsGameReloadHint ? `<div class="rio-row" style="margin-top:6px;"><span class="rio-sub" style="color:#ffd486;">${L('Recarregue o jogo para confirmar.', 'Reload game to confirm.')}</span><button class="rio-btn pri" data-act="reload-game">${L('Recarregar', 'Reload')}</button></div>` : '';
 
+    const hsCount = Array.isArray(STATE.save.heroes) ? STATE.save.heroes.length : 0;
+    const invCount = Array.isArray(STATE.save.inventory) ? STATE.save.inventory.length : 0;
+    const srcLabel = STATE.saveSource === 'live_esm_store' ? 'Live ESM' : 'localStorage';
+    const saveStatusLine = `<div class="rio-sub" style="margin-bottom:5px;color:#b8c7ef;">Save #${STATE.saveSeq !== null ? String(STATE.saveSeq) : '-'} · ${hsCount} ${L('herois', 'heroes')} · ${invCount} ${L('itens', 'items')} (${srcLabel})</div>`;
+
     return `${partial}${guide}
       <div class="rio-step">
         <div class="rio-step-hdr"><div class="rio-step-title"><span class="rio-num">1</span><span>${L('Configurar a simulacao', 'Set up simulation')}</span></div><button class="rio-btn" data-act="refresh">${L('Atualizar', 'Refresh')}</button></div>
+        ${saveStatusLine}
         <div class="rio-sub-lbl"><span class="rio-let">A</span><span>${L('O que voce vai enfrentar?', 'What are you fighting?')}</span></div>
         <div class="rio-grid2 cols4">${choice('wb_morroc', L('Chefe Mundial', 'World Boss'), L('alvo unico', 'single target'), isWb)}${choice('guild_boss', L('Chefe da Guilda', 'Guild Boss'), L('guardiao semanal', 'weekly guardian'), mode === 'guild_boss')}${choice('torre', L('Torre de Thanatos', 'Thanatos Tower'), L('andares e chefe', 'floors & boss'), mode === 'torre')}${choice('covil', L('Covil', 'Lair'), L('3 fases', '3 phases'), mode === 'covil')}</div>
         ${subSel}
@@ -2278,8 +3376,9 @@
         <div class="rio-sub">${L(`hoje ${fmtCompactNumber(sim.dps.before.modeDps)}/s · ${sim.items.length} troca(s)`, `now ${fmtCompactNumber(sim.dps.before.modeDps)}/s · ${sim.items.length} swap(s)`)}</div>
         <div class="rio-hero-grid">${tiles}</div>
         <div class="rio-cta-row">
-          <button class="rio-btn pri" data-act="apply-all" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`Aplicar Tudo (${sim.items.length})`, `Apply All (${sim.items.length})`)}</button>
-          <button class="rio-btn gem" data-act="gems">${L('Engastar Gemas', 'Socket Gems')}</button>
+          <button class="rio-btn pri" data-act="apply-all-gems" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`Equipar Tudo + Gemas (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`, `Equip All + Gems (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`)}</button>
+          <button class="rio-btn" data-act="apply-equip-only" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`So Equipamentos (${sim.items.length})`, `Gear Only (${sim.items.length})`)}</button>
+          <button class="rio-btn gem" data-act="apply-gems-only" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`So Gemas (${(sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0})`, `Gems Only (${(sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0})`)}</button>
           <button class="rio-btn" data-act="builder">${L('Ver no Builder', 'Open Builder')}</button>
         </div>${prog}${rel}
       </div>
@@ -2313,7 +3412,7 @@
         </div>
         <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:9.5px;"><thead><tr style="border-bottom:1px solid var(--bdr);text-align:left;color:var(--muted);"><th>Heroi</th><th>HP</th><th>DPS</th><th>Recebe</th><th>Cura</th><th>Aguenta?</th><th>%</th></tr></thead><tbody>${rows(ab.suggested.heroRows)}</tbody></table></div>
         <details class="rio-details"><summary><span>${L('Com a build de hoje', 'With current build')}</span><span>›</span></summary><div class="rio-details-body" style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:9.5px;"><tbody>${rows(ab.current.heroRows)}</tbody></table></div></details>
-        <div class="rio-cta-row"><button class="rio-btn pri" data-act="apply-all">${L(`Aplicar Tudo (${sim.items.length})`, `Apply All (${sim.items.length})`)}</button><button class="rio-btn gem" data-act="gems">${L('Engastar Gemas', 'Socket Gems')}</button><button class="rio-btn" data-act="builder">${L('Ver no Builder', 'Open Builder')}</button></div>
+        <div class="rio-cta-row"><button class="rio-btn pri" data-act="apply-all-gems" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`Equipar Tudo + Gemas (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`, `Equip All + Gems (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`)}</button><button class="rio-btn" data-act="apply-equip-only" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`So Equipamentos (${sim.items.length})`, `Gear Only (${sim.items.length})`)}</button><button class="rio-btn gem" data-act="apply-gems-only" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`So Gemas (${(sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0})`, `Gems Only (${(sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0})`)}</button><button class="rio-btn" data-act="builder">${L('Ver no Builder', 'Open Builder')}</button></div>
       </div>
       <div class="rio-step"><div class="rio-step-hdr"><div class="rio-step-title"><span class="rio-num">3</span><span>${L('Trocas recomendadas', 'Swaps')}</span></div></div>${renderHeroDiffHtml(sim)}</div>`;
   }
@@ -2336,7 +3435,7 @@
         </div>
       </div>
       <div class="rio-step">
-        <div class="rio-row"><span>${L('Proteger itens com refino >=', 'Protect items with refine >=')}</span><input type="number" min="0" max="20" style="width:52px;background:#0a0f1f;color:var(--txt);border:1px solid var(--bdr);border-radius:5px;padding:3px 5px;" data-act="min-refine" value="${getMinRefineProtect()}" /></div>
+        <div class="rio-row"><span>${L('Nao consumir como copia/carta itens com refino >=', 'Protect from copy/card strip if refine >=')}</span><input type="number" min="0" max="20" style="width:52px;background:#0a0f1f;color:var(--txt);border:1px solid var(--bdr);border-radius:5px;padding:3px 5px;" data-act="min-refine" value="${getMinRefineProtect()}" /></div>
       </div>
       <details class="rio-details"><summary><span>${L('Ver detalhes tecnicos', 'Technical details')}</span><span>›</span></summary>
         <div class="rio-details-body rio-mono">
@@ -2347,6 +3446,37 @@
           localKeys: ${STATE.lastStorageAudit ? STATE.lastStorageAudit.localKeys.join(', ') : '-'}
         </div>
       </details>`;
+  }
+
+  function renderProgressBannerHtml() {
+    const p = STATE.executionProgress;
+    if (!p) return '';
+    const isDone = !!p.done;
+    const isWarn = !!p.warn;
+    const pct = Math.max(0, Math.min(100, Math.round(num(p.pct, 0))));
+    const cls = isDone ? (isWarn ? 'rio-loading-card warn' : 'rio-loading-card done') : 'rio-loading-card';
+    const icon = isDone
+      ? `<span style="color:${isWarn ? '#ffd486' : '#8af0ab'};font-weight:900;">${isWarn ? '!' : '✓'}</span>`
+      : '<span class="rio-spinner"></span>';
+    const title = esc(getLang() === 'en' ? (p.titleEn || p.labelEn || '') : (p.titlePt || p.labelPt || ''));
+    const detail = esc(getLang() === 'en' ? (p.detailEn || p.labelEn || '') : (p.detailPt || p.labelPt || ''));
+    const closeBtn = isDone ? `<button class="rio-prog-close" data-act="dismiss-progress" title="${L('Fechar', 'Dismiss')}">✕</button>` : '';
+    const stepsHtml = Array.isArray(p.steps) && p.steps.length > 0
+      ? `<div class="rio-step-list">${p.steps.map((st) => {
+          const sCls = st.status === 'done' ? 'done' : (st.status === 'running' ? 'running' : (st.status === 'warn' ? 'warn' : ''));
+          const sym = st.status === 'done' ? '✓' : (st.status === 'running' ? '⏳' : (st.status === 'warn' ? '!' : '○'));
+          return `<div class="rio-step-item ${sCls}"><span>${sym}</span><span>${esc(getLang() === 'en' ? st.labelEn : st.labelPt)}</span></div>`;
+        }).join('')}</div>`
+      : '';
+    return `<div class="${cls}">
+      <div class="rio-row" style="flex-wrap:nowrap;">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">${icon}<strong style="font-size:10.5px;color:${isDone ? (isWarn ? '#ffd486' : '#8af0ab') : 'var(--goldHi)'};">${title}</strong></div>
+        <div style="display:flex;align-items:center;gap:5px;"><span class="rio-badge ${isDone && !isWarn ? 'ok' : (isWarn ? 'warn' : '')}">${pct}%</span>${closeBtn}</div>
+      </div>
+      <div class="rio-prog-bar"><div class="rio-prog-fill" style="width:${pct}%;"></div></div>
+      ${detail ? `<div class="rio-sub" style="color:#d6e0f8;">${detail}</div>` : ''}
+      ${stepsHtml}
+    </div>`;
   }
 
   function renderNow() {
@@ -2372,6 +3502,7 @@
     </div>`;
     const drift = STATE.lastDriftReport;
     const driftHtml = drift && !drift.ok ? `<div class="rio-drift-banner"><span>${L('O jogo mudou campos do save', 'Save fields changed')}</span><button class="rio-btn" data-act="accept-fp">Atualizar formato</button></div>` : '';
+    const progHtml = renderProgressBannerHtml();
     const tabsHtml = `<button class="rio-tab ${STATE.activeTab === 'optimize' ? 'active' : ''}" data-act="tab" data-tab="optimize">${L('Otimizar', 'Optimize')}</button><button class="rio-tab ${STATE.activeTab === 'abismo_tab' ? 'active' : ''}" data-act="tab" data-tab="abismo_tab">${L('Pesadelo e Abismo', 'Nightmare & Abyss')}</button><button class="rio-tab ${STATE.activeTab === 'diag' ? 'active' : ''}" style="flex:0 0 auto;padding:7px 11px;" data-act="tab" data-tab="diag" title="Diag.">⚙</button>`;
     let bodyHtml = '';
     if (STATE.activeTab === 'abismo_tab') bodyHtml = safeSection('ui.abismo', renderAbyssTab, '<div class="rio-step">Erro</div>');
@@ -2387,6 +3518,7 @@
       STATE.tabScrollMap[prevTab] = Math.max(0, num(exBody.scrollTop, 0));
       const hsSlot = root.querySelector('#rio-hdr-slot'); if (hsSlot) { hsSlot.innerHTML = hdrHtml; bindEvents(hsSlot); }
       const dsSlot = root.querySelector('#rio-drift-slot'); if (dsSlot) { dsSlot.innerHTML = driftHtml; bindEvents(dsSlot); }
+      const prSlot = root.querySelector('#rio-progress-slot'); if (prSlot) { prSlot.innerHTML = progHtml; bindEvents(prSlot); }
       const tsSlot = root.querySelector('#rio-tabs-slot'); if (tsSlot) { tsSlot.innerHTML = tabsHtml; bindEvents(tsSlot); }
       exBody.innerHTML = bodyHtml; bindEvents(exBody);
       const toSlot = root.querySelector('#rio-toast-slot'); if (toSlot) toSlot.innerHTML = toastHtml;
@@ -2398,7 +3530,7 @@
       return;
     }
 
-    root.innerHTML = `<div class="rio-panel${STATE.wideMode ? ' wide' : ''}"><div id="rio-hdr-slot">${hdrHtml}</div><div id="rio-drift-slot">${driftHtml}</div><div id="rio-progress-slot"></div><div class="rio-tabs" id="rio-tabs-slot">${tabsHtml}</div><div class="rio-body" id="rio-body-slot">${bodyHtml}</div></div><div id="rio-toast-slot">${toastHtml}</div>`;
+    root.innerHTML = `<div class="rio-panel${STATE.wideMode ? ' wide' : ''}"><div id="rio-hdr-slot">${hdrHtml}</div><div id="rio-drift-slot">${driftHtml}</div><div id="rio-progress-slot">${progHtml}</div><div class="rio-tabs" id="rio-tabs-slot">${tabsHtml}</div><div class="rio-body" id="rio-body-slot">${bodyHtml}</div></div><div id="rio-toast-slot">${toastHtml}</div>`;
     bindEvents(root);
     const mb = root.querySelector ? root.querySelector('.rio-body') : null;
     if (mb && mb.addEventListener) mb.addEventListener('scroll', () => { STATE.tabScrollMap[STATE.activeTab] = Math.max(0, num(mb.scrollTop, 0)); }, { passive: true });
@@ -2449,9 +3581,37 @@
         else if (act === 'ab-diff') setAbyssDifficulty(t.getAttribute('data-diff'));
         else if (act === 'subtab') { STATE.activeActionSubtab = t.getAttribute('data-subtab'); scheduleRender(); }
         else if (act === 'diff-hero') { STATE.selectedDiffHeroId = t.getAttribute('data-hero-id') || ''; STATE.activeActionSubtab = 'do_now'; scheduleRender(); }
-        else if (act === 'refresh') { refreshCycle(true); showToast(L('Atualizado!', 'Updated!'), 'ok'); }
-        else if (act === 'apply-all') applyPlanNowAsync();
-        else if (act === 'gems') { showToast(L('Engastar e gratis; remover depois custa recursos.', 'Socketing is free; removing costs resources.'), 'warn'); executeNativeGemsPlanAsync([]); }
+        else if (act === 'dismiss-progress') { STATE.executionProgress = null; scheduleRender(); }
+        else if (act === 'refresh') {
+          STATE.executionProgress = {
+            active: true, done: false, warn: false, pct: 35,
+            titlePt: 'Atualizando save e simulacao...', titleEn: 'Refreshing save and simulation...',
+            detailPt: 'Lendo save ativo e recalculando DPS...', detailEn: 'Reading active save and recalculating DPS...',
+            steps: [
+              { id: 'r1', status: 'running', labelPt: 'Conectar ao jogo e ler save ativo', labelEn: 'Connect to game and read save' },
+              { id: 'r2', status: 'pending', labelPt: 'Recalcular comp, trocas e gemas', labelEn: 'Recalculate team, swaps, and gems' },
+            ],
+          };
+          scheduleRender();
+          const finishRefresh = () => {
+            refreshCycle(true);
+            STATE.executionProgress = {
+              active: false, done: true, warn: false, pct: 100,
+              titlePt: 'Atualizado — aguardando comando', titleEn: 'Updated — waiting for command',
+              detailPt: `Save #${STATE.saveSeq !== null ? String(STATE.saveSeq) : '-'} pronto.`, detailEn: `Save #${STATE.saveSeq !== null ? String(STATE.saveSeq) : '-'} ready.`,
+              steps: [
+                { id: 'r1', status: 'done', labelPt: 'Save ativo lido', labelEn: 'Active save read' },
+                { id: 'r2', status: 'done', labelPt: 'Comp, trocas e gemas recalculados', labelEn: 'Team, swaps, and gems recalculated' },
+              ],
+            };
+            showToast(L('Atualizado!', 'Updated!'), 'ok');
+            scheduleRender();
+          };
+          loadGameEsmModuleAsync().then(finishRefresh).catch(finishRefresh);
+        }
+        else if (act === 'apply-all-gems') applyPlanWithScopeAsync('all_with_gems');
+        else if (act === 'apply-equip-only') applyPlanWithScopeAsync('equip_only');
+        else if (act === 'apply-gems-only') applyPlanWithScopeAsync('gems_only');
         else if (act === 'builder') openOfficialBuilderForTeam();
         else if (act === 'reload-game') { try { window.location.reload(); } catch (_) { /* ignore */ } }
         else if (act === 'accept-fp') acceptCurrentFingerprint();
@@ -2505,13 +3665,14 @@
   window.__rioInjected = true;
   window.__rioDebug = {
     VERSION, LEGACY_AUTO, PARTY_SIZE, MAX_ROSTER, PERMITIDAS: PERMITIDAS_SET, COVIL_BOSS_ORDER, IN_GAME_DECK_CATALOG, IN_GAME_DECK_MAX, CLASS_ALLOWED_WEAPON_SUBTYPES,
-    analyzeEquipOptimizations, buildAbyssNightmarePlan, buildCardReleaseAndSwapPlan, buildCovilThreePhasePlan, buildDeckRotationPlan,
-    buildDetailedSimulationReport, buildDriftDiagnosticJson, buildWorldAndGuildBossPlan, callGameAllowedAction, canHeroEquipItem,
-    captureAccountInventorySnapshot, classifyItemSafety, evaluateLocalCatalogStatus, executeNativeGamePlanAsync, executeNativeGemsPlanAsync,
-    extractActiveBazarUidSet, flushInventoryIndexSync, fmtCompactNumber, getCatalogStatus: () => STATE.catalogStatus,
-    getLastCatalogSyncRejection: () => STATE.lastCatalogSyncRejection, getLastStorageAudit: () => STATE.lastStorageAudit,
-    getNormalizedLocalCatalog, getPickedHeroIds, getWhoGoesMode, inferItemSlotAndKind, isCardCompatibleWithSlot, isItemListedInBazar,
-    loadGameEsmModuleAsync, resolveCatalogTargetProfile, resolveItemWeaponMeta, setNormalizedLocalCatalog, setWhoGoesMode,
+    analyzeEquipOptimizations, applyPlanWithScopeAsync, buildAbyssNightmarePlan, buildCardReleaseAndSwapPlan, buildCovilThreePhasePlan, buildDeckRotationPlan,
+    buildDetailedSimulationReport, buildDriftDiagnosticJson, buildOfficialBuilderPayload, buildWorldAndGuildBossPlan, callGameAllowedAction, canHeroEquipItem,
+    captureAccountInventorySnapshot, classifyEquipSwapSafety, classifyItemSafety, discoverGameEsmUrl, encodeBuilderHashAsync, evaluateLocalCatalogStatus,
+    executeNativeGamePlanAsync, executeNativeGemsPlanAsync, extractActiveBazarUidSet, findActiveSaveKey, flushInventoryIndexSync, fmtCompactNumber, formatItemLabel,
+    getCatalogStatus: () => STATE.catalogStatus, getItemAwakening, getItemMarcos, getLastCatalogSyncRejection: () => STATE.lastCatalogSyncRejection,
+    getLastStorageAudit: () => STATE.lastStorageAudit, getNormalizedLocalCatalog, getPickedHeroIds, getSaveSource: () => STATE.saveSource, getWhoGoesMode,
+    inferItemSlotAndKind, isCardCompatibleWithSlot, isItemListedInBazar, loadGameEsmModuleAsync, openOfficialBuilderForTeam, planLooseGemsForTeam,
+    readSaveReadOnly, resolveCatalogTargetProfile, resolveExactGameRpc, resolveItemWeaponMeta, resolveNativeGameStore, setNormalizedLocalCatalog, setWhoGoesMode,
     simulateAbyssNightmareMap, simulateQuartets, togglePickedHeroId, verifyAccountInventorySnapshot, verifyCommittedSaveReadback, teardown,
     getLicenseInfo: () => STATE.licenseInfo,
   };
@@ -2520,7 +3681,7 @@
   try { window.chrome.webview.addEventListener('message', handleHostMessage); } catch (_) { /* ignore */ }
   try { window.addEventListener('resize', debouncedResize); } catch (_) { /* ignore */ }
   refreshCycle(true);
-  loadGameEsmModuleAsync().then(() => { if (!STATE.disposed && STATE.save) evaluateLocalCatalogStatus(STATE.save, STATE.gameModuleCache); }).catch(() => {});
+  loadGameEsmModuleAsync().then(() => { if (!STATE.disposed) refreshCycle(true); }).catch(() => {});
   pollTimer = setInterval(() => { if (!document.hidden) refreshCycle(false); }, 4000);
   scheduleRender();
 })();

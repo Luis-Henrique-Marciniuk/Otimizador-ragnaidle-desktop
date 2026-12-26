@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const zlib = require('zlib');
 const { loadCatalogFromRef } = require('./index');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -74,13 +75,16 @@ function createOptimizerSandbox(saveObj) {
   };
 
   let hostMessageHandler = null;
+  const postedMessages = [];
+  const perfResources = [];
   const win = {
     location: { origin: 'https://www.ragnaidle.com.br', href: 'https://www.ragnaidle.com.br/play', pathname: '/play', search: '' },
     navigator: { clipboard: { writeText: async () => {} }, userAgent: 'catalog-test' },
     __rioHostAuthorized: 'f'.repeat(64),
+    __rioTestDeflateRaw: (u8) => new Uint8Array(zlib.deflateRawSync(Buffer.from(u8))),
     chrome: {
       webview: {
-        postMessage() {},
+        postMessage(m) { postedMessages.push(m); },
         addEventListener(ev, fn) { if (ev === 'message') hostMessageHandler = fn; },
         removeEventListener() {},
       },
@@ -89,7 +93,7 @@ function createOptimizerSandbox(saveObj) {
     sessionStorage,
     document: doc,
     console: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
-    performance: { now: () => Date.now() },
+    performance: { now: () => Date.now(), getEntriesByType: (t) => (t === 'resource' ? perfResources.slice() : []) },
     requestAnimationFrame: (cb) => { cb(); return 1; },
     cancelAnimationFrame() {},
     requestIdleCallback: (cb) => { cb({ timeRemaining: () => 50, didTimeout: false }); return 1; },
@@ -142,6 +146,8 @@ function createOptimizerSandbox(saveObj) {
     dbg: win.__rioDebug,
     saveKey,
     store,
+    postedMessages,
+    perfResources,
     dispatchHostMessage(data) {
       if (typeof hostMessageHandler === 'function') hostMessageHandler({ data });
     },
@@ -967,8 +973,288 @@ function runTests() {
     }
   }
 
+  // 14) v1.1.2: newest saveSeq + live ESM store, L.awaken & L.awakenTraits, refineFx + no minRefineProtect block on equip swaps, localized PT-BR names
+  {
+    const oldKey = 'idle-ragnarok-save-v3::00000000-0000-4000-8000-000000000001';
+    const newKey = 'idle-ragnarok-save-v3::00000000-0000-4000-8000-000000000099';
+    const guestKey = 'idle-ragnarok-save-v3::guest';
+    const v12Save = makeSampleSave({
+      saveSeq: 5000,
+      lastTick: 2000,
+      vocationCrystals: 33,
+      heroes: [
+        {
+          id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+          stats: { str: 130, agi: 6, vit: 120, int: 130, dex: 36, luk: 94 },
+          equip: {
+            armor: { uid: 'eq_coat_10', aegis: 'Green_Operation_Coat_Cobica', slot: 'armor', refine: 20, awaken: 10, awakenTraits: ['baluarte', 'baluarte', 'baluarte'], identified: true },
+            acc1: { uid: 'eq_acc_old', aegis: 'aegis_490399', slot: 'acc1', refine: 10, awaken: 0, identified: true },
+          },
+        },
+        { id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_rg', name: 'Pato', job: 'Royal Guard', classKey: 'Swordman|B|third', role: 'tank', baseLevel: 175, stats: { vit: 130, str: 60 }, equip: {} },
+      ],
+      inventory: [
+        { uid: 'inv_myth_20', aegis: 'Ep172_Coat_Mythic', slot: 'armor', refine: 20, awaken: 0, identified: true },
+        { uid: 'inv_acc_fav', aegis: 'Ring_Fav_20', slot: 'acc1', refine: 20, awaken: 10, matFav: true, identified: true },
+        { uid: 'inv_acc_baz', aegis: 'Ring_Baz_20', slot: 'acc1', refine: 20, awaken: 10, identified: true },
+        { uid: 'inv_acc_unid', aegis: 'Ring_Unid_20', slot: 'acc1', refine: 20, awaken: 10, identified: false },
+        { uid: 'inv_acc_ok_20', aegis: 'Ring_Ok_20', slot: 'acc1', refine: 20, awaken: 0, identified: true },
+      ],
+      bazarListings: [{ uid: 'inv_acc_baz', status: 'active' }],
+    });
+    const env = createOptimizerSandbox(v12Save);
+    env.store.set(oldKey, JSON.stringify(makeSampleSave({ saveSeq: 1200, lastTick: 1000 })));
+    env.store.set(guestKey, JSON.stringify(makeSampleSave({ saveSeq: 999999, lastTick: 999999 })));
+    env.store.set(newKey, JSON.stringify(v12Save));
+
+    const { dbg } = env;
+    assert.strictEqual(dbg.findActiveSaveKey(), newKey, 'findActiveSaveKey must select highest saveSeq and ignore ::guest');
+    assert.strictEqual(dbg.getSaveSource(), 'localStorage');
+
+    dbg.setNormalizedLocalCatalog({
+      schemaVersion: '1.0.0',
+      report: { truncatedFiles: [], missingDomains: [] },
+      domains: {
+        monsters: { validCount: 1, entries: [{ id: 'm1', name: 'Morroc', hp: 50000 }] },
+        items: {
+          validCount: 5,
+          entries: [
+            { id: '15044', aegis: 'Green_Operation_Coat_Cobica', name: 'Cota Pesada', kind: 'equip', slot: 'armor', rarity: 'legendary', reqLv: 130, stats: { def: 140 }, effects: { hppct: 10 } },
+            { id: '490399', aegis: 'aegis_490399', name: 'Boxer Glove', kind: 'equip', slot: 'acc1', rarity: 'epic', reqLv: 55, stats: { def: 0 } },
+            { id: '90001', aegis: 'Ring_Ok_20', name: 'Anel do Colosso', kind: 'equip', slot: 'acc1', rarity: 'mythic', reqLv: 150, stats: { atk: 20 }, effects: { atkpct: 15 }, refineFx: { 20: { bossdmg: 35, critdmg: 40 } } },
+            { id: '90002', aegis: 'Ring_Fav_20', name: 'Anel Favorito', kind: 'equip', slot: 'acc1', rarity: 'mythic', reqLv: 150, stats: { atk: 500 } },
+            { id: '90003', aegis: 'Ring_Baz_20', name: 'Anel Bazar', kind: 'equip', slot: 'acc1', rarity: 'mythic', reqLv: 150, stats: { atk: 500 } },
+          ],
+        },
+        cards: { validCount: 1, entries: [{ id: 'c1', aegis: 'Test_Card', name: 'Test Card', slot: 'armor', stats: { def: 10 } }] },
+        skills: { validCount: 1, entries: [{ id: 's1', name: 'S1' }] },
+        gemRanges: { validCount: 1, entries: [{ id: 'g1', stat: 'atk' }] },
+      },
+    });
+
+    // Localized PT-BR names + L.awaken & L.awakenTraits
+    const coat = v12Save.heroes[0].equip.armor;
+    const glove = v12Save.heroes[0].equip.acc1;
+    assert.strictEqual(dbg.getItemAwakening(coat), 10, 'Must read official L.awaken = 10');
+    assert.deepStrictEqual(Array.from(dbg.getItemMarcos(coat)), ['Baluarte', 'Baluarte', 'Baluarte'], 'Must read official L.awakenTraits');
+    assert.strictEqual(dbg.formatItemLabel(coat), '+20 Cota Pesada', 'Must resolve localized PT-BR catalog name');
+    assert.strictEqual(dbg.formatItemLabel(coat, { showStars: true }), '+20 Cota Pesada ★10');
+    assert.strictEqual(dbg.formatItemLabel(glove), '+10 Boxer Glove', 'Must resolve aegis_490399 to Boxer Glove');
+
+    // Marcos tab populated, ★10 item NOT falsely shown in Upar agora / Vale upar futuramente, vocationCrystals read
+    const sim = dbg.buildDetailedSimulationReport(v12Save, { mode: 'wb_morroc', force: true });
+    const ap = sim.actionablePlans;
+    assert.strictEqual(ap.jaDaPraFazer.ascension.freeCrystals, 33, 'Must read vocationCrystals fallback');
+    assert.ok(ap.marcos.some((m) => m.curStar === 10 && m.swaps.length === 3 && m.swaps[0].from === 'Baluarte' && m.swaps[0].to === 'Vigor'), 'Marcos tab must recommend Baluarte -> Vigor for ★10 item');
+    assert.strictEqual(ap.jaDaPraFazer.uparAgora.some((u) => u.aegis === 'Green_Operation_Coat_Cobica'), false, '★10 item must NOT appear in Upar agora');
+    assert.strictEqual(ap.valeUparFuturamente.some((u) => u.aegis === 'Green_Operation_Coat_Cobica'), false, '★10 item must NOT appear in Vale upar futuramente');
+
+    // +20 Mythic item IS recommended even when default minRefineProtect = 7; hard vetos remain blocked!
+    const accSwap = sim.items.find((it) => it.heroName === 'MarinaSilva' && it.slotKey === 'acc1');
+    assert.ok(accSwap && accSwap.toUid === 'inv_acc_ok_20', `Expected +20 Anel do Colosso recommended (not blocked by minRefineProtect), got ${accSwap && accSwap.toUid}`);
+    assert.strictEqual(accSwap.toLabel, '+20 Anel do Colosso', 'Swap label must use localized PT-BR name');
+    assert.strictEqual(dbg.classifyEquipSwapSafety(v12Save.inventory[1]).vetoReason, 'matFav');
+    assert.strictEqual(dbg.classifyEquipSwapSafety(v12Save.inventory[2]).vetoReason, 'bazarListed');
+    assert.strictEqual(dbg.classifyEquipSwapSafety(v12Save.inventory[3]).vetoReason, 'unidentified');
+    assert.strictEqual(dbg.classifyEquipSwapSafety(v12Save.inventory[4]).eligible, true, '+20 clean item must be eligible for equip swaps');
+    assert.strictEqual(dbg.classifyItemSafety(v12Save.inventory[4], 7).vetoReason, 'minRefineProtect', 'Explicit classifyItemSafety(item, 7) must still protect +20');
+
+    // Live ESM store takes precedence over stale localStorage save
+    awaitPromises.push((async () => {
+      const liveSave = makeSampleSave({
+        saveSeq: 5005,
+        lastTick: 9999,
+        heroes: v12Save.heroes,
+        inventory: v12Save.inventory.concat([{ uid: 'live_drop_99', aegis: 'Ring_Ok_20', slot: 'acc2', refine: 20, identified: true }]),
+      });
+      await dbg.loadGameEsmModuleAsync(async () => ({
+        useStore: { getState: () => liveSave },
+      }));
+      const r = dbg.readSaveReadOnly(true);
+      assert.strictEqual(r.found, true);
+      assert.strictEqual(dbg.getSaveSource(), 'live_esm_store', 'Must read live ESM store when available and newer');
+      assert.strictEqual(r.save.inventory.length, 6, 'Live ESM store extra dropped item must be visible');
+    })());
+
+    passed++;
+    console.log('PASS 14: v1.1.2 (newest saveSeq + live ESM store, L.awaken/awakenTraits, refineFx + no minRefineProtect equip block, PT-BR names) verified');
+  }
+
+  // 15) v1.1.3: JSON-string postDesktop, Official Builder #z= round-trip, performance ESM discovery + rpcExato, loose gem planner, 3 apply scopes, multiplicative DPS
+  {
+    const endgameSave = makeSampleSave({
+      saveSeq: 7001,
+      lastTick: 5000,
+      party: ['h_gen', 'h_ab', 'h_min', 'h_sr'],
+      ascension: { might: 10, lethal: 10, slayer: 10, rc_demon: 10, sz_large: 10 },
+      heroes: [
+        {
+          id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', gender: 'f', baseLevel: 175, ascensions: 37,
+          stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+          loadout: { core: ['GN_CARTCANNON'], levels: { GN_CARTCANNON: 5 }, companion: { homun: { species: 'eleanor', level: 230 } } },
+          pet: { aegis: 'Deviling_Pet' },
+          equip: {
+            rightHand: { uid: 'w_old', aegis: 'Old_Axe', slot: 'rightHand', refine: 10, awaken: 0, identified: true, gemSlots: 2, gemas: [] },
+            armor: { uid: 'a_cur', aegis: 'Green_Operation_Coat_Cobica', slot: 'armor', refine: 20, awaken: 10, awakenTraits: ['vigor', 'vigor', 'vigor'], identified: true, cards: ['Natal_Hatii_Card'], gemSlots: 2, gemas: [['legendary', [['atk_pct', 6]]]] },
+          },
+        },
+        { id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', gender: 'm', baseLevel: 175, stats: { str: 4, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 }, equip: {} },
+        { id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', gender: 'm', baseLevel: 175, stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 }, equip: {} },
+        { id: 'h_sr', name: 'KarateKid', job: 'Soul Reaper', classKey: 'Taekwon|B|third', role: 'support', gender: 'm', baseLevel: 175, stats: { str: 8, agi: 130, vit: 10, int: 130, dex: 130, luk: 91 }, equip: {} },
+      ],
+      inventory: [
+        { uid: 'w_new_20', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', refine: 20, awaken: 10, awakenTraits: ['vigor', 'furia', 'vigor'], identified: true, gemSlots: 2, gemas: [] },
+        { uid: 'g_leg_1', kind: 'gema', rarity: 'legendary', identified: true, lines: [['atk_pct', 8], ['chefe', 10]] },
+        { uid: 'g_leg_2', kind: 'gema', rarity: 'mythic', identified: true, lines: [['critdmg', 18], ['tam_large', 9]] },
+        { uid: 'g_baz', kind: 'gema', rarity: 'mythic', identified: true, lines: [['atk_pct', 20]] },
+        { uid: 'g_fav', kind: 'gema', rarity: 'mythic', matFav: true, identified: true, lines: [['atk_pct', 20]] },
+        { uid: 'g_unid', kind: 'gema', rarity: 'mythic', identified: false, lines: [['atk_pct', 20]] },
+      ],
+      bazarListings: [{ uid: 'g_baz', status: 'active' }],
+    });
+
+    const env = createOptimizerSandbox(endgameSave);
+    const { dbg, postedMessages, perfResources } = env;
+    dbg.setNormalizedLocalCatalog({
+      schemaVersion: '1.0.0',
+      report: { truncatedFiles: [], missingDomains: [] },
+      ascensionNodes: [
+        { id: 'might', name: 'Might', ch: 'atkpct', per: 2, max: 10, baseCost: 5, step: 2 },
+        { id: 'lethal', name: 'Lethal', ch: 'critdmg', per: 5, max: 10, baseCost: 5, step: 2 },
+        { id: 'slayer', name: 'Slayer', ch: 'bossdmg', per: 3, max: 10, baseCost: 5, step: 2 },
+        { id: 'rc_demon', name: 'Demon', ch: 'rc_demon', per: 3, max: 10, baseCost: 5, step: 2 },
+        { id: 'sz_large', name: 'Large', ch: 'sz_large', per: 3, max: 10, baseCost: 5, step: 2 },
+      ],
+      domains: {
+        monsters: { validCount: 1, entries: [{ id: 'wb_morroc', name: 'Satan Morocc', hp: 50000000, def: 200, mdef: 180, race: 'demon', size: 'large', isBoss: true }] },
+        items: {
+          validCount: 3,
+          entries: [
+            { id: '1', aegis: 'Old_Axe', name: 'Machado Velho', kind: 'equip', slot: 'rightHand', subType: '1hAxe', rarity: 'rare', reqLv: 80, stats: { atk: 110 } },
+            { id: '2', aegis: 'Red_Ether_Bag_Cobica', name: 'Bolsa de Eter', kind: 'equip', slot: 'rightHand', subType: '1hAxe', rarity: 'mythic', reqLv: 150, stats: { atk: 420 }, effects: { atkpct: 35, bossdmg: 30, critdmg: 80 }, refineFx: { 20: { atkpct: 20, critdmg: 100, skillatkpct: 200 } } },
+            { id: '3', aegis: 'Green_Operation_Coat_Cobica', name: 'Cota Pesada', kind: 'equip', slot: 'armor', rarity: 'legendary', reqLv: 130, stats: { def: 140 }, effects: { hppct: 15 } },
+          ],
+        },
+        cards: { validCount: 1, entries: [{ id: 'c1', aegis: 'Natal_Hatii_Card', name: 'Hatii', slot: 'armor', stats: { def: 20 } }] },
+        skills: { validCount: 1, entries: [{ id: 'GN_CARTCANNON', name: 'Cart Cannon', classId: 'merchant', damageType: 'physical', hits: 1, multiplier: 6.9, cooldown: 3 }] },
+        gemRanges: { validCount: 1, entries: [{ id: 'atk_pct', stat: 'atk_pct', min: 1, max: 12 }] },
+      },
+    });
+
+    // 1. discoverGameEsmUrl from performance.getEntriesByType('resource')
+    perfResources.push({ name: 'https://www.ragnaidle.com.br/assets/jogo-AbC123xY.js' });
+    assert.strictEqual(dbg.discoverGameEsmUrl(), 'https://www.ragnaidle.com.br/assets/jogo-AbC123xY.js');
+
+    // 2. Multiplicative DPS & loose gem planner
+    const sim = dbg.buildDetailedSimulationReport(endgameSave, { mode: 'wb_morroc', force: true });
+    assert.ok(sim.dps.after.modeDps > sim.dps.before.modeDps, 'Upgrade + gems must increase DPS');
+    assert.ok(sim.dps.after.modeDps > 100000, `Expected realistic high endgame DPS, got ${sim.dps.after.modeDps}`);
+    assert.ok(sim.gemPlan && sim.gemPlan.steps.length === 2, `Expected 2 eligible loose gems planned (skipping bazar/fav/unid), got ${sim.gemPlan && sim.gemPlan.steps.length}`);
+    const gemUids = sim.gemPlan.steps.map((g) => g.gemUid);
+    assert.ok(gemUids.includes('g_leg_1') && gemUids.includes('g_leg_2'), 'Must assign only clean loose gems');
+
+    // 3. Official Builder #z= round-trip + JSON-string postDesktop
+    awaitPromises.push((async () => {
+      const url = await dbg.openOfficialBuilderForTeam();
+      assert.ok(url.startsWith('https://www.ragnaidle.com.br/wiki/builder#z='), 'Builder URL must include #z=');
+      const lastMsg = postedMessages[postedMessages.length - 1];
+      assert.strictEqual(typeof lastMsg, 'string', 'postDesktop MUST send JSON string for TryGetWebMessageAsString()');
+      const parsedMsg = JSON.parse(lastMsg);
+      assert.strictEqual(parsedMsg.source, 'rio');
+      assert.strictEqual(parsedMsg.type, 'open_external_url');
+      assert.strictEqual(parsedMsg.url, url);
+      const hash = url.split('#z=')[1];
+      const decoded = JSON.parse(zlib.inflateRawSync(Buffer.from(hash.replace(/-/g, '+').replace(/_/g, '/'), 'base64')).toString('utf8'));
+      assert.strictEqual(decoded.v, 3);
+      assert.strictEqual(decoded.g, 4);
+      assert.strictEqual(decoded.b.length, 4);
+      assert.strictEqual(decoded.b[0].c, 'Merchant|B|third');
+      assert.strictEqual(decoded.b[0].q, 'Deviling_Pet');
+      assert.ok(decoded.b[0].e.some((it) => it[0] === 'rightHand' && it[1] === 'Red_Ether_Bag_Cobica' && it[2] === 20 && it[3] === 10), 'Builder must include proposed +20 ★10 weapon');
+      assert.ok(decoded.b[0].e.some((it) => it[0] === 'rightHand' && Array.isArray(it[6]) && it[6].length >= 1), 'Builder must include planned loose gems');
+
+      // 4. resolveNativeGameStore + resolveExactGameRpc (minified rpcExato) + 3 apply scopes
+      const makeMockEsm = (stateObj, logArr) => {
+        const sFn = { getState: () => stateObj };
+        const fakeMinSocket = (i, c) => { logArr.push(`socket:${i}:${c}`); return r("inv_socket_card", i, c); };
+        const fakeMinUnsocket = (i, p) => { logArr.push(`unsocket:${i}:${p}`); return r("inv_unsocket_card", i, p); };
+        const doGem = (p, g) => {
+          logArr.push(`gem:${p}:${g}`);
+          const idx = stateObj.inventory.findIndex((x) => x.uid === g);
+          if (idx >= 0) {
+            const gObj = stateObj.inventory.splice(idx, 1)[0];
+            for (const h of stateObj.heroes) {
+              for (const eq of Object.values(h.equip || {})) {
+                if (eq && eq.uid === p) { eq.gemas = (eq.gemas || []).concat([gObj]); }
+              }
+            }
+          }
+          return { ok: true };
+        };
+        const fakeMinGem = (p, g) => doGem(p, g) && r("gema_engastar", p, g);
+        const r = () => ({ ok: true });
+        return { other: { getState: () => ({}) }, useStore: sFn, a1: fakeMinSocket, a2: fakeMinUnsocket, a3: fakeMinGem };
+      };
+      const makeLiveState = (logArr) => {
+        const st = JSON.parse(JSON.stringify(endgameSave));
+        st.equipItem = (hid, uid, slot, flag) => {
+          logArr.push(`equip:${hid}:${uid}:${slot}:${flag}`);
+          const h = st.heroes.find((x) => x.id === hid);
+          const idx = st.inventory.findIndex((x) => x.uid === uid);
+          if (h && idx >= 0) {
+            const it = st.inventory.splice(idx, 1)[0];
+            if (h.equip[slot]) st.inventory.push(h.equip[slot]);
+            h.equip[slot] = it;
+          }
+        };
+        st.unequipSlot = (hid, slot) => { logArr.push(`unequip:${hid}:${slot}`); };
+        st.hydrateInventoryFromServer = async () => { logArr.push('hydrate'); };
+        st.persistNow = () => { logArr.push('persist'); };
+        return st;
+      };
+
+      const rpcLog = [];
+      const mockMod = makeMockEsm(makeLiveState(rpcLog), rpcLog);
+      assert.strictEqual(dbg.resolveNativeGameStore(mockMod), mockMod.useStore, 'Must prefer store with equipItem');
+      assert.strictEqual(typeof dbg.resolveExactGameRpc(mockMod, 'inv_socket_card'), 'function');
+      assert.strictEqual(typeof dbg.resolveExactGameRpc(mockMod, 'inv_unsocket_card'), 'function');
+      assert.strictEqual(typeof dbg.resolveExactGameRpc(mockMod, 'gema_engastar'), 'function');
+
+      // equip_only: calls equipItem(..., true), NEVER gema_engastar
+      const eqOnlyLog = [];
+      const eqOnlyRes = await dbg.applyPlanWithScopeAsync('equip_only', { esmMod: makeMockEsm(makeLiveState(eqOnlyLog), eqOnlyLog) });
+      assert.strictEqual(eqOnlyRes.appliedEquip, 1);
+      assert.strictEqual(eqOnlyRes.appliedGems, 0);
+      assert.ok(eqOnlyLog.some((x) => x.startsWith('equip:') && x.endsWith(':true')), 'equipItem must be called with 4th arg true');
+      assert.strictEqual(eqOnlyLog.some((x) => x.startsWith('gem:')), false, 'equip_only must NOT socket gems');
+
+      // gems_only: calls gema_engastar, NEVER equipItem
+      const gmOnlyLog = [];
+      const gmOnlyRes = await dbg.applyPlanWithScopeAsync('gems_only', { esmMod: makeMockEsm(makeLiveState(gmOnlyLog), gmOnlyLog) });
+      assert.strictEqual(gmOnlyRes.appliedEquip, 0);
+      assert.strictEqual(gmOnlyRes.appliedGems, 2);
+      assert.strictEqual(gmOnlyLog.some((x) => x.startsWith('equip:')), false, 'gems_only must NOT equip gear');
+      assert.ok(gmOnlyLog.some((x) => x.startsWith('gem:')), 'gems_only must call gema_engastar');
+
+      // all_with_gems: calls BOTH equipItem(..., true) AND gema_engastar + persistNow
+      const allLog = [];
+      const allRes = await dbg.applyPlanWithScopeAsync('all_with_gems', { esmMod: makeMockEsm(makeLiveState(allLog), allLog) });
+      assert.strictEqual(allRes.appliedEquip, 1);
+      assert.strictEqual(allRes.appliedGems, 2);
+      assert.ok(allLog.some((x) => x.startsWith('equip:') && x.endsWith(':true')));
+      assert.ok(allLog.some((x) => x.startsWith('gem:')));
+      assert.ok(allLog.includes('persist'));
+      assert.strictEqual(allRes.audit.ok, true, 'Anti-loss snapshot must pass after all_with_gems');
+    })());
+
+    passed++;
+    console.log('PASS 15: v1.1.3 (JSON IPC, Builder #z round-trip, perf ESM + rpcExato, loose gem planner, 3 apply scopes, multiplicative DPS) verified');
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/13`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/15`);
   });
 }
 

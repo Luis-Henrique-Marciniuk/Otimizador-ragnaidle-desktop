@@ -545,13 +545,16 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
   const skills = validateSkillCatalog(pickEntriesOrRaw(d.skills || d.skillCatalog));
   const gemRanges = validateGemRangesCatalog(pickEntriesOrRaw(d.gemRanges || d.gems || d.gemCatalog));
 
-  // Optional official equip-rules.json overlay (onlyClass / onlyLine / effects / 28 ascensionNodes)
+  // Optional official equip-rules.json overlay (onlyClass / onlyLine / effects / refineFx / 28 ascensionNodes)
   const equipRules = isPlainObject(d.equipRules) ? d.equipRules : null;
   let ascensionNodes = [];
   if (equipRules) {
     const sp = isPlainObject(equipRules.specialItems) ? equipRules.specialItems : null;
     const spItems = sp && isPlainObject(sp.items) ? sp.items : null;
     const spEffects = sp && isPlainObject(sp.effects) ? sp.effects : {};
+    const spEffectsNin = sp && isPlainObject(sp.effectsNin) ? sp.effectsNin : {};
+    const spRefineFx = sp && isPlainObject(sp.refineFx) ? sp.refineFx : {};
+    const spRefineFxNin = sp && isPlainObject(sp.refineFxNin) ? sp.refineFxNin : {};
     if (spItems) {
       const spKeys = Object.keys(spItems);
       for (let i = 0; i < spKeys.length; i++) {
@@ -560,8 +563,14 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
         if (!isPlainObject(ov)) continue;
         const low = aegis.trim().toLowerCase();
         const existing = items.byId[low] || items.byId[normalizeKey(aegis)];
-        const fxRaw = isPlainObject(spEffects[aegis]) ? spEffects[aegis] : null;
-        const fxClean = fxRaw ? sanitizeStatsMap(fxRaw) : null;
+        const fxRaw = isPlainObject(spEffects[aegis])
+          ? spEffects[aegis]
+          : (isPlainObject(spEffectsNin[aegis]) ? spEffectsNin[aegis] : null);
+        const fxClean = fxRaw ? flattenEffectObj(fxRaw) : null;
+        const rfxRaw = Array.isArray(spRefineFx[aegis])
+          ? spRefineFx[aegis]
+          : (Array.isArray(spRefineFxNin[aegis]) ? spRefineFxNin[aegis] : null);
+        const rfxClean = rfxRaw ? extractRefineFxMilestones(rfxRaw) : null;
         if (existing) {
           if (ov.onlyClass) existing.onlyClass = String(ov.onlyClass).trim();
           if (ov.onlyLine) existing.onlyLine = String(ov.onlyLine).trim();
@@ -571,6 +580,7 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
           if (numOk(ov.atk) && ov.atk > 0) existing.stats.atk = ov.atk;
           if (numOk(ov.matk) && ov.matk > 0) existing.stats.matk = ov.matk;
           if (fxClean && Object.keys(fxClean).length > 0) existing.effects = fxClean;
+          if (rfxClean) existing.refineFx = rfxClean;
         } else {
           const stats = {};
           if (numOk(ov.atk) && ov.atk > 0) stats.atk = ov.atk;
@@ -594,6 +604,7 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
           if (ov.onlyClass) added.onlyClass = String(ov.onlyClass).trim();
           if (ov.onlyLine) added.onlyLine = String(ov.onlyLine).trim();
           if (fxClean && Object.keys(fxClean).length > 0) added.effects = fxClean;
+          if (rfxClean) added.refineFx = rfxClean;
           items.entries.push(added);
           items.validCount = items.entries.length;
           addLookupAliases(items.byId, added, [added.id, added.aegis, added.name]);
@@ -617,6 +628,34 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
   }
 
   function numOk(v) { return typeof v === 'number' && Number.isFinite(v); }
+  function flattenEffectObj(rawObj) {
+    const out = sanitizeStatsMap(rawObj);
+    if (isPlainObject(rawObj) && isPlainObject(rawObj.skillAtk)) {
+      let sum = 0;
+      const skKeys = Object.keys(rawObj.skillAtk);
+      for (let i = 0; i < skKeys.length; i++) {
+        const v = Number(rawObj.skillAtk[skKeys[i]]);
+        if (Number.isFinite(v) && v > 0) sum += v;
+      }
+      if (sum > 0) out.skillatkpct = (out.skillatkpct || 0) + sum;
+    }
+    return out;
+  }
+  function extractRefineFxMilestones(arr) {
+    const tiers = [5, 10, 15, 20];
+    const out = {};
+    let count = 0;
+    for (let i = 0; i < tiers.length; i++) {
+      const idx = tiers[i];
+      if (!isPlainObject(arr[idx])) continue;
+      const flat = flattenEffectObj(arr[idx]);
+      if (Object.keys(flat).length > 0) {
+        out[idx] = flat;
+        count++;
+      }
+    }
+    return count > 0 ? out : null;
+  }
 
   const fileReport = isPlainObject(fileReportOpt)
     ? fileReportOpt
