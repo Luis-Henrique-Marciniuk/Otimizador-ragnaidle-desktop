@@ -231,6 +231,8 @@ function validateItemCatalog(raw) {
     };
     if (e.onlyClass) rec.onlyClass = String(e.onlyClass).trim();
     if (e.onlyLine) rec.onlyLine = String(e.onlyLine).trim();
+    if (e.isCurated === true) rec.isCurated = true;
+    if (e.nameEn) rec.nameEn = String(e.nameEn).trim();
     if (isPlainObject(e.effects)) {
       const fx = sanitizeStatsMap(e.effects);
       if (Object.keys(fx).length > 0) rec.effects = fx;
@@ -572,6 +574,12 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
           : (Array.isArray(spRefineFxNin[aegis]) ? spRefineFxNin[aegis] : null);
         const rfxClean = rfxRaw ? extractRefineFxMilestones(rfxRaw) : null;
         if (existing) {
+          existing.isCurated = true;
+          if (ov.name) {
+            const ptName = String(ov.name).trim();
+            if (existing.name && existing.name !== ptName && !existing.nameEn) existing.nameEn = existing.name;
+            existing.name = ptName;
+          }
           if (ov.onlyClass) existing.onlyClass = String(ov.onlyClass).trim();
           if (ov.onlyLine) existing.onlyLine = String(ov.onlyLine).trim();
           if (ov.sub && !existing.subType) existing.subType = String(ov.sub).trim();
@@ -599,6 +607,7 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
             refineable: true,
             maxCards: Math.max(0, Math.round(toFiniteNumber(ov.slots, 0))),
             maxGems: 0,
+            isCurated: true,
             stats,
           };
           if (ov.onlyClass) added.onlyClass = String(ov.onlyClass).trim();

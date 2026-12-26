@@ -1041,7 +1041,7 @@ function runTests() {
     assert.deepStrictEqual(Array.from(dbg.getItemMarcos(coat)), ['Baluarte', 'Baluarte', 'Baluarte'], 'Must read official L.awakenTraits');
     assert.strictEqual(dbg.formatItemLabel(coat), '+20 Cota Pesada', 'Must resolve localized PT-BR catalog name');
     assert.strictEqual(dbg.formatItemLabel(coat, { showStars: true }), '+20 Cota Pesada ★10');
-    assert.strictEqual(dbg.formatItemLabel(glove), '+10 Boxer Glove', 'Must resolve aegis_490399 to Boxer Glove');
+    assert.strictEqual(dbg.formatItemLabel(glove), '+10 Luva de Boxeador', 'Must resolve aegis_490399 to localized PT-BR Luva de Boxeador');
 
     // Marcos tab populated, ★10 item NOT falsely shown in Upar agora / Vale upar futuramente, vocationCrystals read
     const sim = dbg.buildDetailedSimulationReport(v12Save, { mode: 'wb_morroc', force: true });
@@ -1253,8 +1253,80 @@ function runTests() {
     console.log('PASS 15: v1.1.3 (JSON IPC, Builder #z round-trip, perf ESM + rpcExato, loose gem planner, 3 apply scopes, multiplicative DPS) verified');
   }
 
+  // 16) v1.1.4: Correr atras blocks ghost/common items (Forbidden_Grimoire_TH, Guard, Ribbon), includes curated items past index 40, and 100% PT-BR/EN localization
+  {
+    const chaseSave = makeSampleSave({
+      heroes: [
+        {
+          id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+          stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+          equip: {
+            leftHand: { uid: 'eq_sh', aegis: 'Ultra_Light_MShield_Cobica', slot: 'leftHand', refine: 17, awaken: 0, identified: true },
+          },
+        },
+        { id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_rg', name: 'Pato', job: 'Royal Guard', classKey: 'Swordman|B|third', role: 'tank', baseLevel: 175, stats: { vit: 130, str: 60 }, equip: {} },
+      ],
+    });
+    const env = createOptimizerSandbox(chaseSave);
+    const { dbg, dispatchHostMessage } = env;
+
+    // Put 45 filler items BEFORE the curated mythic items to prove the old .slice(0, 40) bug is gone
+    const filler = [];
+    for (let i = 0; i < 45; i++) {
+      filler.push({ id: `fill_${i}`, aegis: `Ghost_Head_${i}`, name: `Ghost Head ${i}`, kind: 'equip', slot: 'headTop', rarity: 'mythic', stats: { def: 5 } });
+    }
+    dbg.setNormalizedLocalCatalog({
+      schemaVersion: '1.0.0',
+      report: { truncatedFiles: [], missingDomains: [] },
+      domains: {
+        monsters: { validCount: 1, entries: [{ id: 'm1', name: 'Maya', hp: 50000, drops: ['Tiara'] }] },
+        items: {
+          validCount: 5 + filler.length,
+          entries: filler.concat([
+            { id: '28984', aegis: 'Forbidden_Grimoire_TH', name: 'Forbidden Grimoire', kind: 'equip', slot: 'leftHand', rarity: 'legendary', isCurated: false, stats: { def: 1000 } },
+            { id: '2101', aegis: 'Guard', name: 'Guard', kind: 'equip', slot: 'leftHand', rarity: 'common', isCurated: false, stats: { def: 20 } },
+            { id: '2209', aegis: 'Ribbon_', name: 'Ribbon', kind: 'equip', slot: 'headTop', rarity: 'common', isCurated: false, stats: { def: 1 } },
+            { id: '2234', aegis: 'Tiara_Virtude', name: 'Tiara da Compaixão', nameEn: 'Tiara of Compassion', kind: 'equip', slot: 'headTop', rarity: 'mythic', isCurated: true, stats: { def: 30 }, effects: { atkpct: 35, critdmg: 60 }, refineFx: { 20: { bossdmg: 40 } } },
+            { id: '2162', aegis: 'Bible_Of_Promise2_Cobica', name: 'Escrituras Sagradas', nameEn: 'Sacred Scriptures', kind: 'equip', slot: 'leftHand', rarity: 'mythic', isCurated: true, stats: { def: 150 }, effects: { atkpct: 30, buffpot: 40 }, refineFx: { 20: { bossdmg: 35 } } },
+          ]),
+        },
+        cards: { validCount: 1, entries: [{ id: 'c1', aegis: 'Scorpion_Card', name: 'Scorpion Card', slot: 'rightHand' }] },
+        skills: { validCount: 1, entries: [{ id: 's1', name: 'S1' }] },
+        gemRanges: { validCount: 1, entries: [{ id: 'g1', stat: 'atk_pct' }] },
+      },
+    });
+
+    const sim = dbg.buildDetailedSimulationReport(chaseSave, { mode: 'wb_morroc', force: true });
+    const chase = sim.actionablePlans.correrAtras;
+    assert.strictEqual(chase.some((c) => /Forbidden_Grimoire|Guard|Ribbon/i.test(c.aegis)), false, 'Correr atras must NEVER suggest ghost or common items');
+    assert.ok(chase.some((c) => c.aegis === 'Tiara_Virtude'), 'Curated Tiara_Virtude past index 40 MUST appear in Correr atras');
+    assert.ok(chase.some((c) => c.aegis === 'Bible_Of_Promise2_Cobica'), 'Curated Bible_Of_Promise2_Cobica past index 40 MUST appear in Correr atras');
+
+    // PT-BR default localization checks
+    assert.strictEqual(dbg.humanRarity('legendary'), 'Lendário');
+    assert.strictEqual(dbg.humanRarity('mythic'), 'Mítico');
+    assert.strictEqual(dbg.humanRarity('common'), 'Comum');
+    assert.strictEqual(dbg.humanRole('tank'), 'Tanque');
+    assert.strictEqual(dbg.localizeItemName('Boxer Glove', 'aegis_490399'), 'Luva de Boxeador');
+    assert.strictEqual(dbg.localizeItemName('Scorpion Card', 'Scorpion_Card'), 'Carta Escorpião');
+    assert.strictEqual(dbg.localizeItemName('Cota Pesada', 'Green_Operation_Coat_Cobica'), 'Cota Pesada');
+
+    // Switch to EN -> restores English labels
+    dispatchHostMessage({ source: 'rio_host', type: 'set_lang', lang: 'en' });
+    assert.strictEqual(dbg.humanRarity('legendary'), 'Legendary');
+    assert.strictEqual(dbg.humanRarity('mythic'), 'Mythic');
+    assert.strictEqual(dbg.humanRole('tank'), 'Tank');
+    assert.strictEqual(dbg.localizeItemName('Boxer Glove', 'aegis_490399'), 'Boxer Glove');
+    assert.strictEqual(dbg.localizeItemName('Scorpion Card', 'Scorpion_Card'), 'Scorpion Card');
+
+    passed++;
+    console.log('PASS 16: v1.1.4 (Correr atras blocks ghost/common, includes curated past #40, 100% PT-BR/EN localization) verified');
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/15`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/16`);
   });
 }
 

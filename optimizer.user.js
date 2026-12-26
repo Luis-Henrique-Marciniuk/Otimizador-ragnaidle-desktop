@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.3
-// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas, Builder #z e tempo de licenca ativa.
+// @version      1.1.4
+// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas, Builder #z, 100% PT-BR/EN e Correr atras curado.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
 // @run-at       document-idle
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.3';
+  const VERSION = '1.1.4';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -896,11 +896,97 @@
     }
     return null;
   }
+  const EXACT_ITEM_PT_MAP = {
+    'boxer glove': 'Luva de Boxeador',
+    'guard': 'Broquel',
+    'buckler': 'Broquel',
+    'ribbon': 'Laço',
+    'beach sandals': 'Sandálias de Praia',
+    'ultralight magic shield': 'Escudo Mágico Ultraleve',
+    'green surgical gown': 'Bata Cirúrgica Verde',
+    'knife': 'Faca',
+    'ring': 'Anel',
+    'gloves': 'Luvas',
+    'glove': 'Luva',
+    'shoes': 'Sapatos',
+    'boots': 'Botas',
+    'sandals': 'Sandálias',
+    'hood': 'Capuz',
+    'muffler': 'Cachecol',
+    'mantle': 'Manto',
+    'silk robe': 'Manto de Seda',
+    'coat': 'Casaco',
+    'vellum claymore': 'Montante Vellum',
+    'vellum glaive': 'Glaive Vellum',
+    'forbidden grimoire': 'Grimório Proibido',
+    'forbidden grimoire ii': 'Grimório Proibido II',
+    'iron shield': 'Escudo de Ferro',
+    'steel shield': 'Escudo de Aço',
+    'valkyrie shield': 'Escudo das Valquírias',
+    'orleans server': 'Travessa de Orleans',
+    'stone buckler': 'Broquel de Pedra',
+    'thorny buckler': 'Broquel Espinhoso',
+    'cross shield': 'Escudo Cruzado',
+    'clip': 'Presilha',
+    'rosary': 'Rosário',
+    'brooch': 'Broche',
+    'earring': 'Brinco',
+    'necklace': 'Colar',
+    'belt': 'Cinto',
+    'cap': 'Gorro',
+    'helm': 'Elmo',
+    'crown': 'Coroa',
+    'tiara': 'Tiara',
+  };
+
+  const RO_WORD_PT_MAP = {
+    shield: 'Escudo', sword: 'Espada', spear: 'Lança', bow: 'Arco', staff: 'Cajado',
+    rod: 'Bastão', axe: 'Machado', mace: 'Maça', dagger: 'Adaga', helmet: 'Elmo',
+    helm: 'Elmo', hat: 'Chapéu', crown: 'Coroa', armor: 'Armadura', robe: 'Manto',
+    cloak: 'Capa', cape: 'Capa', glove: 'Luva', gloves: 'Luvas', ring: 'Anel',
+    boots: 'Botas', shoes: 'Sapatos', sandals: 'Sandálias', book: 'Livro',
+    mask: 'Máscara', earring: 'Brinco', brooch: 'Broche', belt: 'Cinto',
+    pendant: 'Pingente', necklace: 'Colar', bracelet: 'Bracelete', magic: 'Mágico',
+    dark: 'Sombrio', holy: 'Sagrado', shadow: 'Sombra', fire: 'Fogo', water: 'Água',
+    wind: 'Vento', earth: 'Terra', golden: 'Dourado', silver: 'Prata', steel: 'Aço',
+    iron: 'Ferro', ancient: 'Ancestral', imperial: 'Imperial', royal: 'Real',
+    cursed: 'Amaldiçoado', blessed: 'Abençoado', forbidden: 'Proibido',
+    grimoire: 'Grimório', scorpion: 'Escorpião',
+  };
+
+  function looksPortugueseName(nm) {
+    const s = String(nm || '');
+    if (/[áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ]/.test(s)) return true;
+    return /\b(Cota|Escudo|Espada|Lança|Anel|Botas|Capa|Chapéu|Tiara|Coroa|Carta|Égide|Broquel|Bíblia|Escrituras|Grimório|Cajado|Arco|Machado|Luva|Manto|Armadura|Máscara|Ídolo|Alabarda|Montante|Terror|Punho|Lira|Açoite|Bolsa|Sandálias|Adaga|Maça|Bastão|Sapatos|Capuz|Cachecol|Casaco|Presilha|Rosário|Broche|Brinco|Colar|Cinto|Elmo|Gorro)\b/i.test(s);
+  }
+
+  function localizeItemName(rawName, aegis, catHit) {
+    const baseName = String(rawName || (catHit && catHit.name) || aegis || '').trim();
+    if (!baseName) return '?';
+    if (getLang() === 'en') {
+      return String((catHit && catHit.nameEn) || baseName).trim();
+    }
+    if (looksPortugueseName(baseName)) return baseName;
+    const low = baseName.toLowerCase();
+    if (EXACT_ITEM_PT_MAP[low]) return EXACT_ITEM_PT_MAP[low];
+    const cardMatch = baseName.match(/^(.+?)\s+Card$/i);
+    if (cardMatch) {
+      const inner = cardMatch[1].trim();
+      const innerPt = RO_WORD_PT_MAP[inner.toLowerCase()] || inner;
+      return `Carta ${innerPt}`;
+    }
+    return baseName.split(/\s+/).map((tok) => {
+      const tr = RO_WORD_PT_MAP[tok.toLowerCase()];
+      return tr || tok;
+    }).join(' ');
+  }
+
   function formatItemLabel(it, opts) {
     if (!it) return L('(vazio)', '(empty)');
     const rf = getItemRefine(it);
     const catHit = lookupCatalogItem(it);
-    const nm = String((catHit && catHit.name) || it.name || it.aegis || it.defId || it.uid || '?');
+    const rawNm = String((catHit && catHit.name) || it.name || it.aegis || it.defId || it.uid || '?');
+    const nm = localizeItemName(rawNm, getItemDefId(it), catHit);
     const star = (opts && opts.showStars) ? getItemAwakening(it) : 0;
     const base = rf > 0 ? `+${rf} ${nm}` : nm;
     return star > 0 ? `${base} ★${star}` : base;
@@ -2400,40 +2486,81 @@
     const correrAtras = [];
     const cat = STATE.normalizedCatalog;
     if (cat && cat.items && Array.isArray(cat.items.entries)) {
+      const stripVariantSuffix = (s) => String(s || '').toLowerCase().replace(/_(cobica|virtude|th)$/i, '');
       const drops = Object.create(null);
       const mons = cat.monsters && Array.isArray(cat.monsters.entries) ? cat.monsters.entries : [];
       for (let mi = 0; mi < mons.length; mi++) {
         const ds = Array.isArray(mons[mi].drops) ? mons[mi].drops : [];
         for (let di = 0; di < ds.length; di++) {
           const k = String(ds[di]).toLowerCase();
+          const baseK = stripVariantSuffix(k);
           if (!drops[k]) drops[k] = [];
           if (drops[k].length < 5 && drops[k].indexOf(mons[mi].name) < 0) drops[k].push(mons[mi].name);
+          if (baseK !== k) {
+            if (!drops[baseK]) drops[baseK] = [];
+            if (drops[baseK].length < 5 && drops[baseK].indexOf(mons[mi].name) < 0) drops[baseK].push(mons[mi].name);
+          }
         }
       }
-      const eqPool = cat.items.entries.filter((it) => it && it.kind === 'equip' && it.slot && !ownedAegis.has(String(it.aegis || it.id).toLowerCase()));
+      // Strict filter: ONLY official curated RagnaIdle items OR monster-dropped epic/legendary/mythic items (no ghost/common trash).
+      const allowedChaseRarities = new Set(['mythic', 'legendary', 'epic']);
+      const eqPool = cat.items.entries.filter((it) => {
+        if (!it || it.kind !== 'equip' || !it.slot) return false;
+        const aegisLow = String(it.aegis || it.id).toLowerCase();
+        if (ownedAegis.has(aegisLow)) return false;
+        if (it.isCurated === true) return true;
+        const rar = String(it.rarity || '').toLowerCase();
+        if (!allowedChaseRarities.has(rar)) return false;
+        return Array.isArray(drops[aegisLow]) && drops[aegisLow].length > 0;
+      });
+      const chaseSlots = ['rightHand', 'leftHand', 'headTop', 'headMid', 'headLow', 'armor', 'garment', 'shoes', 'acc1'];
+      const seenChase = new Set();
       for (let pi = 0; pi < Math.min(4, proposed.length); pi++) {
         const ps = proposed[pi];
         const hIdx = heroes.findIndex((h, idx) => getHeroId(h, idx) === ps.heroId);
         const hero = hIdx >= 0 ? heroes[hIdx] : null;
         if (!hero) continue;
-        ['rightHand', 'leftHand', 'headTop', 'armor'].forEach((slotKey) => {
+        chaseSlots.forEach((slotKey) => {
           const curEq = resolveEquipEntry(hero, slotKey, invMap);
           const curScore = curEq.item ? scoreItemForHero(hero, curEq.item, slotKey) : 0;
-          const cands = eqPool.filter((c) => c.slot === slotKey && canHeroEquipItem(hero, c, slotKey, invMap).ok).slice(0, 40);
+          const cands = eqPool.filter((c) => {
+            if (slotKey === 'acc1') return c.slot === 'acc1' || c.slot === 'acc2';
+            return c.slot === slotKey;
+          }).filter((c) => canHeroEquipItem(hero, c, slotKey, invMap).ok);
           let best = null;
           let bestPct = 0;
           for (let ci = 0; ci < cands.length; ci++) {
             const c = cands[ci];
-            const sc = scoreItemForHero(hero, Object.assign({ refine: 20, awakening: 0 }, c.stats || {}), slotKey);
+            const sc = scoreItemForHero(hero, Object.assign({}, c, { refine: 20, awaken: 0 }), slotKey);
             const pct = curScore > 0 ? ((sc - curScore) / curScore) * 100 : (sc > 0 ? 12 : 0);
             if (pct > bestPct && pct > 1) { bestPct = pct; best = c; }
           }
           if (best) {
-            correrAtras.push({ aegis: best.aegis, name: best.name, rarity: best.rarity || 'mythic', heroName: ps.name, slotKey, replacesLabel: curEq.item ? formatItemLabel(curEq.item) : '(vazio)', gainPct: Number(Math.min(180, bestPct).toFixed(1)), droppedBy: drops[String(best.aegis || best.id).toLowerCase()] || [] });
+            const dedupKey = `${ps.name}:${String(best.aegis || best.id).toLowerCase()}`;
+            if (seenChase.has(dedupKey)) return;
+            seenChase.add(dedupKey);
+            const bLow = String(best.aegis || best.id).toLowerCase();
+            const bBase = stripVariantSuffix(bLow);
+            let droppedBy = drops[bLow] || drops[bBase] || [];
+            if (!droppedBy.length && best.isCurated) {
+              if (/_cobica$/i.test(bLow)) droppedBy = [L('Covil / Chefe (Cobiça)', 'Lair / Boss (Greed)')];
+              else if (/_virtude$/i.test(bLow)) droppedBy = [L('Torre / Abismo (Virtude)', 'Tower / Abyss (Virtue)')];
+            }
+            correrAtras.push({
+              aegis: best.aegis,
+              name: localizeItemName(best.name, best.aegis, best),
+              rarity: best.rarity || 'mythic',
+              heroName: ps.name,
+              slotKey,
+              replacesLabel: curEq.item ? formatItemLabel(curEq.item) : L('(vazio)', '(empty)'),
+              gainPct: Number(Math.min(180, bestPct).toFixed(1)),
+              droppedBy,
+            });
           }
         });
       }
       correrAtras.sort((a, b) => b.gainPct - a.gainPct);
+      if (correrAtras.length > 15) correrAtras.length = 15;
     }
 
     return {
@@ -2522,7 +2649,7 @@
           if (!best) break;
           usedGemUids.add(best.uid);
           openSlots--;
-          const summary = best.lines.slice(0, 3).map(([k, v]) => `${k} +${v}`).join(', ') || best.rarity;
+          const summary = best.lines.slice(0, 3).map(([k, v]) => `${humanStatName(k)} +${v}`).join(', ') || humanRarity(best.rarity);
           steps.push({
             heroIndex: hIdx, heroId: ps.heroId, heroName: ps.name, slotKey: sk,
             pieceUid, pieceLabel: formatItemLabel(piece, { showStars: true }),
@@ -2589,16 +2716,31 @@
       });
     }
 
-    const proposedTeamSlots = members.map((m, idx) => ({
-      slotNum: idx + 1, created: true, heroId: m.heroId, name: m.name, role: m.role, classId: m.classId, dpsEst: afterEval.byHeroId[m.heroId] || beforeEval.byHeroId[m.heroId] || m.dps,
-    }));
+    const proposedTeamSlots = members.map((m, idx) => {
+      const beforeDpsEst = beforeEval.byHeroId[m.heroId] || m.dps;
+      const dpsEst = afterEval.byHeroId[m.heroId] || beforeDpsEst;
+      const hDeltaAbs = Math.max(0, dpsEst - beforeDpsEst);
+      const hDeltaPct = beforeDpsEst > 0 ? Number((((dpsEst - beforeDpsEst) / beforeDpsEst) * 100).toFixed(1)) : 0;
+      const sharePct = afterDps > 0 ? Math.max(0, Math.min(100, Math.round((dpsEst / afterDps) * 100))) : 0;
+      return {
+        slotNum: idx + 1, created: true, heroId: m.heroId, name: m.name, role: m.role, classId: m.classId,
+        beforeDpsEst, dpsEst, deltaAbs: hDeltaAbs, deltaPct: hDeltaPct, sharePct,
+      };
+    });
     const report = {
       mode,
       target: String(o.target !== undefined ? o.target : getTarget()),
       proposedTeamSlots,
       items,
       gemPlan,
-      dps: { before: { modeDps: beforeDps }, after: { modeDps: afterDps }, deltaAbs, deltaPct },
+      dps: {
+        before: { modeDps: beforeDps },
+        after: { modeDps: afterDps },
+        deltaAbs,
+        deltaPct,
+        partyMulBefore: beforeEval.partyMul,
+        partyMulAfter: afterEval.partyMul,
+      },
       abyssSimulation: mode === 'abismo' ? simulateAbyssNightmareMap(save, { mapId: getAbyssMap(), difficulty: getAbyssDifficulty() }) : null,
       extendedPlanning: {
         covilPhases: buildCovilThreePhasePlan(save),
@@ -3187,6 +3329,27 @@
 #${ROOT_ID} .rio-bar { height:5px; background:#1c2544; border-radius:999px; overflow:hidden; margin-top:2px; }
 #${ROOT_ID} .rio-bar > div { height:100%; background:linear-gradient(90deg,var(--gold),var(--ok)); }
 #${ROOT_ID} .rio-kpi { background:#0d1326; border:1px solid var(--bdr); border-radius:7px; padding:6px 8px; }
+#${ROOT_ID} .rio-dmg-compare { display:grid; grid-template-columns:1fr auto 1fr; gap:6px; align-items:stretch; margin-bottom:7px; }
+#${ROOT_ID} .rio-dmg-box { background:#0a0f1f; border:1px solid rgba(90,108,160,0.45); border-radius:8px; padding:7px 9px; font-variant-numeric:tabular-nums; }
+#${ROOT_ID} .rio-dmg-box.opt { background:linear-gradient(135deg,rgba(24,52,44,0.65),rgba(13,25,44,0.92)); border-color:rgba(60,208,112,0.68); }
+#${ROOT_ID} .rio-dmg-lbl { font-size:9px; font-weight:700; text-transform:uppercase; color:var(--muted); letter-spacing:0.3px; }
+#${ROOT_ID} .rio-dmg-val { font-size:17px; font-weight:900; color:#fff; line-height:1.15; margin-top:2px; }
+#${ROOT_ID} .rio-dmg-box.now .rio-dmg-val { color:#cfd8f0; font-size:15px; }
+#${ROOT_ID} .rio-dmg-arrow { display:flex; align-items:center; justify-content:center; color:var(--goldHi); font-weight:900; font-size:15px; }
+#${ROOT_ID} .rio-dmg-bars { display:flex; flex-direction:column; gap:3px; margin:4px 0 6px; }
+#${ROOT_ID} .rio-dmg-brow { display:grid; grid-template-columns:46px 1fr 56px; align-items:center; gap:5px; font-size:9px; color:var(--muted); font-variant-numeric:tabular-nums; }
+#${ROOT_ID} .rio-dmg-track { height:6px; background:#090d1b; border-radius:999px; overflow:hidden; }
+#${ROOT_ID} .rio-dmg-fill-now { height:100%; background:#5c6fa3; border-radius:999px; }
+#${ROOT_ID} .rio-dmg-fill-opt { height:100%; background:linear-gradient(90deg,var(--gold),var(--ok)); border-radius:999px; }
+#${ROOT_ID} .rio-share-stack { display:flex; height:8px; border-radius:999px; overflow:hidden; background:#090d1b; border:1px solid rgba(90,108,160,0.4); margin:4px 0 3px; }
+#${ROOT_ID} .rio-share-seg.dps { background:#e8626b; }
+#${ROOT_ID} .rio-share-seg.support { background:#3cd070; }
+#${ROOT_ID} .rio-share-seg.tank { background:#4b94f0; }
+#${ROOT_ID} .rio-hero-share-bar { height:4px; background:#141d38; border-radius:999px; overflow:hidden; margin:3px 0 2px; }
+#${ROOT_ID} .rio-hero-share-fill.dps { height:100%; background:#e8626b; }
+#${ROOT_ID} .rio-hero-share-fill.support { height:100%; background:#3cd070; }
+#${ROOT_ID} .rio-hero-share-fill.tank { height:100%; background:#4b94f0; }
+#${ROOT_ID} .rio-abyss-sum { background:#0a0f1f; border:1px solid rgba(230,184,76,0.45); border-radius:8px; padding:7px 9px; margin-bottom:7px; font-variant-numeric:tabular-nums; }
 @keyframes rio-spin { to { transform:rotate(360deg); } }
 #${ROOT_ID} .rio-loading-card { background:#111a36; border-bottom:1.5px solid var(--gold); padding:8px 11px; }
 #${ROOT_ID} .rio-loading-card.done { background:#0f1d2e; border-bottom-color:var(--ok); }
@@ -3247,7 +3410,93 @@
     const map = { rightHand: L('Arma', 'Weapon'), leftHand: L('Escudo / Mao Esq.', 'Shield'), armor: L('Armadura', 'Armor'), garment: L('Capa', 'Garment'), shoes: L('Botas', 'Shoes'), headTop: L('Chapeu (topo)', 'Head (top)'), headMid: L('Chapeu (meio)', 'Head (mid)'), headLow: L('Chapeu (baixo)', 'Head (low)'), acc1: L('Acessorio 1', 'Acc 1'), acc2: L('Acessorio 2', 'Acc 2') };
     return map[sk] || sk;
   }
-  function humanRole(r) { const nr = normalizeRole(r); return nr === 'tank' ? 'Tank' : (nr === 'support' ? L('Suporte', 'Support') : 'DPS'); }
+  function humanRole(r) {
+    const nr = normalizeRole(r);
+    return nr === 'tank' ? L('Tanque', 'Tank') : (nr === 'support' ? L('Suporte', 'Support') : 'DPS');
+  }
+  function humanRarity(r) {
+    const low = String(r || '').trim().toLowerCase();
+    if (low === 'mythic') return L('Mítico', 'Mythic');
+    if (low === 'legendary') return L('Lendário', 'Legendary');
+    if (low === 'epic') return L('Épico', 'Epic');
+    if (low === 'rare') return L('Raro', 'Rare');
+    if (low === 'common') return L('Comum', 'Common');
+    return String(r || '');
+  }
+  function humanClassName(cls) {
+    if (!cls) return '';
+    return getLang() === 'en' ? (cls.en || cls.name) : (cls.pt || cls.name);
+  }
+  function humanStatName(k) {
+    const low = String(k || '').trim().toLowerCase();
+    const mapPt = {
+      atk_pct: 'ATQ%', atkpct: 'ATQ%', matk_pct: 'MATQ%', matkpct: 'MATQ%',
+      dano_perto: 'Dano Curto', dano_longe: 'Dano Longo', chefe: 'Dano em Chefe', bossdmg: 'Dano em Chefe',
+      crit: 'Crítico', critdmg: 'Dano Crítico', hp_pct: 'HP%', hppct: 'HP%', sp_pct: 'SP%',
+      red_geral: 'Red. Geral', dmg_red: 'Red. Dano', dot_mastery: 'Maestria DoT', buff_pot: 'Pot. Buff',
+      guard_mastery: 'Maestria Guarda', cdr: 'Recarga', flee: 'Esquiva', def: 'DEF', mdef: 'MDEF',
+      hp: 'HP', sp: 'SP', str: 'FOR', agi: 'AGI', vit: 'VIT', int: 'INT', dex: 'DES', luk: 'SOR',
+      tam_large: 'Grande', tam_medium: 'Médio', tam_small: 'Pequeno',
+      raca_demon: 'Demônio', raca_angel: 'Anjo', raca_demihuman: 'Humanoide', raca_undead: 'Morto-Vivo',
+      raca_formless: 'Sem Forma', raca_brute: 'Bruto', raca_fish: 'Peixe', raca_insect: 'Inseto',
+      raca_plant: 'Planta', raca_dragon: 'Dragão',
+    };
+    const mapEn = {
+      atk_pct: 'ATK%', atkpct: 'ATK%', matk_pct: 'MATK%', matkpct: 'MATK%',
+      dano_perto: 'Melee DMG', dano_longe: 'Ranged DMG', chefe: 'Boss DMG', bossdmg: 'Boss DMG',
+      crit: 'Crit', critdmg: 'Crit DMG', hp_pct: 'HP%', hppct: 'HP%', sp_pct: 'SP%',
+      red_geral: 'All Red.', dmg_red: 'DMG Red.', dot_mastery: 'DoT Mastery', buff_pot: 'Buff Pot.',
+      guard_mastery: 'Guard Mastery', cdr: 'CDR', flee: 'Flee', def: 'DEF', mdef: 'MDEF',
+      hp: 'HP', sp: 'SP', str: 'STR', agi: 'AGI', vit: 'VIT', int: 'INT', dex: 'DEX', luk: 'LUK',
+      tam_large: 'Large', tam_medium: 'Medium', tam_small: 'Small',
+      raca_demon: 'Demon', raca_angel: 'Angel', raca_demihuman: 'Demi-Human', raca_undead: 'Undead',
+      raca_formless: 'Formless', raca_brute: 'Brute', raca_fish: 'Fish', raca_insect: 'Insect',
+      raca_plant: 'Plant', raca_dragon: 'Dragon',
+    };
+    return getLang() === 'en' ? (mapEn[low] || k) : (mapPt[low] || k);
+  }
+
+  function renderDamageVisualizerHtml(sim) {
+    const beforeDps = Math.max(1, num(sim && sim.dps && sim.dps.before && sim.dps.before.modeDps, 1));
+    const afterDps = Math.max(beforeDps, num(sim && sim.dps && sim.dps.after && sim.dps.after.modeDps, beforeDps));
+    const deltaAbs = Math.max(0, afterDps - beforeDps);
+    const deltaPct = num(sim && sim.dps && sim.dps.deltaPct, 0);
+    const nowBarPct = Math.max(4, Math.min(100, Math.round((beforeDps / afterDps) * 100)));
+    const eqCnt = Array.isArray(sim && sim.items) ? sim.items.length : 0;
+    const gmCnt = (sim && sim.gemPlan && Array.isArray(sim.gemPlan.steps)) ? sim.gemPlan.steps.length : 0;
+    const partyMul = num(sim && sim.dps && sim.dps.partyMulAfter, 1);
+    const buffPct = Math.round((partyMul - 1) * 100);
+    const slots = (sim && Array.isArray(sim.proposedTeamSlots)) ? sim.proposedTeamSlots : [];
+    const stackHtml = slots.map((sl) => {
+      const sh = Math.max(2, num(sl.sharePct, Math.round(100 / Math.max(1, slots.length))));
+      return `<div class="rio-share-seg ${esc(sl.role)}" style="width:${sh}%;" title="${esc(sl.name)}: ${sh}% (${fmtCompactNumber(sl.dpsEst)}/s)"></div>`;
+    }).join('');
+    const legendHtml = slots.map((sl) => `<span style="font-size:9px;color:#c9d3ec;">${esc(sl.name)} <strong>${num(sl.sharePct, 0)}%</strong></span>`).join(' · ');
+    return `
+      <div class="rio-dmg-compare">
+        <div class="rio-dmg-box now">
+          <div class="rio-dmg-lbl">${L('Hoje', 'Current')}</div>
+          <div class="rio-dmg-val">${fmtCompactNumber(beforeDps)}<span style="font-size:10px;color:var(--muted);">/s</span></div>
+          <div class="rio-sub">${L('build atual', 'current build')}</div>
+        </div>
+        <div class="rio-dmg-arrow">→</div>
+        <div class="rio-dmg-box opt">
+          <div class="rio-row" style="flex-wrap:nowrap;">
+            <span class="rio-dmg-lbl" style="color:#8af0ab;">${L('Otimizado', 'Optimized')}</span>
+            <span class="rio-gain" style="font-size:9.5px;padding:1px 6px;">${deltaAbs > 0 ? `+${deltaPct.toFixed(1)}%` : 'OK'}</span>
+          </div>
+          <div class="rio-dmg-val">${fmtCompactNumber(afterDps)}<span style="font-size:10px;color:#9de2b8;">/s</span></div>
+          <div class="rio-sub" style="color:#8af0ab;">${deltaAbs > 0 ? `+${fmtCompactNumber(deltaAbs)}/s` : L('ja no maximo', 'already maxed')}</div>
+        </div>
+      </div>
+      <div class="rio-dmg-bars">
+        <div class="rio-dmg-brow"><span>${L('Hoje', 'Now')}</span><div class="rio-dmg-track"><div class="rio-dmg-fill-now" style="width:${nowBarPct}%;"></div></div><span style="text-align:right;">${nowBarPct}%</span></div>
+        <div class="rio-dmg-brow"><span style="color:#8af0ab;font-weight:700;">${L('Depois', 'After')}</span><div class="rio-dmg-track"><div class="rio-dmg-fill-opt" style="width:100%;"></div></div><span style="text-align:right;color:#8af0ab;font-weight:700;">100%</span></div>
+      </div>
+      <div class="rio-sub" style="margin-top:4px;">${L('Divisao de dano no grupo:', 'Party damage share:')} ${eqCnt} ${L('equip.', 'gear')} · ${gmCnt} ${L('gema(s)', 'gem(s)')}${buffPct > 5 ? ` · <span style="color:#8af0ab;">${L('Buffs suporte', 'Support buffs')}: +${buffPct}%</span>` : ''}</div>
+      <div class="rio-share-stack">${stackHtml}</div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px;">${legendHtml}</div>`;
+  }
 
   function renderHeroDiffHtml(sim) {
     const slots = (sim && sim.proposedTeamSlots) || [];
@@ -3291,7 +3540,7 @@
       const asc = ap.jaDaPraFazer.ascension;
       const gmSteps = (sim.gemPlan && Array.isArray(sim.gemPlan.steps)) ? sim.gemPlan.steps : [];
       const gemHtml = gmSteps.length > 0
-        ? `<div class="rio-sub-lbl">${L(`Gemas para engastar (${gmSteps.length})`, `Gems to socket (${gmSteps.length})`)}</div>` + gmSteps.slice(0, 12).map((g) => `<div class="rio-diff-row"><strong style="color:#c9b8ff;">${esc(g.heroName)} · ${esc(humanSlot(g.slotKey))}</strong> <span class="rio-badge ${esc(g.gemRarity)}">${esc(g.gemRarity)}</span><div class="rio-sub">${esc(g.pieceLabel)} ← ${esc(g.statsSummary)}</div></div>`).join('')
+        ? `<div class="rio-sub-lbl">${L(`Gemas para engastar (${gmSteps.length})`, `Gems to socket (${gmSteps.length})`)}</div>` + gmSteps.slice(0, 12).map((g) => `<div class="rio-diff-row"><strong style="color:#c9b8ff;">${esc(g.heroName)} · ${esc(humanSlot(g.slotKey))}</strong> <span class="rio-badge ${esc(g.gemRarity)}">${esc(humanRarity(g.gemRarity))}</span><div class="rio-sub">${esc(g.pieceLabel)} ← ${esc(g.statsSummary)}</div></div>`).join('')
         : '';
       body = `<div class="rio-sub-lbl">${L('Trocas de equipamento (Antes → Depois)', 'Gear swaps (Before → After)')}</div>${renderHeroDiffHtml(sim)}
         ${gemHtml}
@@ -3299,7 +3548,7 @@
         <div class="rio-sub-lbl">${L('Atributos (se resetar)', 'Attributes (if reset)')}</div>${attrs}
         <details class="rio-details"><summary><span>${L(`Ascensao (${asc.freeCrystals} cristais livres)`, `Ascension (${asc.freeCrystals} free)`)}</span><span>›</span></summary><div class="rio-details-body">${asc.nextBestNodes.map((n) => `<div class="rio-sub">${esc(n.namePt)} · custo ${n.cost} · +${n.gainPct}%</div>`).join('')}</div></details>`;
     } else if (sub === 'chase') {
-      body = `<div class="rio-sub" style="margin-bottom:5px;">${L('Testados em +20 sem estrela (apenas armas legais para cada classe).', 'Tested at +20, 0 stars (class-legal weapons only).')}</div>` + (ap.correrAtras.map((c) => `<div class="rio-upg chase"><div class="rio-upg-pct">+${c.gainPct}%</div><div class="rio-upg-body"><strong>${esc(c.name)}</strong> <span class="rio-badge ${esc(c.rarity)}">${esc(c.rarity)}</span><div class="rio-sub">${esc(c.heroName)} · ${esc(humanSlot(c.slotKey))} · ${L('no lugar de', 'replaces')} ${esc(c.replacesLabel)}</div>${c.droppedBy.length ? `<details class="rio-details"><summary><span>${L('onde dropa ›', 'drops ›')}</span></summary><div class="rio-details-body rio-sub">${esc(c.droppedBy.join(', '))}</div></details>` : ''}</div></div>`).join('') || `<div class="rio-sub">${L('Nenhum item superior ausente.', 'None found.')}</div>`);
+      body = `<div class="rio-sub" style="margin-bottom:5px;">${L('Testados em +20 sem estrela (itens reais do jogo e legais para cada classe).', 'Tested at +20, 0 stars (real obtainable items, class-legal).')}</div>` + (ap.correrAtras.map((c) => `<div class="rio-upg chase"><div class="rio-upg-pct">+${c.gainPct}%</div><div class="rio-upg-body"><strong>${esc(c.name)}</strong> <span class="rio-badge ${esc(c.rarity)}">${esc(humanRarity(c.rarity))}</span><div class="rio-sub">${esc(c.heroName)} · ${esc(humanSlot(c.slotKey))} · ${L('no lugar de', 'replaces')} ${esc(c.replacesLabel)}</div>${c.droppedBy.length ? `<details class="rio-details"><summary><span>${L('onde dropa ›', 'drops ›')}</span></summary><div class="rio-details-body rio-sub">${esc(c.droppedBy.join(', '))}</div></details>` : ''}</div></div>`).join('') || `<div class="rio-sub">${L('Nenhum item superior ausente.', 'None found.')}</div>`);
     } else if (sub === 'future') {
       body = ap.valeUparFuturamente.map((u) => renderAwaken(u, true)).join('') || `<div class="rio-sub">${L('Nenhum item pendente de copias.', 'None.')}</div>`;
     } else {
@@ -3334,11 +3583,14 @@
     const tiles = sim.proposedTeamSlots.map((sl) => {
       const n = sim.items.filter((it) => it.heroId === sl.heroId).length;
       const cls = RAGNAIDLE_CLASSES.find((c) => c.id === sl.classId);
+      const gainBadge = num(sl.deltaPct, 0) > 0.1 ? `<span style="color:#8af0ab;font-size:9px;font-weight:800;">+${sl.deltaPct}%</span>` : '';
+      const sh = Math.max(0, Math.min(100, num(sl.sharePct, 0)));
       return `<div class="rio-hero ${STATE.selectedDiffHeroId === sl.heroId ? 'sel' : ''}" data-act="diff-hero" data-hero-id="${esc(sl.heroId)}">
         <div class="rio-row"><strong style="font-size:10.5px;">${esc(sl.name)}</strong><span class="rio-badge ${sl.role}">${esc(humanRole(sl.role))}</span></div>
-        <div class="rio-sub">${esc(cls ? cls.name : '')}</div>
-        <div style="font-size:12px;font-weight:800;">${fmtCompactNumber(sl.dpsEst)}/s</div>
-        <div style="font-size:9px;color:${n ? 'var(--goldHi)' : '#8af0ab'};font-weight:700;">${n ? `${n} troca(s) ▾` : 'Otimo ✓'}</div>
+        <div class="rio-sub">${esc(humanClassName(cls))}</div>
+        <div class="rio-row" style="margin-top:2px;"><span style="font-size:12px;font-weight:800;">${fmtCompactNumber(sl.dpsEst)}/s</span>${gainBadge}</div>
+        <div class="rio-hero-share-bar"><div class="rio-hero-share-fill ${esc(sl.role)}" style="width:${sh}%;"></div></div>
+        <div class="rio-row"><span class="rio-sub">${sh}% ${L('do time', 'share')}</span><span style="font-size:9px;color:${n ? 'var(--goldHi)' : '#8af0ab'};font-weight:700;">${n ? `${n} troca(s) ▾` : 'Otimo ✓'}</span></div>
       </div>`;
     }).join('');
 
@@ -3353,7 +3605,7 @@
 
     const hsCount = Array.isArray(STATE.save.heroes) ? STATE.save.heroes.length : 0;
     const invCount = Array.isArray(STATE.save.inventory) ? STATE.save.inventory.length : 0;
-    const srcLabel = STATE.saveSource === 'live_esm_store' ? 'Live ESM' : 'localStorage';
+    const srcLabel = STATE.saveSource === 'live_esm_store' ? L('Ao vivo', 'Live') : L('Local', 'Local');
     const saveStatusLine = `<div class="rio-sub" style="margin-bottom:5px;color:#b8c7ef;">Save #${STATE.saveSeq !== null ? String(STATE.saveSeq) : '-'} · ${hsCount} ${L('herois', 'heroes')} · ${invCount} ${L('itens', 'items')} (${srcLabel})</div>`;
 
     return `${partial}${guide}
@@ -3372,8 +3624,7 @@
       </div>
       <div class="rio-step result">
         <div class="rio-step-hdr"><div class="rio-step-title"><span class="rio-num">2</span><span>${L('Comp pronta', 'Ready team')}</span></div></div>
-        <div class="rio-row"><div class="rio-big-dps">${fmtCompactNumber(sim.dps.after.modeDps)}<span style="font-size:12px;color:var(--muted);">/s</span></div><span class="rio-gain">${sim.dps.deltaAbs > 0 ? `+${sim.dps.deltaPct.toFixed(1)}%` : 'OK'}</span></div>
-        <div class="rio-sub">${L(`hoje ${fmtCompactNumber(sim.dps.before.modeDps)}/s · ${sim.items.length} troca(s)`, `now ${fmtCompactNumber(sim.dps.before.modeDps)}/s · ${sim.items.length} swap(s)`)}</div>
+        ${renderDamageVisualizerHtml(sim)}
         <div class="rio-hero-grid">${tiles}</div>
         <div class="rio-cta-row">
           <button class="rio-btn pri" data-act="apply-all-gems" ${STATE.approvalRunning ? 'disabled' : ''}>${L(`Equipar Tudo + Gemas (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`, `Equip All + Gems (${sim.items.length + ((sim.gemPlan && sim.gemPlan.steps) ? sim.gemPlan.steps.length : 0)})`)}</button>
@@ -3392,8 +3643,25 @@
     const cfg = ABYSS_MAP_CATALOG[ab.mapId];
     const diffBtns = ABYSS_DIFFICULTIES.map((d) => `<button class="rio-btn ${ab.difficulty === d ? 'pri' : ''}" data-act="ab-diff" data-diff="${d}">${esc(d === 'normal' ? 'Normal' : (d === 'pesadelo' ? 'Pesadelo' : 'Abismo'))}</button>`).join(' ');
     const mapBtns = ABYSS_MAP_ORDER.map((id) => `<button class="rio-choice ${ab.mapId === id ? 'active' : ''}" data-act="ab-map" data-map="${id}"><strong>${esc(ABYSS_MAP_CATALOG[id].labelPt)}</strong><small>MVP: ${esc(ABYSS_MAP_CATALOG[id].mvpPt)}</small></button>`).join('');
-    const rows = (list) => list.map((r) => `<tr><td><strong>${esc(r.name)}</strong></td><td>${fmtCompactNumber(r.maxHp)}</td><td>${fmtCompactNumber(r.areaDps)}/s</td><td>${fmtCompactNumber(r.incomingDps)}/s</td><td>${fmtCompactNumber(r.totalHealPerSec)}/s</td><td style="color:${r.holdsCommon ? '#8af0ab' : '#ffb3ba'};font-weight:700;">${r.holdsCommon ? L('aguenta', 'holds') : L('cai', 'dies')}</td><td>${r.uptimePct}%</td></tr>`).join('');
+    const rows = (list) => {
+      const sumArea = Math.max(1, list.reduce((a, x) => a + num(x.areaDps, 0), 0));
+      return list.map((r) => {
+        const sh = Math.round((num(r.areaDps, 0) / sumArea) * 100);
+        return `<tr><td><strong>${esc(r.name)}</strong></td><td>${fmtCompactNumber(r.maxHp)}</td><td>${fmtCompactNumber(r.areaDps)}/s<div class="rio-hero-share-bar" style="width:54px;"><div class="rio-hero-share-fill ${esc(r.role)}" style="width:${sh}%;"></div></div></td><td>${fmtCompactNumber(r.incomingDps)}/s</td><td>${fmtCompactNumber(r.totalHealPerSec)}/s</td><td style="color:${r.holdsCommon ? '#8af0ab' : '#ffb3ba'};font-weight:700;">${r.holdsCommon ? L('aguenta', 'holds') : L('cai', 'dies')}</td><td>${r.uptimePct}%</td></tr>`;
+      }).join('');
+    };
     const k = ab.kpis;
+    const curAreaTotal = Math.max(1, ab.current.heroRows.reduce((a, x) => a + num(x.areaDps, 0), 0));
+    const sugAreaTotal = Math.max(curAreaTotal, ab.suggested.heroRows.reduce((a, x) => a + num(x.areaDps, 0), 0));
+    const abGainPct = (((sugAreaTotal - curAreaTotal) / curAreaTotal) * 100).toFixed(1);
+    const holdCount = ab.suggested.heroRows.filter((r) => r.holdsCommon).length;
+    const abSumHtml = `<div class="rio-abyss-sum">
+      <div class="rio-row">
+        <div><div class="rio-dmg-lbl">${L('Dano em area (Hoje → Sugerido)', 'Area DPS (Now → Suggested)')}</div><strong style="font-size:12.5px;">${fmtCompactNumber(curAreaTotal)}/s → <span style="color:#8af0ab;">${fmtCompactNumber(sugAreaTotal)}/s</span></strong> <span class="rio-gain" style="font-size:9.5px;padding:1px 6px;">+${abGainPct}%</span></div>
+        <span class="rio-badge ${holdCount === ab.suggested.heroRows.length ? 'ok' : 'warn'}">${holdCount}/${ab.suggested.heroRows.length} ${L('aguentam', 'hold')}</span>
+      </div>
+      <div class="rio-sub" style="margin-top:3px;">${L('Abates/min', 'Kills/min')}: <strong>${k.commonPerMinCurrent} → ${k.commonPerMin}</strong></div>
+    </div>`;
     return `
       <div class="rio-step">
         <div class="rio-step-hdr"><div class="rio-step-title"><span class="rio-num">1</span><span>${L('Pesadelo e Abismo', 'Nightmare & Abyss')}</span></div><button class="rio-btn" data-act="refresh">${L('Atualizar', 'Refresh')}</button></div>
@@ -3404,6 +3672,7 @@
       </div>
       <div class="rio-step result">
         <div class="rio-step-hdr"><div class="rio-step-title"><span class="rio-num">2</span><span>${L('Resultado', 'Result')}</span></div></div>
+        ${abSumHtml}
         <div class="rio-grid2" style="margin-bottom:6px;">
           <div class="rio-kpi"><div class="rio-sub">${L('Comuns/min', 'Common/min')}</div><strong>${k.commonPerMin}</strong></div>
           <div class="rio-kpi"><div class="rio-sub">${L('Por comum', 'Per mob')}</div><strong>${k.secPerCommon}s</strong></div>
@@ -3670,8 +3939,8 @@
     captureAccountInventorySnapshot, classifyEquipSwapSafety, classifyItemSafety, discoverGameEsmUrl, encodeBuilderHashAsync, evaluateLocalCatalogStatus,
     executeNativeGamePlanAsync, executeNativeGemsPlanAsync, extractActiveBazarUidSet, findActiveSaveKey, flushInventoryIndexSync, fmtCompactNumber, formatItemLabel,
     getCatalogStatus: () => STATE.catalogStatus, getItemAwakening, getItemMarcos, getLastCatalogSyncRejection: () => STATE.lastCatalogSyncRejection,
-    getLastStorageAudit: () => STATE.lastStorageAudit, getNormalizedLocalCatalog, getPickedHeroIds, getSaveSource: () => STATE.saveSource, getWhoGoesMode,
-    inferItemSlotAndKind, isCardCompatibleWithSlot, isItemListedInBazar, loadGameEsmModuleAsync, openOfficialBuilderForTeam, planLooseGemsForTeam,
+    getLastStorageAudit: () => STATE.lastStorageAudit, getNormalizedLocalCatalog, getPickedHeroIds, getSaveSource: () => STATE.saveSource, getWhoGoesMode, humanRarity, humanRole, humanStatName,
+    inferItemSlotAndKind, isCardCompatibleWithSlot, isItemListedInBazar, loadGameEsmModuleAsync, localizeItemName, openOfficialBuilderForTeam, planLooseGemsForTeam,
     readSaveReadOnly, resolveCatalogTargetProfile, resolveExactGameRpc, resolveItemWeaponMeta, resolveNativeGameStore, setNormalizedLocalCatalog, setWhoGoesMode,
     simulateAbyssNightmareMap, simulateQuartets, togglePickedHeroId, verifyAccountInventorySnapshot, verifyCommittedSaveReadback, teardown,
     getLicenseInfo: () => STATE.licenseInfo,
