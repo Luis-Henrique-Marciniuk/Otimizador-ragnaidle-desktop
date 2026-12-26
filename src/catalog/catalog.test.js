@@ -1325,8 +1325,227 @@ function runTests() {
     console.log('PASS 16: v1.1.4 (Correr atras blocks ghost/common, includes curated past #40, 100% PT-BR/EN localization) verified');
   }
 
+  // 17) v1.1.5: Exhaustive gem extraction + Builder #z gem encoding + raw awakenTraits + keys-only sampleGemShape diagnostic
+  {
+    const gemSave = makeSampleSave({
+      heroes: [
+        {
+          id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', gender: 'f', baseLevel: 175,
+          stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+          equip: {
+            armor: {
+              uid: 'eq_a', aegis: 'Green_Operation_Coat_Cobica', slot: 'armor', refine: 20, awaken: 10,
+              awakenTraits: ['dmg_red', 'dmg_red', 'dmg_red'], identified: true, cards: ['Natal_Hatii_Card'], gemSlots: 3,
+              gemas: [
+                { raridade: 'lendário', atributos: [{ s: 'atk_pct', v: 6 }, { s: 'chefe', v: 8 }] },
+                { rarity: 'epic', stats: [{ stat: 'hp_pct', val: 5 }, { stat: 'str', val: 4 }] },
+                { rarity: 'mítico', afixos: { critdmg: 14, tam_large: 7 } },
+              ],
+            },
+            rightHand: {
+              uid: 'eq_w', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', refine: 20, awaken: 10,
+              awakenTraits: ['dot_mastery', 'dot_mastery', 'dot_mastery'], identified: true, cards: ['Strouf_Card'], gemSlots: 2,
+              gemas: ['gem_uid_ref'],
+            },
+            shoes: {
+              uid: 'eq_s', aegis: 'Beach_Sandals', slot: 'shoes', refine: 10, awaken: 0, identified: true, cards: [], gemSlots: 1, gemas: [],
+            },
+          },
+        },
+        { id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+        { id: 'h_rg', name: 'Pato', job: 'Royal Guard', classKey: 'Swordman|B|third', role: 'tank', baseLevel: 175, stats: { vit: 130, str: 60 }, equip: {} },
+      ],
+      inventory: [
+        { uid: 'gem_uid_ref', kind: 'gema', rarity: 'legendary', lines: [['dot_mastery', 9], ['str', 6]], identified: true },
+        { uid: 'loose_gem_pt', kind: 'gema', raridade: 'épico', subs: [{ key: 'dano_perto', value: 5 }], identified: true },
+      ],
+    });
+    const env = createOptimizerSandbox(gemSave);
+    const { dbg } = env;
+    const invMap = dbg.flushInventoryIndexSync(gemSave);
+
+    // Direct extractGemLines checks for all 5 formats
+    const plain = (x) => JSON.parse(JSON.stringify(x));
+    const g1 = dbg.extractGemLines({ raridade: 'lendário', atributos: [{ s: 'atk_pct', v: 6 }, { s: 'chefe', v: 8 }] }, invMap);
+    assert.strictEqual(g1.rarity, 'legendary');
+    assert.deepStrictEqual(plain(g1.lines), [['atk_pct', 6], ['chefe', 8]]);
+
+    const g2 = dbg.extractGemLines({ rarity: 'epic', stats: [{ stat: 'hp_pct', val: 5 }, { stat: 'str', val: 4 }] }, invMap);
+    assert.strictEqual(g2.rarity, 'epic');
+    assert.deepStrictEqual(plain(g2.lines), [['hp_pct', 5], ['str', 4]]);
+
+    const g3 = dbg.extractGemLines({ rarity: 'mítico', afixos: { critdmg: 14, tam_large: 7 } }, invMap);
+    assert.strictEqual(g3.rarity, 'mythic');
+    assert.deepStrictEqual(plain(g3.lines), [['critdmg', 14], ['tam_large', 7]]);
+
+    const g4 = dbg.extractGemLines('gem_uid_ref', invMap);
+    assert.strictEqual(g4.rarity, 'legendary');
+    assert.deepStrictEqual(plain(g4.lines), [['dot_mastery', 9], ['str', 6]]);
+
+    const g5 = dbg.extractGemLines(['legendary', [['flee', 12], ['hp_pct', 5]]], invMap);
+    assert.strictEqual(g5.rarity, 'legendary');
+    assert.deepStrictEqual(plain(g5.lines), [['flee', 12], ['hp_pct', 5]]);
+
+    // Builder payload round-trip
+    const sim = dbg.buildDetailedSimulationReport(gemSave, { mode: 'wb_morroc', force: true });
+    const payload = dbg.buildOfficialBuilderPayload(gemSave, sim);
+    const h0 = payload.b[0];
+    const armor = h0.e.find((it) => it[0] === 'armor');
+    const weap = h0.e.find((it) => it[0] === 'rightHand');
+    const shoes = h0.e.find((it) => it[0] === 'shoes');
+    assert.ok(armor && Array.isArray(armor[6]) && armor[6].length === 3, 'Armor must encode all 3 socketed gems in Builder #z');
+    assert.strictEqual(armor[6][0][0], 'legendary');
+    assert.strictEqual(armor[6][2][0], 'mythic');
+    assert.ok(weap && Array.isArray(weap[5]) && weap[5][0] === 'dot_mastery', 'Raw awakenTraits must be preserved verbatim at index 5');
+    assert.ok(weap && Array.isArray(weap[6]) && weap[6].length >= 1, 'Weapon gem UID ref must resolve into Builder #z gems');
+    assert.strictEqual(weap[6][0][0], 'legendary');
+    assert.ok(shoes && (shoes.length === 5 || (shoes.length === 7 && shoes[6].length >= 1)), 'Shoes must trim empty trailing arrays cleanly or include planned loose gem');
+
+    // Keys-only sampleGemShape in diagnostics (no values/UIDs leaked)
+    const diag = JSON.parse(dbg.buildDriftDiagnosticJson());
+    assert.ok(diag.sampleGemShape && diag.sampleGemShape.src === 'equipped' && diag.sampleGemShape.type === 'object');
+    assert.ok(Array.isArray(diag.sampleGemShape.keys) && diag.sampleGemShape.keys.includes('raridade'));
+
+    passed++;
+    console.log('PASS 17: v1.1.5 (exhaustive gem extraction, Builder #z gem encoding, raw awakenTraits, sampleGemShape diag) verified');
+  }
+
+  // 18) Official card-and-combat-rules.json ingestion, exact save v3 gem/loadout/homun/ascEm Builder #z & combat rules
+  {
+    const dir = makeTempDir('rio-cat-p18-');
+    const outFile = path.join(dir, 'norm18.json');
+    try {
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          monsters: [{ id: 1002, name: 'Satan Morocc', hp: 1000000, def: 150, mdef: 120, element: 'shadow', race: 'demon', size: 'large', isBoss: true }],
+          items: {
+            Red_Ether_Bag_Cobica: { id: 100, aegis: 'Red_Ether_Bag_Cobica', name: 'Red Ether Bag', type: 'Weapon', loc: 'Right_Hand', atk: 350, rarity: 'mythic' },
+          },
+          cards: [{ id: 4001, aegis: 'Test_Card', name: 'Test Card', type: 'Card', loc: 'Armor' }],
+          skills: [
+            { skill_id: 'GN_CARTCANNON', name: 'Cart Cannon', classId: 'geneticist', max_lv: 5, cooldown_s: 1.5, base_mod_pct: 400, per_level_pct: 100, element: 'neutral', hits: 1 },
+          ],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'card-and-combat-rules.json'), JSON.stringify({
+        petTables: [{
+          file: 'gamedata-test.js',
+          exportKey: 'kP',
+          data: {
+            Deviling_Pet: { name: 'Deviling', buffs: { archetype: 0.1, moveSpeed: 0.1 } },
+            Deviruchi_Pet: { name: 'Deviruchi', buffs: { crit: 5, critDmg: 0.1 } },
+          },
+        }],
+        cardEffects: {
+          Test_Card: { identified: false, atk_pct: 5 },
+        },
+      }), 'utf8');
+
+      const bundle = loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.ok(bundle.combatRules && bundle.combatRules.pets && bundle.combatRules.pets.Deviling_Pet, 'combatRules.pets.Deviling_Pet must be loaded');
+      assert.strictEqual(bundle.combatRules.pets.Deviling_Pet.buffs.archetype, 0.1);
+      assert.ok(diskRaw.combatRules && diskRaw.combatRules.pets && diskRaw.combatRules.pets.Deviling_Pet, 'Compact disk JSON must preserve combatRules');
+      assert.strictEqual(diskRaw.domains.cards.entries[0].stats.atk_pct, 5, 'Real cardEffects stats must merge into card entries');
+
+      // Real save v3 hero shape from card-and-combat-rules.json saveShapeSample
+      const v3Gem = { l: [{ s: 'sp_pct', v: 7 }, { s: 'matk_pct', v: 3 }], n: 0, r: 'epic', t: 'acessorio', b: 1, p: true };
+      const v3EmptyGem = { l: [], n: 15, r: 'rare', t: 'escudo', b: 1 };
+      const v3DpsGem = { l: [{ s: 'chefe', v: 8 }, { s: 'atk_pct', v: 6 }], n: 0, r: 'legendary', t: 'arma' };
+
+      const baseHero = {
+        id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+        ascensions: 1, ascEm: 1794481940380,
+        stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+        equip: {
+          rightHand: {
+            uid: 'eq_w', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', atk: 350, refine: 20, awaken: 10,
+            awakenTraits: ['dot_mastery', 'dot_mastery', 'dot_mastery'], identified: true, cards: [], gemSlots: 2,
+            gemas: [v3DpsGem],
+          },
+          acc1: {
+            uid: 'eq_a1', aegis: 'Ring_', slot: 'acc1', refine: 10, awaken: 0, identified: true, cards: [], gemSlots: 1,
+            gemas: [v3Gem],
+          },
+          leftHand: {
+            uid: 'eq_lh', aegis: 'Guard', slot: 'leftHand', refine: 10, awaken: 0, identified: true, cards: [], gemSlots: 1,
+            gemas: [v3EmptyGem],
+          },
+        },
+        loadout: {
+          cores: ['GN_CARTCANNON', 'GN_CARTTORNADO', 'GN_SUMMONPLANT'],
+          supports: ['GN_HELLPLANT', 'GN_MERCHMASTERY'],
+          passives: ['GN_CHEMMASTERY', 'GN_PLANTMASTERY', 'GN_CALLHOMUN'],
+          levels: { GN_CARTCANNON: 5, GN_CALLHOMUN: 5 },
+          companion: { homun: { species: 'eleanor', pratos: { eleanor: { Meat: 80 } } } },
+        },
+        pet: { uid: 'pet1', aegis: 'Deviling_Pet', kind: 'pet', identified: true },
+      };
+
+      const v3Save = makeSampleSave({
+        heroes: [
+          baseHero,
+          { id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+          { id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175, stats: { vit: 130, int: 130, dex: 130 }, equip: {} },
+          { id: 'h_rg', name: 'Pato', job: 'Royal Guard', classKey: 'Swordman|B|third', role: 'tank', baseLevel: 175, stats: { vit: 130, str: 60 }, equip: {} },
+        ],
+        inventory: [],
+      });
+
+      const { dbg } = createOptimizerSandbox(v3Save);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+      const invMap = dbg.flushInventoryIndexSync(v3Save);
+      const plain = (x) => JSON.parse(JSON.stringify(x));
+
+      // 1) Exact save v3 gem extraction (no b/n/p/t leaks)
+      const parsedGem = dbg.extractGemLines(v3Gem, invMap);
+      assert.strictEqual(parsedGem.rarity, 'epic');
+      assert.strictEqual(parsedGem.tipo, 'acessorio');
+      assert.deepStrictEqual(plain(parsedGem.lines), [['sp_pct', 7], ['matk_pct', 3]]);
+
+      const parsedEmpty = dbg.extractGemLines(v3EmptyGem, invMap);
+      assert.strictEqual(parsedEmpty.lines.length, 0, 'Empty save v3 gem must NOT leak metadata keys b/n');
+
+      // 2) scoreItemForHero reflects gem lines
+      const weapNoGem = Object.assign({}, baseHero.equip.rightHand, { gemas: [] });
+      const scWithGem = dbg.scoreItemForHero(baseHero, baseHero.equip.rightHand, 'rightHand');
+      const scNoGem = dbg.scoreItemForHero(baseHero, weapNoGem, 'rightHand');
+      assert.ok(scWithGem > scNoGem + 100, `Expected gem lines to significantly boost score (${scWithGem} vs ${scNoGem})`);
+
+      // 3) Builder #z payload fixes (o, l, y, q)
+      const sim = dbg.buildDetailedSimulationReport(v3Save, { mode: 'wb_morroc', force: true });
+      const payload = dbg.buildOfficialBuilderPayload(v3Save, sim);
+      const h0 = payload.b[0];
+      assert.ok(h0.o && Array.isArray(h0.o.c) && h0.o.c.includes('GN_CARTCANNON'), 'Builder o.c must populate from plural loadout.cores');
+      assert.ok(h0.o && Array.isArray(h0.o.s) && h0.o.s.includes('GN_HELLPLANT'), 'Builder o.s must populate from plural loadout.supports');
+      assert.ok(h0.o && Array.isArray(h0.o.p) && h0.o.p.includes('GN_CALLHOMUN'), 'Builder o.p must populate from plural loadout.passives');
+      assert.deepStrictEqual(plain(h0.l), [1, 0, 0, 0], 'Builder l must NOT contain Unix timestamp ascEm');
+      assert.deepStrictEqual(plain(h0.y), { h: ['eleanor', 230] }, 'Builder y.h must resolve homunculus level 230 (never 1)');
+      assert.strictEqual(h0.q, 'Deviling_Pet');
+
+      // 4) Real combat rules boost DPS (Deviling_Pet + awakenTraits + loadout.cores + homun)
+      const bareHero = Object.assign({}, baseHero, {
+        pet: null,
+        equip: {
+          rightHand: Object.assign({}, baseHero.equip.rightHand, { awakenTraits: [], gemas: [] }),
+        },
+        loadout: null,
+      });
+      const simBare = dbg.buildDetailedSimulationReport(makeSampleSave({ heroes: [bareHero, ...v3Save.heroes.slice(1)], inventory: [] }), { mode: 'wb_morroc', force: true });
+      const fullHeroDps = sim.proposedTeamSlots.find((s) => s.heroId === 'h_gen').beforeDpsEst;
+      const bareHeroDps = simBare.proposedTeamSlots.find((s) => s.heroId === 'h_gen').beforeDpsEst;
+      assert.ok(fullHeroDps > bareHeroDps, `Expected pet+awakenTraits+loadout DPS (${fullHeroDps}) > bare (${bareHeroDps})`);
+
+      passed++;
+      console.log('PASS 18: Official card-and-combat-rules.json, save v3 gems/loadout/homun/ascEm Builder #z & combat rules verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/16`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/18`);
   });
 }
 

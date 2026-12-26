@@ -85,6 +85,9 @@ function buildCompactSerializableBundle(bundle) {
   if (Array.isArray(bundle.ascensionNodes) && bundle.ascensionNodes.length > 0) {
     outCompact.ascensionNodes = bundle.ascensionNodes;
   }
+  if (bundle.combatRules && typeof bundle.combatRules === 'object') {
+    outCompact.combatRules = bundle.combatRules;
+  }
   return outCompact;
 }
 
@@ -214,6 +217,23 @@ function loadCatalogFromRef(options) {
         status: equipRulesRes.status,
         error: equipRulesRes.error,
         bytes: equipRulesRes.bytes,
+      });
+    }
+  }
+
+  // Optional official card-and-combat-rules.json overlay (petTables / cardEffects)
+  const combatRulesRes = safeReadJsonFile(path.join(refDir, 'card-and-combat-rules.json'));
+  if (combatRulesRes.status !== 'missing') {
+    if (combatRulesRes.ok && combatRulesRes.data && typeof combatRulesRes.data === 'object') {
+      rawDomains.combatRulesRaw = combatRulesRes.data;
+      filesLoaded.push({ domain: 'combatRules', file: 'card-and-combat-rules.json', bytes: combatRulesRes.bytes });
+    } else {
+      truncatedFiles.push({
+        domain: 'combatRules',
+        file: 'card-and-combat-rules.json',
+        status: combatRulesRes.status,
+        error: combatRulesRes.error,
+        bytes: combatRulesRes.bytes,
       });
     }
   }

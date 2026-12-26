@@ -666,6 +666,64 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
     return count > 0 ? out : null;
   }
 
+  // Optional official card-and-combat-rules.json overlay (petTables / cardEffects)
+  const combatRules = { pets: {} };
+  if (isPlainObject(d.combatRules) && isPlainObject(d.combatRules.pets)) {
+    const pKeys = Object.keys(d.combatRules.pets);
+    for (let i = 0; i < pKeys.length; i++) {
+      const pk = pKeys[i];
+      const pv = d.combatRules.pets[pk];
+      if (!isPlainObject(pv)) continue;
+      const buffs = sanitizeStatsMap(pv.buffs || pv);
+      if (Object.keys(buffs).length > 0) {
+        combatRules.pets[pk] = { name: String(pv.name || pk).trim(), buffs };
+      }
+    }
+  }
+  if (isPlainObject(d.combatRulesRaw)) {
+    const cr = d.combatRulesRaw;
+    if (Array.isArray(cr.petTables)) {
+      for (let ti = 0; ti < cr.petTables.length; ti++) {
+        const tbl = cr.petTables[ti];
+        const petData = tbl && isPlainObject(tbl.data) ? tbl.data : null;
+        if (!petData) continue;
+        const pKeys = Object.keys(petData);
+        for (let pi = 0; pi < pKeys.length; pi++) {
+          const pk = pKeys[pi];
+          const pv = petData[pk];
+          if (!isPlainObject(pv)) continue;
+          const buffs = sanitizeStatsMap(pv.buffs);
+          if (Object.keys(buffs).length > 0) {
+            combatRules.pets[pk] = { name: String(pv.name || pk).trim(), buffs };
+          }
+        }
+      }
+    }
+    if (isPlainObject(cr.cardEffects)) {
+      const ceKeys = Object.keys(cr.cardEffects);
+      for (let ci = 0; ci < ceKeys.length; ci++) {
+        const cId = ceKeys[ci];
+        const rawEff = cr.cardEffects[cId];
+        if (!isPlainObject(rawEff)) continue;
+        const filtered = {};
+        const ekList = Object.keys(rawEff);
+        for (let ei = 0; ei < ekList.length; ei++) {
+          const ek = ekList[ei];
+          if (ek === 'identified') continue;
+          const ev = Number(rawEff[ek]);
+          if (Number.isFinite(ev) && ev !== 0) filtered[ek] = ev;
+        }
+        if (Object.keys(filtered).length === 0) continue;
+        const cleanStats = sanitizeStatsMap(filtered);
+        const low = cId.trim().toLowerCase();
+        const cardHit = cards.byId[low] || cards.byId[normalizeKey(cId)];
+        if (cardHit && isPlainObject(cardHit)) {
+          cardHit.stats = Object.assign({}, isPlainObject(cardHit.stats) ? cardHit.stats : {}, cleanStats);
+        }
+      }
+    }
+  }
+
   const fileReport = isPlainObject(fileReportOpt)
     ? fileReportOpt
     : (isPlainObject(src.report) ? src.report : {});
@@ -691,6 +749,7 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
     status,
   };
   if (ascensionNodes.length > 0) outBundle.ascensionNodes = ascensionNodes;
+  if (Object.keys(combatRules.pets).length > 0) outBundle.combatRules = combatRules;
   return outBundle;
 }
 

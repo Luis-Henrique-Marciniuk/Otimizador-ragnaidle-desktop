@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.4
-// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas, Builder #z, 100% PT-BR/EN e Correr atras curado.
+// @version      1.1.5
+// @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas no Builder #z, 100% PT-BR/EN e Correr atras curado.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
 // @run-at       document-idle
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.4';
+  const VERSION = '1.1.5';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -662,6 +662,7 @@
       skills: normDom('skills'),
       gemRanges: normDom('gemRanges'),
       ascensionNodes: Array.isArray(obj.ascensionNodes) ? obj.ascensionNodes : [],
+      combatRules: isPlainObject(obj.combatRules) ? obj.combatRules : { pets: {} },
     };
     const total = normalized.monsters.validCount + normalized.items.validCount + normalized.cards.validCount;
     if (trunc.length > 0) return { ok: false, reason: 'truncated_payload', catalog: normalized, truncatedFiles: trunc };
@@ -794,6 +795,49 @@
     scheduleRender();
   }
 
+  function inspectSampleGemShape(save) {
+    if (!save || typeof save !== 'object') return null;
+    const summarize = (g, src) => {
+      if (g === null || g === undefined) return null;
+      if (typeof g !== 'object') return { src, type: typeof g };
+      if (Array.isArray(g)) {
+        return { src, type: 'array', length: g.length, el0Type: g.length > 0 ? typeof g[0] : 'none' };
+      }
+      const keys = Object.keys(g).slice(0, 20);
+      const arrayKeys = {};
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (Array.isArray(g[k])) {
+          const el = g[k][0];
+          arrayKeys[k] = {
+            len: g[k].length,
+            elType: el === undefined ? 'none' : (Array.isArray(el) ? 'array' : typeof el),
+            elKeys: isPlainObject(el) ? Object.keys(el).slice(0, 10) : [],
+          };
+        }
+      }
+      return { src, type: 'object', keys, arrayKeys };
+    };
+    const heroes = Array.isArray(save.heroes) ? save.heroes : [];
+    for (let h = 0; h < heroes.length; h++) {
+      const eq = heroes[h] && isPlainObject(heroes[h].equip) ? heroes[h].equip : {};
+      const eqKeys = Object.keys(eq);
+      for (let i = 0; i < eqKeys.length; i++) {
+        const it = eq[eqKeys[i]];
+        if (!it || typeof it !== 'object') continue;
+        const gs = Array.isArray(it.gemas) ? it.gemas : (Array.isArray(it.gems) ? it.gems : []);
+        if (gs.length > 0) return summarize(gs[0], 'equipped');
+      }
+    }
+    const inv = Array.isArray(save.inventory) ? save.inventory : [];
+    for (let i = 0; i < inv.length; i++) {
+      const it = inv[i];
+      if (!it || typeof it !== 'object') continue;
+      if (inferItemSlotAndKind(it).category === 'gem') return summarize(it, 'inventory');
+    }
+    return null;
+  }
+
   function buildDriftDiagnosticJson() {
     const audit = STATE.lastStorageAudit || auditGameStorageKeys(STATE.saveKey);
     const catSt = STATE.catalogStatus || evaluateLocalCatalogStatus(STATE.save, STATE.gameModuleCache);
@@ -818,6 +862,7 @@
       partialSimulation: Boolean(catSt.partialSimulation),
       esmStoreLoaded: Boolean(STATE.gameModuleCache),
       bazarProtectedCount: STATE.activeBazarUidSet ? STATE.activeBazarUidSet.size : 0,
+      sampleGemShape: inspectSampleGemShape(STATE.save),
       lastCatalogSyncRejection: STATE.lastCatalogSyncRejection,
       lastAccountSnapshotAudit: STATE.lastAccountSnapshotAudit,
       storageAudit: audit,
@@ -1554,11 +1599,21 @@
   function evaluateHeroArchetype(hero, invMap) {
     const d = getHeroDistributedStats(hero);
     const hasLeft = !!(invMap && resolveEquipEntry(hero, 'leftHand', invMap).item);
-    const skills = hero && isPlainObject(hero.skills) ? Object.keys(hero.skills) : [];
-    const hasPartyBuff = skills.some((k) => PARTY_BUFF_SKILLS.has(String(k).toUpperCase()));
+    const skillKeys = hero && isPlainObject(hero.skills) ? Object.keys(hero.skills) : [];
+    const loadoutSups = hero && isPlainObject(hero.loadout)
+      ? (Array.isArray(hero.loadout.supports) ? hero.loadout.supports : (Array.isArray(hero.loadout.support) ? hero.loadout.support : []))
+      : [];
+    const hasPartyBuff = skillKeys.concat(loadoutSups).some((k) => PARTY_BUFF_SKILLS.has(String(k).toUpperCase()));
     const cid = matchHeroClassId(hero);
     const cls = cid ? RAGNAIDLE_CLASSES.find((c) => c.id === cid) : null;
-    const archId = cls ? cls.nativeArchetype : 'letalidade';
+    const archKeyMap = {
+      INVOCADOR: 'alcateia', LETALIDADE: 'letalidade', COMBO: 'encadear',
+      ELEMENTAL: 'harmonia', GUARDIAO: 'sentinela', REGENCIA: 'regencia',
+    };
+    const explicitArch = hero && isPlainObject(hero.loadout) && hero.loadout.arquetipo
+      ? archKeyMap[String(hero.loadout.arquetipo).trim().toUpperCase()]
+      : '';
+    const archId = explicitArch || (cls ? cls.nativeArchetype : 'letalidade');
     const statMap = { alcateia: 'int', harmonia: 'int', regencia: 'int', letalidade: 'agi', sentinela: 'vit', encadear: 'str' };
     const reqStat = statMap[archId] || 'str';
     const val = num(d[reqStat], 1);
@@ -1568,8 +1623,11 @@
       alcateia: 'Alcateia', harmonia: 'Harmonia', regencia: 'Regencia',
       letalidade: 'Letalidade', sentinela: 'Sentinela', encadear: 'Encadear',
     };
-    const channelPct = active ? Math.min(100, Math.round(((Math.min(130, val) - 40) / 90) * 100)) : 0;
-    return { id: archId, namePt: names[archId] || archId, nameEn: names[archId] || archId, reqStat, floorMet, active, channelPct };
+    const petBuffs = resolveHeroPetBuffs(hero);
+    const petArchPct = num(petBuffs.archetype, 0) * 100;
+    const basePct = active ? Math.min(100, Math.round(((Math.min(130, val) - 40) / 90) * 100)) : 0;
+    const channelPct = active ? Math.min(120, Math.round(basePct + petArchPct)) : 0;
+    return { id: archId, namePt: names[archId] || archId, nameEn: names[archId] || archId, reqStat, floorMet, active, channelPct, petArchBonus: num(petBuffs.archetype, 0) };
   }
 
   const RARITY_SCORE_BONUS = { mythic: 140, legendary: 90, epic: 45, rare: 15 };
@@ -1641,7 +1699,7 @@
     return total;
   }
 
-  function scoreItemForHero(hero, item, slotKey) {
+  function scoreItemForHero(hero, item, slotKey, invMapOpt) {
     if (!hero || !item || typeof item !== 'object') return 0;
     const role = getHeroRole(hero);
     const isMag = isHeroMagicOriented(hero);
@@ -1695,12 +1753,23 @@
     }
 
     let gemScore = 0;
+    const invLookup = invMapOpt || STATE.invIndexMap;
     const gemList = Array.isArray(item.gemas) ? item.gemas : (Array.isArray(item.gems) ? item.gems : []);
     for (let gi = 0; gi < gemList.length; gi++) {
       const gm = gemList[gi];
       if (!gm) continue;
       gemScore += w.gem;
-      if (isPlainObject(gm)) gemScore += scoreEffectMapForHero(isPlainObject(gm.stats) ? gm.stats : gm, w, role, isMag);
+      const parsedGem = extractGemLines(gm, invLookup);
+      if (parsedGem.lines.length > 0) {
+        const gemMap = {};
+        for (let li = 0; li < parsedGem.lines.length; li++) {
+          const lk = parsedGem.lines[li][0];
+          gemMap[lk] = (gemMap[lk] || 0) + parsedGem.lines[li][1];
+        }
+        gemScore += scoreEffectMapForHero(gemMap, w, role, isMag);
+      } else if (isPlainObject(gm)) {
+        gemScore += scoreEffectMapForHero(isPlainObject(gm.stats) ? gm.stats : gm, w, role, isMag);
+      }
     }
 
     const base = statBase + refBaseScale + refine * w.refine + rarityBonus + fxScore + cardScore + gemScore;
@@ -1715,6 +1784,7 @@
   };
 
   const MARCO_COMBAT_BONUSES = {
+    // PT-BR display names
     vigor: { atkpct: 6, matkpct: 6 },
     furia: { critdmg: 12 },
     regencia: { buffpot: 8 },
@@ -1723,43 +1793,185 @@
     espinhos: { hpdmg: 8 },
     letalidade: { crit: 5, critdmg: 8 },
     harmonia: { elemmastery: 8 },
+    // Save v3 canonical awakenTraits keys
+    dot_mastery: { dot_mastery: 8 },
+    crit: { crit: 5 },
+    crit_dmg: { critdmg: 10 },
+    dmg_red: { dmgred: 5 },
+    hp_pct: { hppct: 8 },
+    cdr: { cdr: 4 },
+    buff_pot: { buffpot: 8 },
+    guard_mastery: { guardmastery: 8 },
+    ele_mastery: { elemmastery: 8 },
+    combo_mastery: { skillatkpct: 8 },
+    atk_pct: { atkpct: 6 },
+    matk_pct: { matkpct: 6 },
+    boss_dmg: { bossdmg: 6 },
+    summon_dmg: { summon_dmg: 8 },
+    flee: { flee: 12 },
+    sp_pct: { sp_pct: 6 },
+    def_pierce: { defpierce: 6 },
+    mdef_pierce: { mdefpierce: 6 },
   };
 
-  function extractGemLines(gem) {
+  const FALLBACK_PET_BUFFS = {
+    Deviling_Pet: { archetype: 0.1, moveSpeed: 0.1 },
+    Deviruchi_Pet: { crit: 5, critDmg: 0.1 },
+    Alice_Pet: { critDmg: 0.1 },
+    Natal_Iwin_Pet: { xp: 0.2, critDmg: 0.15, bpXp: 0.25 },
+    Xmas_Smokey_Pet: { buffPotency: 0.05, aspdPct: 0.05, luk: 5 },
+    Garm_Baby_Pet: { drop: 0.1, mvpSpawn: 0.05, crit: 5 },
+    Natal_Anjo_Helheim_Pet: { drop: 0.2, mvpSpawn: 0.1, dmgRed: 0.1, maxHpPct: 0.1, vigorS: 1800 },
+  };
+
+  const ELEMENT_VS_MULT = {
+    holy: { shadow: 1.75, dark: 1.75, undead: 1.75, holy: 0.25 },
+    shadow: { holy: 1.5, shadow: 0.25, undead: 0.0, ghost: 1.0 },
+    dark: { holy: 1.5, dark: 0.25, shadow: 0.25, undead: 0.0 },
+    fire: { earth: 1.75, undead: 1.5, water: 0.5, fire: 0.25 },
+    water: { fire: 1.75, wind: 0.5, water: 0.25 },
+    wind: { water: 1.75, earth: 0.5, wind: 0.25 },
+    earth: { wind: 1.75, fire: 0.5, earth: 0.25 },
+    ghost: { ghost: 1.75, neutral: 1.0 },
+    neutral: { ghost: 0.5 },
+  };
+
+  function resolveHeroPetBuffs(hero) {
+    const aegis = hero && hero.pet && hero.pet.aegis ? String(hero.pet.aegis).trim() : '';
+    if (!aegis) return {};
+    const catPets = STATE.normalizedCatalog && STATE.normalizedCatalog.combatRules && isPlainObject(STATE.normalizedCatalog.combatRules.pets)
+      ? STATE.normalizedCatalog.combatRules.pets
+      : null;
+    if (catPets && catPets[aegis] && isPlainObject(catPets[aegis].buffs)) return catPets[aegis].buffs;
+    return FALLBACK_PET_BUFFS[aegis] || {};
+  }
+
+  function resolveHeroHomunLevel(hero) {
+    const homun = hero && isPlainObject(hero.loadout) && isPlainObject(hero.loadout.companion) && isPlainObject(hero.loadout.companion.homun)
+      ? hero.loadout.companion.homun
+      : null;
+    if (!homun || !homun.species) return 0;
+    const directLv = homun.lv !== undefined ? num(homun.lv, 0) : num(homun.level, 0);
+    if (directLv >= 100) return Math.min(230, Math.round(directLv));
+    const species = String(homun.species).trim();
+    const lvMap = hero.loadout && isPlainObject(hero.loadout.levels) ? hero.loadout.levels : {};
+    const callLv = Math.max(0, Math.round(num(lvMap.GN_CALLHOMUN, 0)));
+    const cap = callLv >= 5 ? 230 : Math.min(230, 100 + callLv * 26);
+    let totalDishes = 0;
+    if (isPlainObject(homun.pratos) && isPlainObject(homun.pratos[species])) {
+      const spPratos = homun.pratos[species];
+      const ks = Object.keys(spPratos);
+      for (let i = 0; i < ks.length; i++) {
+        const v = Number(spPratos[ks[i]]);
+        if (Number.isFinite(v) && v > 0) totalDishes += v;
+      }
+    } else if (num(homun.fed, 0) > 0) {
+      totalDishes = num(homun.fed, 0);
+    }
+    if (totalDishes <= 0) return callLv >= 5 ? 230 : 100;
+    return Math.max(100, Math.min(cap, 100 + Math.round(totalDishes * 2)));
+  }
+
+  function normalizeBuilderRarity(raw) {
+    const low = String(raw || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (low === 'mythic' || low === 'mitico' || low === 'm') return 'mythic';
+    if (low === 'legendary' || low === 'lendario' || low === 'l') return 'legendary';
+    if (low === 'epic' || low === 'epico' || low === 'e') return 'epic';
+    if (low === 'rare' || low === 'raro' || low === 'r') return 'rare';
+    return 'rare';
+  }
+
+  function extractPairsFromArray(arr) {
+    const out = [];
+    if (!Array.isArray(arr)) return out;
+    for (let i = 0; i < arr.length; i++) {
+      const r = arr[i];
+      if (Array.isArray(r) && r.length >= 2 && typeof r[0] === 'string' && Number.isFinite(Number(r[1]))) {
+        const k = r[0].trim().toLowerCase();
+        if (k) out.push([k, Number(r[1])]);
+      } else if (isPlainObject(r)) {
+        const k = r.stat || r.s || r.key || r.k || r.id || r.attr || r.tipo || r.nome;
+        const v = r.val !== undefined ? r.val : (r.value !== undefined ? r.value : (r.v !== undefined ? r.v : (r.n !== undefined ? r.n : (r.amount !== undefined ? r.amount : r.num))));
+        if (k && typeof k === 'string' && Number.isFinite(Number(v)) && Number(v) !== 0) {
+          out.push([k.trim().toLowerCase(), Number(v)]);
+        }
+      }
+    }
+    return out;
+  }
+
+  const GEM_ARRAY_KEYS = [
+    'l', 'lines', 'linhas', 'rolls', 'affixes', 'afixos', 'stats', 'atributos', 'attrs',
+    'subs', 'substats', 'mods', 'modifiers', 'efeitos', 'effects', 'bonuses',
+    'bonus', 'props', 'opts', 'options', 'a',
+  ];
+  const GEM_OBJ_STAT_KEYS = [
+    'stats', 'bonuses', 'affixes', 'afixos', 'atributos', 'attrs',
+    'efeitos', 'effects', 'subs', 'mods',
+  ];
+  const GEM_SKIP_KEYS = new Set([
+    'uid', 'id', 'aegis', 'name', 'nome', 'kind', 'type', 'tipo', 'rarity', 'raridade',
+    'rar', 'grade', 'qualidade', 'tier', 'r', 'refine', 'ref', 'awaken', 'identified',
+    'matfav', 'favorite', 'bazarlisted', 'listed', 'onmarket', 'slot', 'loc', 'target', 'slottype',
+    'level', 'lv', 'createdat', 'updatedat', 'locked', 'seed', 'idx', 'index',
+    'b', 'n', 'p', 't', 'f', 'l',
+  ]);
+
+  function extractGemLines(gem, invMap) {
     if (!gem) return { rarity: 'rare', lines: [], tipo: '' };
+    if (typeof gem === 'string' && invMap && typeof invMap.has === 'function' && invMap.has(gem)) {
+      const meta = invMap.get(gem);
+      if (meta && meta.item) gem = meta.item;
+    }
     if (Array.isArray(gem) && gem.length >= 2) {
-      const rar = String(gem[0] || 'rare').toLowerCase();
-      const rawLines = Array.isArray(gem[1]) ? gem[1] : [];
-      const lines = rawLines
-        .filter((pair) => Array.isArray(pair) && pair.length >= 2 && Number.isFinite(Number(pair[1])))
-        .map((pair) => [String(pair[0]).trim().toLowerCase(), Number(pair[1])]);
+      const rar = normalizeBuilderRarity(gem[0]);
+      const lines = extractPairsFromArray(gem[1]);
       return { rarity: rar, lines, tipo: '' };
     }
     if (isPlainObject(gem)) {
-      const rar = String(gem.rarity || gem.rar || 'rare').toLowerCase();
-      const tipo = String(gem.tipo || gem.slotType || gem.type || '').trim().toLowerCase();
-      const lines = [];
-      const rawLines = Array.isArray(gem.lines) ? gem.lines : (Array.isArray(gem.linhas) ? gem.linhas : (Array.isArray(gem.rolls) ? gem.rolls : (Array.isArray(gem.affixes) ? gem.affixes : null)));
-      if (rawLines) {
-        for (let i = 0; i < rawLines.length; i++) {
-          const r = rawLines[i];
-          if (Array.isArray(r) && r.length >= 2 && Number.isFinite(Number(r[1]))) {
-            lines.push([String(r[0]).trim().toLowerCase(), Number(r[1])]);
-          } else if (isPlainObject(r)) {
-            const k = r.stat || r.s || r.key || r.k;
-            const v = r.val !== undefined ? r.val : (r.value !== undefined ? r.value : r.v);
-            if (k && Number.isFinite(Number(v))) lines.push([String(k).trim().toLowerCase(), Number(v)]);
-          }
+      let outerRar = gem.rarity || gem.raridade || gem.rar || gem.grade || gem.qualidade || gem.tier || gem.r || '';
+      let outerTipo = gem.t || gem.tipo || gem.slotType || gem.target || gem.slot || '';
+      if (isPlainObject(gem.gema) || isPlainObject(gem.gem)) {
+        gem = isPlainObject(gem.gema) ? gem.gema : gem.gem;
+        if (!outerRar) outerRar = gem.rarity || gem.raridade || gem.rar || gem.grade || gem.qualidade || gem.tier || gem.r || '';
+        if (!outerTipo) outerTipo = gem.t || gem.tipo || gem.slotType || gem.target || gem.slot || '';
+      }
+      const rar = normalizeBuilderRarity(outerRar || gem.rarity || gem.raridade || gem.rar || gem.grade || gem.qualidade || gem.tier || gem.r || 'rare');
+      const tipo = String(outerTipo || gem.t || gem.tipo || gem.slotType || gem.target || gem.slot || '').trim().toLowerCase();
+      let lines = [];
+
+      // 1) Known array property keys
+      for (let ki = 0; ki < GEM_ARRAY_KEYS.length; ki++) {
+        const val = gem[GEM_ARRAY_KEYS[ki]];
+        if (!Array.isArray(val) || val.length === 0) continue;
+        const found = extractPairsFromArray(val);
+        if (found.length > 0) { lines = found; break; }
+      }
+
+      // 2) Dynamic scan of any array property on the gem object
+      if (lines.length === 0) {
+        const allKeys = Object.keys(gem);
+        for (let ki = 0; ki < allKeys.length; ki++) {
+          const k = allKeys[ki];
+          if (!Array.isArray(gem[k]) || gem[k].length === 0) continue;
+          const found = extractPairsFromArray(gem[k]);
+          if (found.length > 0) { lines = found; break; }
         }
       }
+
+      // 3) Plain-object nested stats or top-level numeric stat keys
       if (lines.length === 0) {
-        const srcObj = isPlainObject(gem.stats) ? gem.stats : (isPlainObject(gem.bonuses) ? gem.bonuses : gem);
-        const ks = Object.keys(srcObj);
-        const skip = new Set(['uid', 'id', 'aegis', 'name', 'kind', 'type', 'tipo', 'rarity', 'rar', 'tier', 'refine', 'ref', 'awaken', 'identified', 'matfav', 'favorite', 'bazarlisted', 'listed', 'onmarket', 'slot', 'loc']);
+        let srcObj = null;
+        for (let oi = 0; oi < GEM_OBJ_STAT_KEYS.length; oi++) {
+          const cand = gem[GEM_OBJ_STAT_KEYS[oi]];
+          if (isPlainObject(cand) && Object.keys(cand).length > 0) { srcObj = cand; break; }
+        }
+        const targetObj = srcObj || gem;
+        const ks = Object.keys(targetObj);
         for (let i = 0; i < ks.length; i++) {
           const low = ks[i].trim().toLowerCase();
-          if (skip.has(low)) continue;
-          const v = Number(srcObj[ks[i]]);
+          if (GEM_SKIP_KEYS.has(low)) continue;
+          const v = Number(targetObj[ks[i]]);
           if (Number.isFinite(v) && v !== 0) lines.push([low, v]);
         }
       }
@@ -1866,7 +2078,7 @@
         }
       }
 
-      // Socketed gems + virtual planned gems
+      // Socketed gems + virtual planned gems (also track T1 gem cap raises)
       const curGems = Array.isArray(it.gemas) ? it.gemas : (Array.isArray(it.gems) ? it.gems : []);
       const extraGems = (overrideGemsBySlot && Array.isArray(overrideGemsBySlot[sk])) ? overrideGemsBySlot[sk] : [];
       const allGems = curGems.concat(extraGems);
@@ -1874,10 +2086,39 @@
         const gm = allGems[gi];
         if (!gm) continue;
         gemCount++;
-        const parsed = extractGemLines(gm);
-        for (let li = 0; li < parsed.lines.length; li++) addStatBucket(b, parsed.lines[li][0], parsed.lines[li][1]);
+        const parsed = extractGemLines(gm, invMap);
+        for (let li = 0; li < parsed.lines.length; li++) {
+          const gKey = parsed.lines[li][0];
+          const gVal = parsed.lines[li][1];
+          addStatBucket(b, gKey, gVal);
+          if (gKey === 'cdr' && gVal > 0) addStatBucket(b, 'gem_cdr', gVal);
+          else if (gKey === 'def_pierce' && gVal > 0) addStatBucket(b, 'gem_def_pierce', gVal);
+          else if (gKey === 'mdef_pierce' && gVal > 0) addStatBucket(b, 'gem_mdef_pierce', gVal);
+          else if (gKey === 'crit' && gVal > 0) addStatBucket(b, 'gem_crit', gVal);
+        }
       }
     }
+
+    // Pet combat bonuses (official gamedata::kP)
+    const petBuffs = resolveHeroPetBuffs(hero);
+    if (num(petBuffs.luk, 0)) addStatBucket(b, 'luk', num(petBuffs.luk, 0));
+    if (num(petBuffs.crit, 0)) addStatBucket(b, 'crit', num(petBuffs.crit, 0));
+    if (num(petBuffs.critdmg !== undefined ? petBuffs.critdmg : petBuffs.critDmg, 0)) {
+      addStatBucket(b, 'critdmg', num(petBuffs.critdmg !== undefined ? petBuffs.critdmg : petBuffs.critDmg, 0) * 100);
+    }
+    if (num(petBuffs.aspdpct !== undefined ? petBuffs.aspdpct : petBuffs.aspdPct, 0)) {
+      addStatBucket(b, 'aspdpct', num(petBuffs.aspdpct !== undefined ? petBuffs.aspdpct : petBuffs.aspdPct, 0) * 100);
+    }
+    if (num(petBuffs.dmgred !== undefined ? petBuffs.dmgred : petBuffs.dmgRed, 0)) {
+      addStatBucket(b, 'dmgred', num(petBuffs.dmgred !== undefined ? petBuffs.dmgred : petBuffs.dmgRed, 0) * 100);
+    }
+    if (num(petBuffs.maxhppct !== undefined ? petBuffs.maxhppct : petBuffs.maxHpPct, 0)) {
+      addStatBucket(b, 'hppct', num(petBuffs.maxhppct !== undefined ? petBuffs.maxhppct : petBuffs.maxHpPct, 0) * 100);
+    }
+    if (num(petBuffs.buffpotency !== undefined ? petBuffs.buffpotency : petBuffs.buffPotency, 0)) {
+      addStatBucket(b, 'buffpot', num(petBuffs.buffpotency !== undefined ? petBuffs.buffpotency : petBuffs.buffPotency, 0) * 100);
+    }
+    if (num(petBuffs.archetype, 0)) addStatBucket(b, 'pet_archetype', num(petBuffs.archetype, 0) * 100);
 
     // Account Ascension nodes from save.ascension × catalog ascensionNodes
     const asc = save && isPlainObject(save.ascension) ? save.ascension : null;
@@ -1925,6 +2166,12 @@
       hpPct: num(b.hppct, 0) + num(b.hp_pct, 0),
       dmgRed: num(b.dmgred, 0) + num(b.dmg_red, 0),
       redGeral: num(b.redgeral, 0) + num(b.red_geral, 0),
+      summonDmg: num(b.summon_dmg, 0) + num(b.summondmg, 0),
+      gemCdrCap: num(b.gem_cdr, 0),
+      gemDefPierceCap: num(b.gem_def_pierce, 0),
+      gemMdefPierceCap: num(b.gem_mdef_pierce, 0),
+      gemCritCap: num(b.gem_crit, 0),
+      petArchetype: num(b.pet_archetype, 0) / 100,
       cardCount, gemCount,
     };
   }
@@ -1951,39 +2198,70 @@
     const offPct = isMag ? eq.matkPct : eq.atkPct;
     const effectiveAtk = Math.max(120, flatOff * (1 + offPct / 100));
 
-    // Core skill rotation DPS factor from ref/skills.json when available
+    // Core skill rotation DPS factor from ref/skills.json (plural save v3 keys: loadout.cores + loadout.levels)
     let rotDpsFactor = 4.2;
+    let elemVsMul = 1.0;
     const skById = STATE.normalizedCatalog && STATE.normalizedCatalog.skills && STATE.normalizedCatalog.skills.byId ? STATE.normalizedCatalog.skills.byId : null;
-    const core = hero && hero.loadout && Array.isArray(hero.loadout.core) ? hero.loadout.core : [];
+    const loadoutObj = hero && isPlainObject(hero.loadout) ? hero.loadout : {};
+    const core = Array.isArray(loadoutObj.cores) ? loadoutObj.cores : (Array.isArray(loadoutObj.core) ? loadoutObj.core : []);
+    const passives = Array.isArray(loadoutObj.passives) ? loadoutObj.passives : (Array.isArray(loadoutObj.passive) ? loadoutObj.passive : []);
+    const skLevels = isPlainObject(loadoutObj.levels) ? loadoutObj.levels : {};
+    const targetElem = String(tp.element || '').trim().toLowerCase();
+    const cdrCapPct = Math.min(85, 65 + Math.min(20, eq.gemCdrCap));
     if (skById && core.length > 0) {
       let sum = 0;
       let valid = 0;
-      const cdrFrac = Math.min(0.65, Math.max(0, eq.cdr / 100));
+      let elemSum = 0;
+      let elemCnt = 0;
+      const cdrFrac = Math.min(cdrCapPct / 100, Math.max(0, eq.cdr / 100));
       for (let i = 0; i < core.length; i++) {
-        const sk = skById[String(core[i] || '').trim().toLowerCase()];
+        const skId = String(core[i] || '').trim();
+        const sk = skById[skId.toLowerCase()];
         if (!sk) continue;
+        const maxLv = Math.max(1, num(sk.maxLevel, 5));
+        const curLv = num(skLevels[skId], 0) > 0 ? Math.min(maxLv, num(skLevels[skId], maxLv)) : maxLv;
+        const lvScale = 0.5 + 0.5 * (curLv / maxLv);
         const cd = Math.max(0.35, num(sk.cooldown, 2.5) * (1 - cdrFrac));
-        sum += (Math.max(1, num(sk.multiplier, 2.2)) * Math.max(1, num(sk.hits, 1))) / cd;
+        sum += (Math.max(1, num(sk.multiplier, 2.2)) * lvScale * Math.max(1, num(sk.hits, 1))) / cd;
         valid++;
+        const skEl = String(sk.element || '').trim().toLowerCase();
+        if (skEl && targetElem && ELEMENT_VS_MULT[skEl] && ELEMENT_VS_MULT[skEl][targetElem] !== undefined) {
+          elemSum += Math.max(0.25, ELEMENT_VS_MULT[skEl][targetElem]);
+          elemCnt++;
+        }
       }
       if (valid > 0) rotDpsFactor = Math.max(1.5, (sum / valid) * 1.45);
+      if (elemCnt > 0) elemVsMul = Math.max(0.5, Math.min(2.0, elemSum / elemCnt));
     }
 
     const posAtk = Math.max(eq.shortAtk, eq.longAtk);
     const masteryPct = isMag ? eq.elemMastery : eq.dotMastery * 0.6;
     const cardBonusMul = 1 + Math.min(20, eq.cardCount) * 0.04;
     const gemBonusMul = 1 + Math.min(20, eq.gemCount) * 0.025;
-    const critChance = Math.min(1, Math.max(0.05, (10 + effLuk * 0.3 + eq.crit) / 100));
+    const critRateCap = Math.min(1.0, 0.80 + Math.min(0.20, eq.gemCritCap / 100));
+    const critChance = Math.min(critRateCap, Math.max(0.05, (10 + effLuk * 0.3 + eq.crit) / 100));
     const critMul = 1 + critChance * (0.4 + Math.max(0, eq.critDmg) / 100);
     const arch = evaluateHeroArchetype(hero, invMap);
-    const archMul = arch.active ? 1 + (arch.channelPct / 100) * 0.45 : 1.0;
+    const archBaseW = (arch.active ? (Math.min(100, arch.channelPct) / 100) * 0.35 : 0) + num(eq.petArchetype, 0);
+    const archMul = archBaseW > 0 ? (1 + archBaseW) * (1 + archBaseW) : 1.0;
+
+    const homunLv = resolveHeroHomunLevel(hero);
+    const hasSummonSkill = passives.indexOf('GN_CALLHOMUN') >= 0 || core.indexOf('GN_SUMMONPLANT') >= 0;
+    let summonMul = 1.0;
+    if (homunLv >= 100 || hasSummonSkill) {
+      const baseSummon = homunLv >= 100 ? 0.08 + ((homunLv - 100) / 130) * 0.16 : 0.08;
+      const sumW = 1 + Math.max(0, eq.summonDmg) / 100;
+      summonMul = 1 + baseSummon * sumW * sumW;
+    }
+
     const targetDef = Math.max(0, num(isMag ? tp.mdef : tp.def, 180));
-    const pierce = Math.min(95, Math.max(0, isMag ? eq.mdefPierce : eq.defPierce));
+    const pierceCap = Math.min(100, 85 + Math.min(15, isMag ? eq.gemDefPierceCap + eq.gemMdefPierceCap : eq.gemDefPierceCap));
+    const pierce = Math.min(pierceCap, Math.max(0, isMag ? eq.mdefPierce : eq.defPierce));
     const defMit = 1 / (1 + (targetDef * (1 - pierce / 100)) / 300);
 
     const roleMul = role === 'dps' ? 2.4 : (role === 'support' ? 0.52 : 0.42);
     const wbMul = (mode === 'wb_morroc' || mode === 'wb_freya') ? 1.35 : 1.0;
-    const rawDps = effectiveAtk * rotDpsFactor * (1 + eq.skillAtkPct / 100) * (1 + eq.bossDmg / 100) * (1 + eq.raceDmg / 100) * (1 + eq.sizeDmg / 100) * (1 + posAtk / 100) * (1 + masteryPct / 100) * cardBonusMul * gemBonusMul * critMul * archMul * defMit * roleMul * wbMul;
+    const rawDps = effectiveAtk * rotDpsFactor * elemVsMul * (1 + eq.skillAtkPct / 100) * (1 + eq.bossDmg / 100) * (1 + eq.raceDmg / 100) * (1 + eq.sizeDmg / 100) * (1 + posAtk / 100) * (1 + masteryPct / 100) * cardBonusMul * gemBonusMul * critMul * archMul * summonMul * defMit * roleMul * wbMul;
     return Math.max(1, Math.round(rawDps * (1 + Math.min(0, heroIdx))));
   }
 
@@ -2600,7 +2878,7 @@
       const uid = getItemUid(it);
       if (!uid || socketedUids.has(uid)) continue;
       if (!classifyEquipSwapSafety(it, bazarSet).eligible) continue;
-      const parsed = extractGemLines(it);
+      const parsed = extractGemLines(it, invMap);
       looseGems.push({ uid, item: it, rarity: parsed.rarity, lines: parsed.lines, tipo: parsed.tipo });
     }
 
@@ -3155,13 +3433,20 @@
         const aegis = getItemDefId(piece);
         if (!aegis) continue;
         const cards = (Array.isArray(piece.cards) ? piece.cards : []).filter(Boolean).map((c) => (typeof c === 'string' ? c : getItemDefId(c)));
-        const traits = getItemMarcos(piece).map((t) => String(t).toLowerCase());
+        const traits = Array.isArray(piece.awakenTraits)
+          ? piece.awakenTraits.filter(Boolean).map((t) => (typeof t === 'object' ? String(t.trait || t.id || t.name || '') : String(t))).filter(Boolean)
+          : getItemMarcos(piece).map((t) => String(t).toLowerCase());
         const curGems = (Array.isArray(piece.gemas) ? piece.gemas : (Array.isArray(piece.gems) ? piece.gems : [])).filter(Boolean).map((g) => {
-          const pg = extractGemLines(g);
-          return [pg.rarity, pg.lines];
-        });
-        const extraGems = gemSteps.filter((gs) => gs.heroId === ps.heroId && gs.slotKey === sk).map((gs) => gs.gemCompact);
-        e.push([sk, aegis, getItemRefine(piece), getItemAwakening(piece), cards, traits, curGems.concat(extraGems)]);
+          const pg = extractGemLines(g, invMap);
+          return pg.lines.length > 0 ? [pg.rarity, pg.lines] : null;
+        }).filter(Boolean);
+        const extraGems = gemSteps
+          .filter((gs) => gs.heroId === ps.heroId && gs.slotKey === sk && Array.isArray(gs.gemCompact) && Array.isArray(gs.gemCompact[1]) && gs.gemCompact[1].length > 0)
+          .map((gs) => [normalizeBuilderRarity(gs.gemCompact[0]), gs.gemCompact[1]]);
+        const allGems = curGems.concat(extraGems);
+        if (allGems.length > 0) e.push([sk, aegis, getItemRefine(piece), getItemAwakening(piece), cards, traits, allGems]);
+        else if (traits.length > 0) e.push([sk, aegis, getItemRefine(piece), getItemAwakening(piece), cards, traits]);
+        else e.push([sk, aegis, getItemRefine(piece), getItemAwakening(piece), cards]);
       }
 
       const lvSrc = (hero.loadout && isPlainObject(hero.loadout.levels)) ? hero.loadout.levels : (isPlainObject(hero.skills) ? hero.skills : {});
@@ -3169,6 +3454,8 @@
         .map((id) => [id, Math.round(num(lvSrc[id], 0))])
         .filter((p) => p[1] > 0);
 
+      const ascCount = Math.max(1, Math.min(999, Math.round(num(hero.ascensions, 1))));
+      const ascTier = Math.max(0, Math.min(999, Math.round(num(hero.ascAuto !== undefined ? hero.ascAuto : hero.ascTier, 0))));
       const entry = {
         v: 1,
         c: String(hero.classKey || (clsObj ? clsObj.builderKey : 'Swordman|A|third')),
@@ -3176,17 +3463,30 @@
         s: [d.str, d.agi, d.vit, d.int, d.dex, d.luk],
         e,
         k,
-        l: [Math.max(1, Math.round(num(hero.ascensions, 1))), Math.round(num(hero.ascAuto, 0)), Math.round(num(hero.ascEm, 0)), 0],
+        l: [ascCount, ascTier, 0, 0],
         x: ascPairs,
       };
       if (isPlainObject(hero.loadout)) {
         const o = {};
-        if (Array.isArray(hero.loadout.core) && hero.loadout.core.length) o.c = hero.loadout.core.slice();
-        if (Array.isArray(hero.loadout.support) && hero.loadout.support.length) o.s = hero.loadout.support.slice();
-        if (Array.isArray(hero.loadout.passive) && hero.loadout.passive.length) o.p = hero.loadout.passive.slice();
+        const coreArr = Array.isArray(hero.loadout.cores) ? hero.loadout.cores : (Array.isArray(hero.loadout.core) ? hero.loadout.core : []);
+        const supArr = Array.isArray(hero.loadout.supports) ? hero.loadout.supports : (Array.isArray(hero.loadout.support) ? hero.loadout.support : []);
+        const pasArr = Array.isArray(hero.loadout.passives) ? hero.loadout.passives : (Array.isArray(hero.loadout.passive) ? hero.loadout.passive : []);
+        if (coreArr.length) o.c = coreArr.slice();
+        if (supArr.length) o.s = supArr.slice();
+        if (pasArr.length) o.p = pasArr.slice();
         if (Object.keys(o).length) entry.o = o;
-        if (hero.loadout.companion && hero.loadout.companion.homun && hero.loadout.companion.homun.species) {
-          entry.y = { h: [String(hero.loadout.companion.homun.species), Math.max(1, Math.round(num(hero.loadout.companion.homun.level, 1)))] };
+        const comp = isPlainObject(hero.loadout.companion) ? hero.loadout.companion : null;
+        if (comp) {
+          const yObj = {};
+          if (comp.homun && comp.homun.species) {
+            const hLv = resolveHeroHomunLevel(hero);
+            yObj.h = [String(comp.homun.species), hLv >= 100 ? hLv : 100];
+          }
+          if (typeof comp.elem === 'string' && comp.elem) yObj.elem = comp.elem;
+          if (typeof comp.turret === 'string' && comp.turret) yObj.turret = comp.turret;
+          if (typeof comp.brisa === 'string' && comp.brisa) yObj.brisa = comp.brisa;
+          if (typeof comp.talisma === 'string' && comp.talisma) yObj.talisma = comp.talisma;
+          if (Object.keys(yObj).length) entry.y = yObj;
         }
       }
       if (hero.pet && hero.pet.aegis) entry.q = String(hero.pet.aegis);
@@ -3937,11 +4237,11 @@
     analyzeEquipOptimizations, applyPlanWithScopeAsync, buildAbyssNightmarePlan, buildCardReleaseAndSwapPlan, buildCovilThreePhasePlan, buildDeckRotationPlan,
     buildDetailedSimulationReport, buildDriftDiagnosticJson, buildOfficialBuilderPayload, buildWorldAndGuildBossPlan, callGameAllowedAction, canHeroEquipItem,
     captureAccountInventorySnapshot, classifyEquipSwapSafety, classifyItemSafety, discoverGameEsmUrl, encodeBuilderHashAsync, evaluateLocalCatalogStatus,
-    executeNativeGamePlanAsync, executeNativeGemsPlanAsync, extractActiveBazarUidSet, findActiveSaveKey, flushInventoryIndexSync, fmtCompactNumber, formatItemLabel,
+    executeNativeGamePlanAsync, executeNativeGemsPlanAsync, extractActiveBazarUidSet, extractGemLines, findActiveSaveKey, flushInventoryIndexSync, fmtCompactNumber, formatItemLabel,
     getCatalogStatus: () => STATE.catalogStatus, getItemAwakening, getItemMarcos, getLastCatalogSyncRejection: () => STATE.lastCatalogSyncRejection,
     getLastStorageAudit: () => STATE.lastStorageAudit, getNormalizedLocalCatalog, getPickedHeroIds, getSaveSource: () => STATE.saveSource, getWhoGoesMode, humanRarity, humanRole, humanStatName,
     inferItemSlotAndKind, isCardCompatibleWithSlot, isItemListedInBazar, loadGameEsmModuleAsync, localizeItemName, openOfficialBuilderForTeam, planLooseGemsForTeam,
-    readSaveReadOnly, resolveCatalogTargetProfile, resolveExactGameRpc, resolveItemWeaponMeta, resolveNativeGameStore, setNormalizedLocalCatalog, setWhoGoesMode,
+    readSaveReadOnly, resolveCatalogTargetProfile, resolveExactGameRpc, resolveItemWeaponMeta, resolveNativeGameStore, scoreItemForHero, setNormalizedLocalCatalog, setWhoGoesMode,
     simulateAbyssNightmareMap, simulateQuartets, togglePickedHeroId, verifyAccountInventorySnapshot, verifyCommittedSaveReadback, teardown,
     getLicenseInfo: () => STATE.licenseInfo,
   };
