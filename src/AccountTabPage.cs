@@ -175,6 +175,67 @@ namespace RagnaIdleDesktop
             }
         }
 
+        public string LicenseExpiresAtRaw
+        {
+            get { return _licenseResult != null ? (_licenseResult.ExpiresAt ?? string.Empty) : string.Empty; }
+        }
+
+        public string LicenseStatusCode
+        {
+            get { return _licenseResult != null ? (_licenseResult.StatusCode ?? string.Empty) : "missing"; }
+        }
+
+        public DateTime? LicenseExpiresAtUtc
+        {
+            get
+            {
+                if (_licenseResult == null || string.IsNullOrEmpty(_licenseResult.ExpiresAt))
+                {
+                    return null;
+                }
+                DateTime expiresUtc;
+                if (DateTime.TryParse(
+                    _licenseResult.ExpiresAt,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                    out expiresUtc))
+                {
+                    return expiresUtc;
+                }
+                return null;
+            }
+        }
+
+        public string FormatLicenseRemaining(string lang)
+        {
+            bool isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
+            if (!IsLicenseValid)
+            {
+                string code = LicenseStatusCode;
+                if (code == "expired") return isEn ? "Expired" : "Expirada";
+                if (code == "revoked") return isEn ? "Revoked" : "Revogada";
+                return isEn ? "Pending" : "Pendente";
+            }
+            DateTime? exp = LicenseExpiresAtUtc;
+            if (!exp.HasValue) return isEn ? "Active" : "Ativa";
+            TimeSpan rem = exp.Value - DateTime.UtcNow;
+            if (rem <= TimeSpan.Zero) return isEn ? "Expired" : "Expirada";
+            if (rem.TotalDays >= 1.0)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0}d {1}h", (int)Math.Floor(rem.TotalDays), rem.Hours);
+            }
+            if (rem.TotalHours >= 1.0)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0}h {1}m", (int)Math.Floor(rem.TotalHours), rem.Minutes);
+            }
+            return "< 1h";
+        }
+
+        public async Task RevalidateLicenseAsync()
+        {
+            await EvaluateLicenseAndSyncAsync();
+        }
+
         private static bool IsLicenseResultExpired(LicenseValidationResult res)
         {
             if (res == null || string.IsNullOrEmpty(res.ExpiresAt))
@@ -457,6 +518,7 @@ namespace RagnaIdleDesktop
                 + ",\"sha256\":" + _json.Serialize(_lastLoadedScriptSha ?? string.Empty) + "}";
             PostHostMessage(envelope);
             TryPushNormalizedCatalogSync();
+            PushLicenseStatusSync();
         }
 
         public async Task ReloadPageAsync(string appDir)
@@ -536,6 +598,32 @@ namespace RagnaIdleDesktop
             payload["failureReason"] = diag.FailureReason ?? string.Empty;
             string envelope = "{\"source\":\"rio_host\",\"type\":\"update_diag_sync\",\"diag\":" + _json.Serialize(payload) + "}";
             PostHostMessage(envelope);
+        }
+
+        private void PushLicenseStatusSync()
+        {
+            try
+            {
+                DateTime? exp = LicenseExpiresAtUtc;
+                long remainingSeconds = 0;
+                if (IsLicenseValid && exp.HasValue)
+                {
+                    double secs = (exp.Value - DateTime.UtcNow).TotalSeconds;
+                    remainingSeconds = secs > 0 ? (long)Math.Floor(secs) : 0;
+                }
+                Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
+                payload["isValid"] = IsLicenseValid;
+                payload["statusCode"] = LicenseStatusCode;
+                payload["expiresAt"] = LicenseExpiresAtRaw;
+                payload["remainingSeconds"] = remainingSeconds;
+                payload["labelPt"] = FormatLicenseRemaining("pt-BR");
+                payload["labelEn"] = FormatLicenseRemaining("en");
+                string envelope = "{\"source\":\"rio_host\",\"type\":\"license_status_sync\",\"license\":" + _json.Serialize(payload) + "}";
+                PostHostMessage(envelope);
+            }
+            catch
+            {
+            }
         }
 
         private void TryPushNormalizedCatalogSync()

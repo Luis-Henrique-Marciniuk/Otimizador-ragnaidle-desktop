@@ -39,7 +39,7 @@ namespace RagnaIdleDesktop
         private readonly HubPillButton _checkUpdateBtn;
         private readonly HubPillButton _autoUpdateBtn;
         private readonly HubPillButton _langBtn;
-        private readonly HubPillButton _queueBtn;
+        private readonly HubPillButton _licenseBtn;
         private readonly HubPillButton _exitBtn;
         private readonly Panel _updateBanner;
         private readonly Label _updateBannerLabel;
@@ -57,6 +57,7 @@ namespace RagnaIdleDesktop
         private readonly Timer _updateTimer;
         private readonly Timer _reloadDebounceTimer;
         private readonly Timer _deferredReloadTimer;
+        private readonly Timer _licenseUiTimer;
         private FileSystemWatcher _fileWatcher;
 
         private readonly Font _uiFont;
@@ -489,8 +490,15 @@ namespace RagnaIdleDesktop
                 Color.FromArgb(196, 228, 255));
             _langBtn.Click += OnToggleLanguageClick;
 
-            _queueBtn = new HubPillButton("Fila: 0", _uiBoldFont, 32, 11, 70);
-            _queueBtn.Click += OnQueueButtonClick;
+            _licenseBtn = new HubPillButton("Licenca: --", _uiBoldFont, 32, 11, 96);
+            _licenseBtn.Click += async delegate
+            {
+                if (_activeTab != null)
+                {
+                    await _activeTab.RevalidateLicenseAsync();
+                    UpdateHubVisuals();
+                }
+            };
 
             _exitBtn = new HubPillButton("Sair", _uiFont, 32, 11, 52);
             _exitBtn.Margin = new Padding(2, 6, 4, 6);
@@ -506,7 +514,7 @@ namespace RagnaIdleDesktop
             _controlsFlow.Controls.Add(_checkUpdateBtn);
             _controlsFlow.Controls.Add(_autoUpdateBtn);
             _controlsFlow.Controls.Add(_langBtn);
-            _controlsFlow.Controls.Add(_queueBtn);
+            _controlsFlow.Controls.Add(_licenseBtn);
             _controlsFlow.Controls.Add(_exitBtn);
 
             _tabsFlow = new FlowLayoutPanel();
@@ -660,6 +668,11 @@ namespace RagnaIdleDesktop
                     await ExecutePendingScriptHotReloadAsync();
                 }
             };
+
+            _licenseUiTimer = new Timer();
+            _licenseUiTimer.Interval = 60 * 1000;
+            _licenseUiTimer.Tick += delegate { UpdateHubVisuals(); };
+            _licenseUiTimer.Start();
 
             Shown += OnMainFormShown;
         }
@@ -835,38 +848,64 @@ namespace RagnaIdleDesktop
                     Color.FromArgb(242, 182, 192));
             }
 
-            if (pendingCount > 0)
+            bool isEn = string.Equals(_lang, "en", StringComparison.OrdinalIgnoreCase);
+            string licRem = _activeTab != null ? _activeTab.FormatLicenseRemaining(_lang) : (isEn ? "Pending" : "Pendente");
+            _licenseBtn.Text = (isEn ? "License: " : "Licenca: ") + licRem;
+            if (_activeTab != null && _activeTab.IsLicenseValid && _activeTab.LicenseExpiresAtUtc.HasValue)
             {
-                _queueBtn.Text = I18n.Format(_lang, "badge.pending.n", pendingCount);
-                _queueBtn.SetPalette(
-                    Color.FromArgb(88, 62, 18),
-                    Color.FromArgb(114, 80, 24),
-                    ColGold,
-                    Color.FromArgb(255, 224, 140));
-                _toolTip.SetToolTip(_queueBtn, I18n.Format(_lang, "tip.queue.pending", pendingCount, string.IsNullOrEmpty(pendingSummary) ? "-" : pendingSummary));
+                DateTime expUtc = _activeTab.LicenseExpiresAtUtc.Value;
+                TimeSpan rem = expUtc - DateTime.UtcNow;
+                if (rem.TotalDays > 7.0)
+                {
+                    _licenseBtn.SetPalette(
+                        Color.FromArgb(22, 68, 46),
+                        Color.FromArgb(28, 86, 58),
+                        Color.FromArgb(62, 168, 108),
+                        Color.FromArgb(164, 246, 194));
+                }
+                else if (rem.TotalHours >= 24.0)
+                {
+                    _licenseBtn.SetPalette(
+                        Color.FromArgb(88, 62, 18),
+                        Color.FromArgb(114, 80, 24),
+                        ColGold,
+                        Color.FromArgb(255, 226, 144));
+                }
+                else
+                {
+                    _licenseBtn.SetPalette(
+                        Color.FromArgb(88, 28, 36),
+                        Color.FromArgb(116, 36, 46),
+                        Color.FromArgb(224, 92, 102),
+                        Color.FromArgb(255, 198, 204));
+                }
+                string expLocal = expUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm");
+                _toolTip.SetToolTip(_licenseBtn, isEn
+                    ? "License active until " + expLocal + " (click to revalidate)"
+                    : "Licenca ativa ate " + expLocal + " (clique para revalidar)");
+            }
+            else if (_activeTab != null && (_activeTab.LicenseStatusCode == "expired" || _activeTab.LicenseStatusCode == "revoked"))
+            {
+                _licenseBtn.SetPalette(
+                    Color.FromArgb(88, 28, 36),
+                    Color.FromArgb(116, 36, 46),
+                    Color.FromArgb(224, 92, 102),
+                    Color.FromArgb(255, 198, 204));
+                _toolTip.SetToolTip(_licenseBtn, isEn ? "License expired or revoked (click to revalidate)" : "Licenca expirada ou revogada (clique para revalidar)");
             }
             else
             {
-                _queueBtn.Text = I18n.T(_lang, "badge.pending.zero");
-                _queueBtn.SetPalette(
+                _licenseBtn.SetPalette(
                     ColRoyalSlate,
                     Color.FromArgb(39, 50, 88),
                     Color.FromArgb(62, 76, 124),
-                    Color.FromArgb(174, 182, 206));
-                _toolTip.SetToolTip(_queueBtn, I18n.T(_lang, "tip.queue.empty"));
+                    Color.FromArgb(196, 204, 228));
+                _toolTip.SetToolTip(_licenseBtn, isEn ? "Waiting for active save / license (click to revalidate)" : "Aguardando save ativo / licenca (clique para revalidar)");
             }
 
             _tray.SetAutoUpdateChecked(_autoUpdateEnabled);
             _tray.SetStatusSummary(assistantOn, pendingCount);
             RefreshTabChips();
-        }
-
-        private void OnQueueButtonClick(object sender, EventArgs e)
-        {
-            if (_activeTab != null)
-            {
-                _activeTab.FocusApprovalQueue();
-            }
         }
 
         private void CloseAccountTab(AccountTabPage tab)
@@ -2161,6 +2200,11 @@ namespace RagnaIdleDesktop
             {
                 _deferredReloadTimer.Stop();
                 _deferredReloadTimer.Dispose();
+            }
+            if (_licenseUiTimer != null)
+            {
+                _licenseUiTimer.Stop();
+                _licenseUiTimer.Dispose();
             }
             if (_fileWatcher != null)
             {
