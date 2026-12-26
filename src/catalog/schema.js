@@ -221,7 +221,7 @@ function validateItemCatalog(raw) {
       kind,
       slot,
       loc: e.loc ? String(e.loc).trim() : '',
-      subType: e.subType ? String(e.subType).trim() : '',
+      subType: e.subType ? String(e.subType).trim() : (e.sub ? String(e.sub).trim() : ''),
       rarity: e.rarity ? String(e.rarity).trim().toLowerCase() : '',
       reqLv: Math.max(0, Math.round(toFiniteNumber(e.reqLv, 0))),
       refineable: e.refineable !== false,
@@ -229,6 +229,12 @@ function validateItemCatalog(raw) {
       maxGems: Math.max(0, Math.round(toFiniteNumber(e.maxGems !== undefined ? e.maxGems : e.gemSlots, 0))),
       stats,
     };
+    if (e.onlyClass) rec.onlyClass = String(e.onlyClass).trim();
+    if (e.onlyLine) rec.onlyLine = String(e.onlyLine).trim();
+    if (isPlainObject(e.effects)) {
+      const fx = sanitizeStatsMap(e.effects);
+      if (Object.keys(fx).length > 0) rec.effects = fx;
+    }
     entries.push(rec);
     addLookupAliases(byId, rec, [rec.id, rec.aegis, rec.name, e.defId]);
   }
@@ -539,6 +545,79 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
   const skills = validateSkillCatalog(pickEntriesOrRaw(d.skills || d.skillCatalog));
   const gemRanges = validateGemRangesCatalog(pickEntriesOrRaw(d.gemRanges || d.gems || d.gemCatalog));
 
+  // Optional official equip-rules.json overlay (onlyClass / onlyLine / effects / 28 ascensionNodes)
+  const equipRules = isPlainObject(d.equipRules) ? d.equipRules : null;
+  let ascensionNodes = [];
+  if (equipRules) {
+    const sp = isPlainObject(equipRules.specialItems) ? equipRules.specialItems : null;
+    const spItems = sp && isPlainObject(sp.items) ? sp.items : null;
+    const spEffects = sp && isPlainObject(sp.effects) ? sp.effects : {};
+    if (spItems) {
+      const spKeys = Object.keys(spItems);
+      for (let i = 0; i < spKeys.length; i++) {
+        const aegis = spKeys[i];
+        const ov = spItems[aegis];
+        if (!isPlainObject(ov)) continue;
+        const low = aegis.trim().toLowerCase();
+        const existing = items.byId[low] || items.byId[normalizeKey(aegis)];
+        const fxRaw = isPlainObject(spEffects[aegis]) ? spEffects[aegis] : null;
+        const fxClean = fxRaw ? sanitizeStatsMap(fxRaw) : null;
+        if (existing) {
+          if (ov.onlyClass) existing.onlyClass = String(ov.onlyClass).trim();
+          if (ov.onlyLine) existing.onlyLine = String(ov.onlyLine).trim();
+          if (ov.sub && !existing.subType) existing.subType = String(ov.sub).trim();
+          if (numOk(ov.reqLv) && ov.reqLv > existing.reqLv) existing.reqLv = Math.round(ov.reqLv);
+          if (ov.rarity) existing.rarity = String(ov.rarity).trim().toLowerCase();
+          if (numOk(ov.atk) && ov.atk > 0) existing.stats.atk = ov.atk;
+          if (numOk(ov.matk) && ov.matk > 0) existing.stats.matk = ov.matk;
+          if (fxClean && Object.keys(fxClean).length > 0) existing.effects = fxClean;
+        } else {
+          const stats = {};
+          if (numOk(ov.atk) && ov.atk > 0) stats.atk = ov.atk;
+          if (numOk(ov.matk) && ov.matk > 0) stats.matk = ov.matk;
+          if (numOk(ov.def) && ov.def > 0) stats.def = ov.def;
+          const added = {
+            id: aegis,
+            aegis,
+            name: String(ov.name || aegis).trim(),
+            kind: 'equip',
+            slot: normalizeEquipSlot(ov.slot || ov.loc || (ov.sub ? 'rightHand' : '')),
+            loc: ov.loc ? String(ov.loc).trim() : '',
+            subType: ov.sub ? String(ov.sub).trim() : '',
+            rarity: ov.rarity ? String(ov.rarity).trim().toLowerCase() : '',
+            reqLv: Math.max(0, Math.round(toFiniteNumber(ov.reqLv, 0))),
+            refineable: true,
+            maxCards: Math.max(0, Math.round(toFiniteNumber(ov.slots, 0))),
+            maxGems: 0,
+            stats,
+          };
+          if (ov.onlyClass) added.onlyClass = String(ov.onlyClass).trim();
+          if (ov.onlyLine) added.onlyLine = String(ov.onlyLine).trim();
+          if (fxClean && Object.keys(fxClean).length > 0) added.effects = fxClean;
+          items.entries.push(added);
+          items.validCount = items.entries.length;
+          addLookupAliases(items.byId, added, [added.id, added.aegis, added.name]);
+        }
+      }
+    }
+    if (Array.isArray(equipRules.ascensionNodes)) {
+      ascensionNodes = equipRules.ascensionNodes
+        .filter((n) => isPlainObject(n) && n.id)
+        .map((n) => ({
+          id: String(n.id).trim(),
+          name: String(n.name || n.id).trim(),
+          kind: String(n.kind || 'combat').trim(),
+          ch: String(n.ch || '').trim(),
+          per: toFiniteNumber(n.per, 0),
+          max: Math.max(1, Math.round(toFiniteNumber(n.max, 10))),
+          baseCost: Math.max(1, Math.round(toFiniteNumber(n.baseCost, 5))),
+          step: Math.max(0, Math.round(toFiniteNumber(n.step, 1))),
+        }));
+    }
+  }
+
+  function numOk(v) { return typeof v === 'number' && Number.isFinite(v); }
+
   const fileReport = isPlainObject(fileReportOpt)
     ? fileReportOpt
     : (isPlainObject(src.report) ? src.report : {});
@@ -555,7 +634,7 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
     warnings: status.warnings.slice(),
   };
 
-  return {
+  const outBundle = {
     schemaVersion: 1,
     source: 'ref_local',
     normalizedAt: new Date().toISOString(),
@@ -563,6 +642,8 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
     report,
     status,
   };
+  if (ascensionNodes.length > 0) outBundle.ascensionNodes = ascensionNodes;
+  return outBundle;
 }
 
 module.exports = {

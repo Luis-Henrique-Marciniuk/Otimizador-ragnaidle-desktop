@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.0
+// @version      1.1.1
 // @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, readback de 6 dominios e tempo de licenca ativa.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -550,6 +550,7 @@
       cards: normDom('cards'),
       skills: normDom('skills'),
       gemRanges: normDom('gemRanges'),
+      ascensionNodes: Array.isArray(obj.ascensionNodes) ? obj.ascensionNodes : [],
     };
     const total = normalized.monsters.validCount + normalized.items.validCount + normalized.cards.validCount;
     if (trunc.length > 0) return { ok: false, reason: 'truncated_payload', catalog: normalized, truncatedFiles: trunc };
@@ -868,15 +869,18 @@
   }
 
   function resolveItemWeaponMeta(item) {
-    if (!item || typeof item !== 'object') return { subType: '', loc: '', locLow: '', reqLv: 0, jobs: null };
-    let subType = String(item.subType || item.weaponType || '').trim().toLowerCase();
+    if (!item || typeof item !== 'object') return { subType: '', loc: '', locLow: '', reqLv: 0, onlyClass: '', onlyLine: '', effects: null, jobs: null };
+    let subType = String(item.subType || item.sub || item.weaponType || '').trim().toLowerCase();
     let loc = String(item.loc || '').trim();
     let reqLv = Math.max(0, Math.round(num(item.reqLv, 0)));
+    let onlyClass = String(item.onlyClass || '').trim();
+    let onlyLine = String(item.onlyLine || '').trim();
+    let effects = isPlainObject(item.effects) ? item.effects : null;
     const rawJobs = item.jobs || item.allowedJobs || item.classReq;
     const jobs = Array.isArray(rawJobs) ? rawJobs.map((j) => String(j || '').trim().toLowerCase()).filter(Boolean) : null;
     const cat = STATE.normalizedCatalog;
     const byId = cat && cat.items && cat.items.byId ? cat.items.byId : null;
-    if (byId && (!subType || !loc || reqLv === 0)) {
+    if (byId && (!subType || !loc || reqLv === 0 || !onlyClass || !onlyLine || !effects)) {
       const keys = [item.aegis, item.defId, item.id, item.name];
       for (let i = 0; i < keys.length; i++) {
         if (!keys[i]) continue;
@@ -885,6 +889,9 @@
           if (!subType && hit.subType) subType = String(hit.subType).trim().toLowerCase();
           if (!loc && hit.loc) loc = String(hit.loc).trim();
           if (reqLv === 0 && num(hit.reqLv, 0) > 0) reqLv = Math.round(num(hit.reqLv, 0));
+          if (!onlyClass && hit.onlyClass) onlyClass = String(hit.onlyClass).trim();
+          if (!onlyLine && hit.onlyLine) onlyLine = String(hit.onlyLine).trim();
+          if (!effects && isPlainObject(hit.effects)) effects = hit.effects;
           break;
         }
       }
@@ -894,7 +901,37 @@
       if (inf.subType) subType = inf.subType;
       if (!loc && inf.loc) loc = inf.loc;
     }
-    return { subType, loc, locLow: loc.toLowerCase(), reqLv, jobs };
+    return { subType, loc, locLow: loc.toLowerCase(), reqLv, onlyClass, onlyLine, effects, jobs };
+  }
+
+  function getHeroBaseLine(hero) {
+    if (!hero || typeof hero !== 'object') return '';
+    if (hero.line) return String(hero.line).trim();
+    const ck = String(hero.classKey || hero.c || '').trim();
+    if (ck.indexOf('|') > 0) return ck.split('|')[0].trim();
+    const clsId = matchHeroClassId(hero);
+    const cls = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
+    return cls ? cls.builderKey.split('|')[0] : '';
+  }
+
+  function matchesOnlyClass(onlyClassStr, hero) {
+    const req = String(onlyClassStr || '').trim().toLowerCase();
+    if (!req) return true;
+    const clsId = matchHeroClassId(hero);
+    const clsObj = clsId ? RAGNAIDLE_CLASSES.find((c) => c.id === clsId) : null;
+    const tokens = [
+      clsId,
+      String((hero && hero.job) || ''),
+      String((hero && hero.class) || ''),
+      clsObj ? clsObj.name : '',
+      clsObj ? clsObj.pt : '',
+      clsObj ? clsObj.en : '',
+    ].map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
+    if (tokens.some((t) => t === req)) return true;
+    if (req === 'minstrel' || req === 'wanderer') return clsId === 'minstrel_wanderer';
+    if (req === 'genetic' || req === 'geneticist') return clsId === 'geneticist';
+    if (req === 'kagerou/oboro' || req === 'kagerou' || req === 'oboro') return clsId === 'kagerou_oboro';
+    return clsObj ? clsObj.aliases.some((a) => a === req) : false;
   }
 
   function matchHeroClassId(hero) {
@@ -982,6 +1019,16 @@
     if (!hero || !item || typeof item !== 'object') return { ok: false, reason: 'missing_hero_or_item' };
     const slot = normalizeSlotKey(canonicalSlot) || String(canonicalSlot || '');
     const meta = resolveItemWeaponMeta(item);
+    // Official M6 order across ALL 10 slots: onlyClass -> onlyLine -> reqLv -> jobs -> weapon subType / 2H shield check
+    if (meta.onlyClass && !matchesOnlyClass(meta.onlyClass, hero)) {
+      return { ok: false, reason: 'only_class_mismatch' };
+    }
+    if (meta.onlyLine) {
+      const heroLine = getHeroBaseLine(hero);
+      if (heroLine && heroLine.toLowerCase() !== meta.onlyLine.toLowerCase()) {
+        return { ok: false, reason: 'only_line_mismatch' };
+      }
+    }
     const heroLv = Math.round(num(hero.baseLevel || hero.level || hero.lv, 0));
     if (meta.reqLv > 0 && heroLv > 0 && heroLv < meta.reqLv) return { ok: false, reason: 'req_level_too_high' };
     const clsId = matchHeroClassId(hero);
@@ -1219,6 +1266,7 @@
     const role = getHeroRole(hero);
     const w = ROLE_WEIGHTS[role] || ROLE_WEIGHTS.dps;
     const st = isPlainObject(item.stats) ? item.stats : item;
+    const fx = resolveItemWeaponMeta(item).effects || {};
     const awkMul = 1 + getItemAwakening(item) * 0.08;
     const base =
       num(st.atk, 0) * w.atk +
@@ -1226,19 +1274,23 @@
       num(st.def, 0) * w.def +
       num(st.mdef, 0) * w.mdef +
       num(st.hp, 0) * w.hp +
-      num(st.str, 0) * w.str +
-      num(st.agi, 0) * w.agi +
-      num(st.vit, 0) * w.vit +
-      num(st.int, 0) * w.int +
-      num(st.dex, 0) * w.dex +
-      num(st.luk, 0) * w.luk +
-      num(st.crit, 0) * w.crit +
-      num(st.critDmg || st.critdmg, 0) * w.critDmg +
-      num(st.aspd, 0) * w.aspd +
-      num(st.atk_pct, 0) * (role === 'dps' ? 32 : 6) +
-      num(st.matk_pct, 0) * (isHeroMagicOriented(hero) ? 32 : 8) +
-      num(st.buff_pot, 0) * (role === 'support' ? 40 : 8) +
-      num(st.guard_mastery, 0) * (role === 'tank' ? 40 : 8) +
+      num(st.str || fx.str, 0) * w.str +
+      num(st.agi || fx.agi, 0) * w.agi +
+      num(st.vit || fx.vit, 0) * w.vit +
+      num(st.int || fx.int, 0) * w.int +
+      num(st.dex || fx.dex, 0) * w.dex +
+      num(st.luk || fx.luk, 0) * w.luk +
+      num(st.crit || fx.crit, 0) * w.crit +
+      num(st.critDmg || st.critdmg || fx.critdmg, 0) * w.critDmg +
+      num(st.aspd || fx.aspd, 0) * w.aspd +
+      num(st.atk_pct || fx.atkpct, 0) * (role === 'dps' ? 32 : 6) +
+      num(st.matk_pct || fx.matkpct, 0) * (isHeroMagicOriented(hero) ? 32 : 8) +
+      num(fx.bossdmg, 0) * (role === 'dps' ? 28 : 8) +
+      num(fx.defpierce, 0) * (role === 'dps' ? 26 : 6) +
+      num(fx.elemmastery, 0) * (isHeroMagicOriented(hero) ? 24 : 8) +
+      num(fx.hppct, 0) * (role === 'tank' ? 26 : 8) +
+      num(st.buff_pot || fx.buffpot, 0) * (role === 'support' ? 40 : 8) +
+      num(st.guard_mastery || fx.guardmastery, 0) * (role === 'tank' ? 40 : 8) +
       getItemRefine(item) * w.refine +
       (Array.isArray(item.cards) ? item.cards.filter(Boolean).length * w.card : 0) +
       (Array.isArray(item.gems) ? item.gems.filter(Boolean).length * w.gem : 0);
@@ -1688,20 +1740,31 @@
     }).filter(Boolean);
 
     const freeCrystals = Math.max(0, Math.round(num(s.ascensionCrystals || (s.ascension && s.ascension.freeCrystals), 0)));
-    const ascDefs = [
-      { id: 'rc_insect', namePt: 'Predador: Inseto', nameEn: 'Slayer: Insect', cost: 6, gainPct: 0.2 },
-      { id: 'rc_formless', namePt: 'Predador: Sem Forma', nameEn: 'Slayer: Formless', cost: 6, gainPct: 0.2 },
-      { id: 'rc_demihuman', namePt: 'Predador: Humano', nameEn: 'Slayer: Demi-Human', cost: 6, gainPct: 0.2 },
-      { id: 'attune', namePt: 'Arcano', nameEn: 'Arcane', cost: 5, gainPct: 0.15 },
-      { id: 'rc_dragon', namePt: 'Predador: Dragao', nameEn: 'Slayer: Dragon', cost: 6, gainPct: 0.1 },
-      { id: 'rc_brute', namePt: 'Predador: Bruto', nameEn: 'Slayer: Brute', cost: 6, gainPct: 0.05 },
-    ];
+    const curAsc = isPlainObject(s.ascension) ? s.ascension : {};
+    const catAsc = (STATE.normalizedCatalog && Array.isArray(STATE.normalizedCatalog.ascensionNodes) && STATE.normalizedCatalog.ascensionNodes.length > 0)
+      ? STATE.normalizedCatalog.ascensionNodes
+      : null;
+    const ascDefs = catAsc
+      ? catAsc.map((n) => {
+          const curLv = Math.max(0, Math.round(num(curAsc[n.id], 0)));
+          return { id: n.id, namePt: n.name, nameEn: n.name, curLevel: curLv, nextLevel: Math.min(n.max, curLv + 1), max: n.max, cost: n.baseCost + curLv * n.step, gainPct: Number(n.per || 1) };
+        })
+      : [
+          { id: 'rc_insect', namePt: 'Predador: Inseto', nameEn: 'Slayer: Insect', curLevel: 0, nextLevel: 1, max: 10, cost: 6, gainPct: 0.2 },
+          { id: 'rc_formless', namePt: 'Predador: Sem Forma', nameEn: 'Slayer: Formless', curLevel: 0, nextLevel: 1, max: 10, cost: 6, gainPct: 0.2 },
+          { id: 'rc_demihuman', namePt: 'Predador: Humano', nameEn: 'Slayer: Demi-Human', curLevel: 0, nextLevel: 1, max: 10, cost: 6, gainPct: 0.2 },
+          { id: 'attune', namePt: 'Arcano', nameEn: 'Arcane', curLevel: 0, nextLevel: 1, max: 10, cost: 5, gainPct: 0.15 },
+          { id: 'rc_dragon', namePt: 'Predador: Dragao', nameEn: 'Slayer: Dragon', curLevel: 0, nextLevel: 1, max: 10, cost: 6, gainPct: 0.1 },
+          { id: 'rc_brute', namePt: 'Predador: Bruto', nameEn: 'Slayer: Brute', curLevel: 0, nextLevel: 1, max: 10, cost: 6, gainPct: 0.05 },
+        ];
     let left = freeCrystals;
     const spendNow = [];
-    const nextBestNodes = ascDefs.map((nd) => {
-      if (left >= nd.cost) { spendNow.push({ namePt: nd.namePt, fromLv: 0, toLv: 1, cost: nd.cost }); left -= nd.cost; }
-      return { namePt: nd.namePt, nameEn: nd.nameEn, curLevel: 0, nextLevel: 1, cost: nd.cost, gainPct: nd.gainPct, missingCrystals: Math.max(0, nd.cost - freeCrystals) };
-    });
+    const nextBestNodes = ascDefs
+      .filter((nd) => nd.curLevel < nd.max)
+      .map((nd) => {
+        if (left >= nd.cost) { spendNow.push({ namePt: nd.namePt, fromLv: nd.curLevel, toLv: nd.nextLevel, cost: nd.cost }); left -= nd.cost; }
+        return { namePt: nd.namePt, nameEn: nd.nameEn, curLevel: nd.curLevel, nextLevel: nd.nextLevel, cost: nd.cost, gainPct: nd.gainPct, missingCrystals: Math.max(0, nd.cost - freeCrystals) };
+      });
 
     const correrAtras = [];
     const cat = STATE.normalizedCatalog;

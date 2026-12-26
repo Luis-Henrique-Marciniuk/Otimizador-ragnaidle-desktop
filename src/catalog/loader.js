@@ -74,7 +74,7 @@ function buildCompactSerializableBundle(bundle) {
       entries: Array.isArray(dom.entries) ? dom.entries : [],
     };
   }
-  return {
+  const outCompact = {
     schemaVersion: bundle.schemaVersion,
     source: bundle.source,
     normalizedAt: bundle.normalizedAt,
@@ -82,6 +82,10 @@ function buildCompactSerializableBundle(bundle) {
     report: bundle.report,
     status: bundle.status,
   };
+  if (Array.isArray(bundle.ascensionNodes) && bundle.ascensionNodes.length > 0) {
+    outCompact.ascensionNodes = bundle.ascensionNodes;
+  }
+  return outCompact;
 }
 
 function writeJsonAtomic(outPath, payload) {
@@ -194,6 +198,23 @@ function loadCatalogFromRef(options) {
     }
     if (!foundAnyFile && rawDomains[domain] === null) {
       missingFiles.push({ domain, file: candidates[0], status: 'missing' });
+    }
+  }
+
+  // Optional official equip-rules.json overlay (onlyClass/onlyLine/effects/ascensionNodes)
+  const equipRulesRes = safeReadJsonFile(path.join(refDir, 'equip-rules.json'));
+  if (equipRulesRes.status !== 'missing') {
+    if (equipRulesRes.ok && equipRulesRes.data && typeof equipRulesRes.data === 'object') {
+      rawDomains.equipRules = equipRulesRes.data;
+      filesLoaded.push({ domain: 'equipRules', file: 'equip-rules.json', bytes: equipRulesRes.bytes });
+    } else {
+      truncatedFiles.push({
+        domain: 'equipRules',
+        file: 'equip-rules.json',
+        status: equipRulesRes.status,
+        error: equipRulesRes.error,
+        bytes: equipRulesRes.bytes,
+      });
     }
   }
 

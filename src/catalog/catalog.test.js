@@ -884,8 +884,91 @@ function runTests() {
     console.log('PASS 12: Strict class/weapon/2H/shield compatibility (RG never gets Huuma/2h/Bow) verified');
   }
 
+  // 13) Official equip-rules.json overlay (onlyClass / onlyLine across ALL 10 slots + 28 ascensionNodes)
+  {
+    const dir = makeTempDir('rio-cat-er-');
+    const outFile = path.join(dir, 'norm.json');
+    try {
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          monsters: [{ id: 1002, name: 'Poring', hp: 100 }],
+          items: {
+            Imperial_Spear_Cobica: { id: 1433, aegis: 'Imperial_Spear_Cobica', name: 'Lanca Imperial', type: 'Weapon', subType: '1hSpear', loc: 'Right_Hand', atk: 240, reqLv: 130 },
+            Ep172_Bh_Spear_Cobica: { id: 1499, aegis: 'Ep172_Bh_Spear_Cobica', name: 'Lanca da Luxuria', type: 'Weapon', subType: '2hSpear', loc: 'Both_Hand', atk: 420, reqLv: 150 },
+            Violet_Fear_Cobica: { id: 1185, aegis: 'Violet_Fear_Cobica', name: 'Terror Violeta', type: 'Weapon', subType: '1hSword', loc: 'Right_Hand', atk: 300, reqLv: 150 },
+            Shadow_Boots_KO: { id: 22001, aegis: 'Shadow_Boots_KO', name: 'Botas das Duas Sombras', type: 'Armor', loc: 'Shoes', def: 50, reqLv: 150 },
+            Rebel_Ring: { id: 22002, aegis: 'Rebel_Ring', name: 'Rosa Negra', type: 'Armor', loc: 'Both_Accessory', def: 10, reqLv: 150 },
+          },
+          cards: [{ id: 4001, aegis: 'C_Test', name: 'C Test', type: 'Card', loc: 'Armor' }],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'equip-rules.json'), JSON.stringify({
+        specialItems: {
+          items: {
+            Imperial_Spear_Cobica: { name: 'Lanca Imperial', onlyClass: 'Royal Guard', sub: '1hSpear', reqLv: 130, atk: 240 },
+            Ep172_Bh_Spear_Cobica: { name: 'Lanca da Luxuria', onlyClass: 'Rune Knight', sub: '2hSpear', reqLv: 150, atk: 420 },
+            Violet_Fear_Cobica: { name: 'Terror Violeta', onlyLine: 'Swordman', sub: '1hSword', reqLv: 150, atk: 300 },
+            Shadow_Boots_KO: { name: 'Botas das Duas Sombras', onlyClass: 'Kagerou/Oboro', reqLv: 150 },
+            Rebel_Ring: { name: 'Rosa Negra', onlyClass: 'Rebellion', reqLv: 150 },
+          },
+          effects: {
+            Imperial_Spear_Cobica: { atkPct: 25, vit: 10 },
+          },
+        },
+        ascensionNodes: [
+          { id: 'might', name: 'Furia', kind: 'combat', ch: 'atkPct', per: 2, max: 10, baseCost: 5, step: 3 },
+          { id: 'arcane', name: 'Arcano', kind: 'combat', ch: 'matkPct', per: 2, max: 10, baseCost: 5, step: 3 },
+          { id: 'vigor', name: 'Vitalidade', kind: 'combat', ch: 'hpPct', per: 3, max: 10, baseCost: 4, step: 3 },
+        ],
+      }), 'utf8');
+
+      const bundle = loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      assert.strictEqual(bundle.ascensionNodes.length, 3);
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.strictEqual(diskRaw.ascensionNodes.length, 3);
+
+      const erSave = makeSampleSave({
+        ascensionCrystals: 12,
+        heroes: [
+          { id: 'rg', name: 'Pato', job: 'Royal Guard', classKey: 'Swordman|B|third', baseLevel: 175, stats: { vit: 130, str: 60 }, equip: {} },
+          { id: 'rk', name: 'Blade', job: 'Rune Knight', classKey: 'Swordman|A|third', baseLevel: 175, stats: { str: 130, vit: 80 }, equip: {} },
+          { id: 'ko', name: 'Naruto', job: 'Kagerou', classKey: 'Ninja|A|third', baseLevel: 175, stats: { agi: 130, str: 90 }, equip: {} },
+          { id: 'rb', name: 'Billy', job: 'Rebellion', classKey: 'Gunslinger|A|third', baseLevel: 175, stats: { dex: 130, agi: 90 }, equip: {} },
+        ],
+      });
+      const { dbg } = createOptimizerSandbox(erSave);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+      const [rg, rk, ko, rb] = erSave.heroes;
+      const invMap = dbg.flushInventoryIndexSync(erSave);
+
+      // onlyClass on weapons
+      assert.strictEqual(dbg.canHeroEquipItem(rg, { aegis: 'Ep172_Bh_Spear_Cobica' }, 'rightHand', invMap).ok, false, 'RG must NOT equip Rune Knight spear');
+      assert.strictEqual(dbg.canHeroEquipItem(rk, { aegis: 'Ep172_Bh_Spear_Cobica' }, 'rightHand', invMap).ok, true, 'RK MUST equip Rune Knight spear');
+      assert.strictEqual(dbg.canHeroEquipItem(rg, { aegis: 'Imperial_Spear_Cobica' }, 'rightHand', invMap).ok, true, 'RG MUST equip Royal Guard spear');
+      assert.strictEqual(dbg.canHeroEquipItem(rk, { aegis: 'Imperial_Spear_Cobica' }, 'rightHand', invMap).ok, false, 'RK must NOT equip Royal Guard spear');
+      // onlyLine on weapons
+      assert.strictEqual(dbg.canHeroEquipItem(rg, { aegis: 'Violet_Fear_Cobica' }, 'rightHand', invMap).ok, true, 'RG (Swordman) MUST equip onlyLine Swordman');
+      assert.strictEqual(dbg.canHeroEquipItem(ko, { aegis: 'Violet_Fear_Cobica' }, 'rightHand', invMap).ok, false, 'Ninja must NOT equip onlyLine Swordman');
+      // onlyClass on NON-WEAPON slots (boots & accessory!)
+      assert.strictEqual(dbg.canHeroEquipItem(rg, { aegis: 'Shadow_Boots_KO' }, 'shoes', invMap).ok, false, 'RG must NOT equip Kagerou/Oboro boots');
+      assert.strictEqual(dbg.canHeroEquipItem(ko, { aegis: 'Shadow_Boots_KO' }, 'shoes', invMap).ok, true, 'Ninja MUST equip Kagerou/Oboro boots');
+      assert.strictEqual(dbg.canHeroEquipItem(rg, { aegis: 'Rebel_Ring' }, 'acc1', invMap).ok, false, 'RG must NOT equip Rebellion ring');
+      assert.strictEqual(dbg.canHeroEquipItem(rb, { aegis: 'Rebel_Ring' }, 'acc1', invMap).ok, true, 'Rebellion MUST equip Rebellion ring');
+
+      // Official ascensionNodes surfaced in actionablePlans
+      const sim = dbg.buildDetailedSimulationReport(erSave, { mode: 'wb_morroc', force: true });
+      const ascNames = sim.actionablePlans.jaDaPraFazer.ascension.nextBestNodes.map((n) => n.namePt);
+      assert.ok(ascNames.includes('Furia') && ascNames.includes('Vitalidade'), 'Official ascensionNodes must drive Ascension tab');
+
+      passed++;
+      console.log('PASS 13: Official equip-rules.json (onlyClass/onlyLine on all 10 slots + ascensionNodes) verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/12`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/13`);
   });
 }
 
