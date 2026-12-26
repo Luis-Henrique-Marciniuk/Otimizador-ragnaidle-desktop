@@ -2124,8 +2124,162 @@ function runTests() {
     }
   }
 
+  // PASS 22: v1.1.9 fail-closed card slots, filled empty slots, unified freePts skill invariant, Bone_Helm > Kuken_Hat_EXE & Ultra_Light_MShield > Cobica
+  {
+    const dir = makeTempDir('rio-v119-');
+    try {
+      const outFile = path.join(dir, 'normalized-catalog.json');
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          items: [
+            { id: '28913', aegis: 'Ultra_Light_MShield', name: 'Ultralight Magic Shield', kind: 'equip', slot: 'leftHand', loc: 'Left_Hand', rarity: 'rare', reqLv: 100, slots: 1, def: 50 },
+            { id: '28913', aegis: 'Ultra_Light_MShield_Cobica', name: 'Egide do Guardiao', kind: 'equip', slot: 'leftHand', loc: 'Left_Hand', rarity: 'legendary', reqLv: 130, slots: 2, def: 120 },
+            { id: '5017', aegis: 'Bone_Helm', name: 'Capacete de Bronze', kind: 'equip', slot: 'headTop', loc: 'Head_Top', rarity: 'epic', reqLv: 100, slots: 1, def: 12, onlyLine: 'Merchant' },
+            { id: '15831', aegis: 'Kuken_Hat_EXE', name: "Kuken's Hat", kind: 'equip', slot: 'headTop', loc: 'Head_Top', rarity: 'epic', reqLv: 50, slots: 1, def: 20 },
+            { id: '13001', aegis: 'Red_Ether_Bag_Cobica', name: 'Red Ether Bag', kind: 'equip', slot: 'rightHand', loc: 'Right_Hand', rarity: 'legendary', reqLv: 130, slots: 2, atk: 240 },
+            { id: '2423', aegis: 'Variant_Shoes', name: 'Botas Ageis', kind: 'equip', slot: 'shoes', loc: 'Shoes', rarity: 'epic', reqLv: 100, slots: 1, def: 30, onlyLine: 'Archer' },
+            { id: '5299', aegis: 'Ati_Atihan_Hat__Virtude', name: 'Mascara do Animo', kind: 'equip', slot: 'headLow', loc: 'Head_Low', rarity: 'epic', reqLv: 100, slots: 1, def: 1 },
+          ],
+          cards: [], // intentionally empty to prove FALLBACK_CARD_SLOTS + fail-closed logic works even without catalog card entries!
+          monsters: [
+            { id: '3000', aegis: 'TWISTED_FREYJA', name: 'Twisted God Freyja', level: 175, hp: 50000000, def: 320, mdef: 320, race: 'Angel', size: 'Medium', element: 'Holy' },
+          ],
+          skills: [
+            { skill_id: 'GN_CARTCANNON', name: 'Cart Cannon', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 400, per_level_pct: 58, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_CARTTORNADO', name: 'Cart Tornado', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 340, per_level_pct: 48, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_SUMMONPLANT', name: 'Summon Plant', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 2, base_mod_pct: 135, per_level_pct: 20, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_UNLEARNED_NUKE', name: 'Unlearned Nuke', slot: 'CORE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, cost_per_lv: [2, 2, 2, 2, 2], cooldown_s: 2.5, base_mod_pct: 320, per_level_pct: 40, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_HELLPLANT', name: 'Hell Plant', slot: 'ENGINE', scope: 'self', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'neutral_dmg', per_lv: 0.091 }] },
+            { skill_id: 'GN_MERCHMASTERY', name: 'Merch Mastery', slot: 'ENGINE', scope: 'self', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'summon_dmg', per_lv: 0.09 }] },
+            { skill_id: 'GN_CHEMMASTERY', name: 'Chem Mastery', slot: 'SPICE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 10, effects: [{ stat: 'dot_dmg', per_lv: 0.04 }, { stat: 'str_to_int', per_lv: 0.05 }, { stat: 'int_to_str', per_lv: 0.05 }] },
+            { skill_id: 'GN_BOSSMASTERY_GN', name: 'Boss Mastery', slot: 'SPICE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 10, cost_per_lv: [1, 1, 2, 2, 3, 3, 4, 4, 5, 5], effects: [{ stat: 'boss_dmg', per_lv: 0.03 }] },
+            { skill_id: 'GN_CALLHOMUN', name: 'Call Homunculus', slot: 'SPICE', base_class: 'MERCHANT', branch: 'B', class3: 'GENETIC', tier: 3, max_lv: 5, effects: [{ stat: 'summon_dmg', per_lv: 0.1 }], summon: true },
+            { skill_id: 'MI_TALENT', name: 'Talent', slot: 'ENGINE', scope: 'party', base_class: 'ARCHER', branch: 'B', class3: 'MINSTREL', tier: 3, max_lv: 5, effects: [{ stat: 'crit_dmg', per_lv: 0.03 }] },
+            { skill_id: 'CG_MARIONETTE', name: 'Marionette', slot: 'ENGINE', scope: 'party', base_class: 'ARCHER', branch: 'B', tier: 'T', max_lv: 5, effects: [{ stat: 'str', per_lv: 6 }] },
+          ],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'equip-rules.json'), JSON.stringify({
+        specialItems: {
+          items: {
+            Ultra_Light_MShield_Cobica: { name: 'Egide do Guardiao', rarity: 'legendary', reqLv: 130 },
+            Bone_Helm: { name: 'Capacete de Bronze', rarity: 'epic', onlyLine: 'Merchant', reqLv: 100 },
+            Variant_Shoes: { name: 'Botas Ageis', rarity: 'epic', onlyLine: 'Archer', reqLv: 100 },
+            Ati_Atihan_Hat__Virtude: { name: 'Mascara do Animo', rarity: 'epic', reqLv: 100 },
+          },
+          effects: {
+            Ultra_Light_MShield_Cobica: { def: 60, dmgred: 8, reflect: 20 },
+            Bone_Helm: { str: 4, dmgred: 3, critdmg: 30, crit: 8 },
+            Variant_Shoes: { agi: 4, aspdpct: 5, buffpotency: 26 },
+            Ati_Atihan_Hat__Virtude: { buffpotency: 10, hppct: 12, vit: 4 },
+          },
+          refineFx: {
+            Bone_Helm: { 20: { critdmg: 15 } },
+          },
+        },
+      }), 'utf8');
+      loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+
+      const save22 = makeSampleSave({
+        heroes: [
+          {
+            id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+            skillPoints: 18,
+            stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+            equip: {
+              rightHand: { uid: 'g_wp', aegis: 'Red_Ether_Bag_Cobica', slot: 'rightHand', refine: 20, awaken: 10, slots: 2, cards: [], identified: true },
+              leftHand: {
+                uid: 'g_sh_cob', aegis: 'Ultra_Light_MShield_Cobica', slot: 'leftHand', refine: 17, awaken: 0, slots: 2, cards: [], identified: true,
+                gemas: [{ r: 'epic', t: 'escudo', l: [{ s: 'hp', v: 440 }, { s: 'red_geral', v: 1 }] }, { r: 'legendary', t: 'escudo', l: [{ s: 'def', v: 39 }, { s: 'luk', v: 6 }, { s: 'hp', v: 702 }] }],
+              },
+              headTop: {
+                uid: 'g_kuken', aegis: 'Kuken_Hat_EXE', slot: 'headTop', refine: 18, awaken: 10, slots: 1, cards: [], identified: true,
+                awakenTraits: ['cdr', 'cdr', 'cdr'],
+                gemas: [{ r: 'legendary', t: 'topo', l: [{ s: 'raca_plant', v: 8 }, { s: 'hp_pct', v: 6 }, { s: 'atk', v: 35 }] }],
+              },
+            },
+            loadout: {
+              cores: ['GN_CARTCANNON', 'GN_CARTTORNADO', 'GN_SUMMONPLANT'],
+              supports: ['GN_HELLPLANT', 'GN_MERCHMASTERY'],
+              passives: ['GN_CHEMMASTERY', 'GN_BOSSMASTERY_GN', 'GN_CALLHOMUN'],
+              levels: { GN_CARTCANNON: 5, GN_CARTTORNADO: 5, GN_SUMMONPLANT: 5, GN_HELLPLANT: 5, GN_MERCHMASTERY: 5, GN_CHEMMASTERY: 10, GN_BOSSMASTERY_GN: 6, GN_CALLHOMUN: 5 },
+              companion: { homun: { species: 'eleanor', lv: 230 } },
+            },
+          },
+          {
+            id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 },
+            equip: {
+              shoes: { uid: 'm_sh', aegis: 'Variant_Shoes', slot: 'shoes', refine: 20, awaken: 9, slots: 1, cards: [], identified: true },
+              headLow: { uid: 'm_hl', aegis: 'Ati_Atihan_Hat__Virtude', slot: 'headLow', refine: 20, awaken: 9, slots: 1, cards: [], identified: true },
+            },
+            loadout: { cores: [], supports: ['MI_TALENT', 'CG_MARIONETTE'], passives: [], levels: { MI_TALENT: 5, CG_MARIONETTE: 5 } },
+          },
+        ],
+        inventory: [
+          { uid: 'bag_bone', aegis: 'Bone_Helm', slot: 'headTop', refine: 20, awaken: 10, slots: 1, cards: [], identified: true },
+          { uid: 'bag_ulms', aegis: 'Ultra_Light_MShield', slot: 'leftHand', refine: 15, awaken: 0, slots: 1, cards: [], identified: true },
+          { uid: 'c_dgm', aegis: 'DespairGodMorocc_Card', kind: 'card', identified: true },
+          { uid: 'c_kp', aegis: 'Kingporing_Card', kind: 'card', identified: true },
+          { uid: 'c_vava', aegis: 'Vavayaga_Card', kind: 'card', identified: true },
+          { uid: 'c_vava2', aegis: 'Vavayaga_Card', kind: 'card', identified: true },
+          { uid: 'c_dl', aegis: 'Dark_Lord_Card', kind: 'card', identified: true },
+        ],
+      });
+
+      const { dbg } = createOptimizerSandbox(save22);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+
+      // 1) Fail-closed card slot compatibility (even with empty catalog cards.byId!)
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'DespairGodMorocc_Card' }, 'rightHand'), true);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'DespairGodMorocc_Card' }, 'headTop'), false);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'DespairGodMorocc_Card' }, 'armor'), false);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'DespairGodMorocc_Card' }, 'acc1'), false);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Kingporing_Card' }, 'acc1'), true);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Kingporing_Card' }, 'acc2'), true);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Kingporing_Card' }, 'rightHand'), false);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Mystery_Unknown_Card' }, 'rightHand'), false, 'Unknown card without slot metadata must FAIL CLOSED');
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Mystery_Unknown_Card', fromSlotKey: 'rightHand' }, 'rightHand'), true);
+      assert.strictEqual(dbg.isCardCompatibleWithSlot({ aegis: 'Mystery_Unknown_Card', fromSlotKey: 'rightHand' }, 'headTop'), false);
+
+      const sim = dbg.buildDetailedSimulationReport(save22, { mode: 'wb_freya', force: true });
+
+      // 2) Empty slots filled with compatible cards & DGM ONLY in rightHand
+      const minShCards = sim.cardPlan.byHeroSlot.h_min && sim.cardPlan.byHeroSlot.h_min.shoes;
+      const minHlCards = sim.cardPlan.byHeroSlot.h_min && sim.cardPlan.byHeroSlot.h_min.headLow;
+      assert.ok(Array.isArray(minShCards) && minShCards.includes('Dark_Lord_Card'), `Expected Variant_Shoes filled with Dark_Lord_Card, got ${JSON.stringify(minShCards)}`);
+      assert.ok(Array.isArray(minHlCards) && minHlCards.includes('Vavayaga_Card'), `Expected Ati_Atihan_Hat__Virtude filled with Vavayaga_Card, got ${JSON.stringify(minHlCards)}`);
+      const genWpCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.rightHand;
+      assert.ok(Array.isArray(genWpCards) && genWpCards.includes('DespairGodMorocc_Card'), `Expected DGM on Genetic rightHand, got ${JSON.stringify(genWpCards)}`);
+      assert.ok(!JSON.stringify(sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.headTop || []).includes('DespairGodMorocc_Card'), 'DGM must NEVER enter headTop');
+
+      // 3) Unified freePts skill optimizer keeps all 3 learned cores, both supports, tops up GN_BOSSMASTERY_GN 6 -> 10, and every slotted skill has levels[id] > 0
+      const genSp = sim.skillPlan.h_gen;
+      assert.strictEqual(genSp.cores.length, 3, `Expected 3 cores, got ${JSON.stringify(genSp.cores)}`);
+      assert.ok(genSp.cores.includes('GN_CARTCANNON') && genSp.cores.includes('GN_CARTTORNADO') && genSp.cores.includes('GN_SUMMONPLANT'), `Expected all 3 learned cores kept, got ${JSON.stringify(genSp.cores)}`);
+      assert.strictEqual(genSp.supports.length, 2, `Expected 2 supports, got ${JSON.stringify(genSp.supports)}`);
+      assert.ok(genSp.supports.includes('GN_HELLPLANT') && genSp.supports.includes('GN_MERCHMASTERY'), `Expected both learned supports kept, got ${JSON.stringify(genSp.supports)}`);
+      assert.strictEqual(genSp.levels.GN_BOSSMASTERY_GN, 10, `Expected GN_BOSSMASTERY_GN topped up 6->10, got ${genSp.levels.GN_BOSSMASTERY_GN}`);
+      genSp.cores.concat(genSp.supports, genSp.passives).forEach((sid) => {
+        assert.ok(genSp.levels[sid] > 0, `Slotted skill ${sid} must have levels[${sid}] > 0`);
+      });
+
+      // 4) Bone_Helm +20 ★10 beats Kuken_Hat_EXE +18 ★10 (cdr×3 + +35 ATK gem) AND Ultra_Light_MShield +15 beats Ultra_Light_MShield_Cobica +17 (2 def gems)
+      const genHat = sim.items.find((x) => x.heroId === 'h_gen' && x.slotKey === 'headTop');
+      const genShield = sim.items.find((x) => x.heroId === 'h_gen' && x.slotKey === 'leftHand');
+      assert.ok(genHat && genHat.toUid === 'bag_bone', `Expected Bone_Helm (bag_bone) to beat Kuken_Hat_EXE, got ${JSON.stringify(genHat)}`);
+      assert.ok(genShield && genShield.toUid === 'bag_ulms', `Expected Ultra_Light_MShield (bag_ulms) to beat Ultra_Light_MShield_Cobica, got ${JSON.stringify(genShield)}`);
+
+      passed++;
+      console.log('PASS 22: v1.1.9 (fail-closed card slots, filled empty slots, skill budget invariant, Bone_Helm > Kuken & ULMS > Cobica) verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/21`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/22`);
   });
 }
 

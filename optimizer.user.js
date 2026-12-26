@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.1.8
+// @version      1.1.9
 // @description  Otimizador local limpo para RagnaIdle: fluxo fiel ao site (Otimizar + Pesadelo e Abismo + Diag.), filtro estrito classe/arma/escudo, executor nativo ESM com allowlist PERMITIDAS, snapshot anti-perda, gemas no Builder #z, 100% PT-BR/EN e Correr atras curado.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -32,7 +32,7 @@
   }
 
   // ------------------------------------------------------------------ Constants
-  const VERSION = '1.1.8';
+  const VERSION = '1.1.9';
   const LEGACY_AUTO = false;
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -368,6 +368,7 @@
     gameModuleCache: null,
     gamedataCardFn: null,
     gamedataRefineFn: null,
+    gamedataItemDefFn: null,
     activeBazarUidSet: new Set(),
     invIndexMap: new Map(),
     executionProgress: null,
@@ -1123,21 +1124,57 @@
     return { category: 'equip', slot: '' };
   }
 
-  function isCardCompatibleWithSlot(cardObj, slotKey) {
-    if (!cardObj || !slotKey) return true;
-    const slot = normalizeSlotKey(slotKey);
-    const idLow = getItemDefId(cardObj).toLowerCase();
+  function resolveCardCanonicalSlot(cardObj) {
+    if (!cardObj || typeof cardObj !== 'object') return '';
+    const mapRaw = (raw) => {
+      const s = String(raw || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      if (!s) return '';
+      if (s === 'arma' || s === 'weapon' || s === 'righthand' || s === 'right_hand' || s === 'both_hand') return 'rightHand';
+      if (s === 'escudo' || s === 'shield' || s === 'lefthand' || s === 'left_hand') return 'leftHand';
+      if (s === 'armadura' || s === 'armor') return 'armor';
+      if (s === 'capa' || s === 'garment' || s === 'manteau') return 'garment';
+      if (s === 'calcado' || s === 'shoes' || s === 'boots') return 'shoes';
+      if (s === 'chapeu' || s === 'head' || s === 'headtop' || s === 'head_top' || s === 'headmid' || s === 'head_mid' || s === 'headlow' || s === 'head_low') return 'headTop';
+      if (s === 'acess' || s === 'acessorio' || s === 'acc' || s === 'acc1' || s === 'acc2' || s === 'both_accessory' || s === 'accessory') return 'acc';
+      return normalizeSlotKey(raw) || '';
+    };
+    const direct = mapRaw(cardObj.slot || cardObj.loc || cardObj.fromSlotKey || '');
+    if (direct) return direct;
+    const aegis = getItemDefId(cardObj);
+    const idLow = aegis.toLowerCase();
+    if (aegis && typeof STATE.gamedataItemDefFn === 'function') {
+      try {
+        const def = STATE.gamedataItemDefFn(aegis);
+        if (isPlainObject(def)) {
+          const fromDef = mapRaw(def.slot || def.loc || '');
+          if (fromDef) return fromDef;
+        }
+      } catch (_) { /* ignore */ }
+    }
     const cat = STATE.normalizedCatalog;
     const hit = cat && cat.cards && cat.cards.byId ? cat.cards.byId[idLow] : null;
-    const cardSlot = hit ? String(hit.slotGroup || hit.slot || '') : '';
-    if (cardSlot) {
-      if (cardSlot === 'acc' || cardSlot === 'acc1' || cardSlot === 'acc2') return slot === 'acc1' || slot === 'acc2';
-      if (cardSlot === 'headTop' && (slot === 'headTop' || slot === 'headMid' || slot === 'headLow')) return true;
-      return cardSlot === slot;
+    if (hit) {
+      const fromCat = mapRaw(hit.slotGroup || hit.slot || hit.loc || '');
+      if (fromCat) return fromCat;
     }
-    if (/(steel_chonchon|marc_card|peco_peco_card|roda_frog)/.test(idLow)) return slot === 'armor';
-    if (/(thara_frog|horn_card|munak_card|bigfoot_card)/.test(idLow)) return slot === 'leftHand';
-    return true;
+    if (aegis) {
+      const baseAegis = aegis.replace(/_Selada$/i, '');
+      if (FALLBACK_CARD_SLOTS[baseAegis]) return FALLBACK_CARD_SLOTS[baseAegis];
+      const fbKey = Object.keys(FALLBACK_CARD_SLOTS).find((k) => k.toLowerCase() === baseAegis.toLowerCase());
+      if (fbKey) return FALLBACK_CARD_SLOTS[fbKey];
+    }
+    return '';
+  }
+
+  function isCardCompatibleWithSlot(cardObj, slotKey) {
+    if (!cardObj || !slotKey) return false;
+    const slot = normalizeSlotKey(slotKey);
+    if (!slot) return false;
+    const cardSlot = resolveCardCanonicalSlot(cardObj);
+    if (!cardSlot) return false; // fail closed: never slot unknown-slot card into wrong gear
+    if (cardSlot === 'acc' || cardSlot === 'acc1' || cardSlot === 'acc2') return slot === 'acc1' || slot === 'acc2';
+    if (cardSlot === 'headTop' || cardSlot === 'headMid' || cardSlot === 'headLow') return slot === 'headTop' || slot === 'headMid' || slot === 'headLow';
+    return cardSlot === slot;
   }
 
   function inferWeaponSubTypeFromText(rawText) {
@@ -1506,6 +1543,20 @@
               const rr = fn('Coronet_Virtude', 20);
               if (isRealCardFx(rr) && (rr.buffPotency !== undefined || rr.buffpotency !== undefined)) {
                 STATE.gamedataRefineFn = fn;
+                break;
+              }
+            } catch (_) { /* ignore */ }
+          }
+        }
+        if (typeof STATE.gamedataItemDefFn !== 'function') {
+          for (let i = 0; i < vals.length; i++) {
+            const fn = vals[i];
+            if (typeof fn !== 'function' || fn === STATE.gamedataCardFn || fn === STATE.gamedataRefineFn) continue;
+            try {
+              const d1 = fn('Poring_Card');
+              const d2 = fn('Hydra_Card');
+              if (isPlainObject(d1) && isPlainObject(d2) && (d1.loc || d1.slot) && (d2.loc || d2.slot) && (d1.loc || d1.slot) !== (d2.loc || d2.slot)) {
+                STATE.gamedataItemDefFn = fn;
                 break;
               }
             } catch (_) { /* ignore */ }
@@ -2017,6 +2068,36 @@
     Natal_Ktullanux_Card: { bossdmg: 30, atkpct: 15, matkpct: 15, dmgred: 10 },
   };
 
+  // Canonical slot mapping for official RagnaIdle cards (used when live n0/catalog slot metadata is unavailable)
+  const FALLBACK_CARD_SLOTS = {
+    // Weapon (rightHand)
+    DespairGodMorocc_Card: 'rightHand', Mummy_Card: 'rightHand', Skel_Worker_Card: 'rightHand',
+    Hydra_Card: 'rightHand', Abysmal_Knight_Card: 'rightHand', Petit_Card: 'rightHand',
+    Strouf_Card: 'rightHand', Turtle_General_Card: 'rightHand', Drake_Card: 'rightHand',
+    Phreeoni_Card: 'rightHand', Pyuriel_Card: 'rightHand', Daehyon_Card: 'rightHand',
+    Natal_Ktullanux_Card: 'rightHand',
+    // Shield (leftHand)
+    Hell_Poodle_Card: 'leftHand', Lost_Dragon_Card: 'leftHand', Les_Card: 'leftHand',
+    Thara_Frog_Card: 'leftHand', Horn_Card: 'leftHand', Munak_Card: 'leftHand',
+    Bigfoot_Card: 'leftHand', Kades_Card: 'leftHand',
+    // Armor
+    Orc_Load_Card: 'armor', AngerMoonlight_Card: 'armor', Natal_Hatii_Card: 'armor',
+    Poring_Card: 'armor', Dokebi_Card: 'armor', Steel_Chonchon_Card: 'armor',
+    Marc_Card: 'armor', Peco_Peco_Card: 'armor', Roda_Frog_Card: 'armor',
+    // Garment
+    Big_Eggring_Card: 'garment', Wander_Man_Card: 'garment', Mavka_Card: 'garment',
+    Stem_Worm_Card: 'garment', Kraken_Card: 'garment', Gioia_Card: 'garment',
+    // Shoes
+    Eddga_Card: 'shoes', Dark_Lord_Card: 'shoes', Sohee_Card: 'shoes',
+    B_Ygnizem_Card: 'shoes', Matyr_Card: 'shoes',
+    // Headgear (headTop/headMid/headLow)
+    Vavayaga_Card: 'headTop', Chepet_Card: 'headTop', Orc_Hero_Card: 'headTop',
+    Deviruchi_Card: 'headTop', Pharaoh_Card: 'headTop', Archangeling_Card: 'headTop',
+    // Accessory (acc1/acc2)
+    Mechaspider_Card: 'acc', Mantis_Card: 'acc', Kobold_Card: 'acc',
+    Zerom_Card: 'acc', Hunter_Fly_Card: 'acc', Kingporing_Card: 'acc',
+  };
+
   // Non-curated items whose effects come from gamedata Q5/rAthena table rather than ref/catalog.json
   const FALLBACK_NONCURATED_ITEM_FX = {
     Ultra_Light_MShield: { defpierce: 10, aspdpct: 7, dmgred: 2 },
@@ -2486,8 +2567,8 @@
     const passives = Array.isArray(loadoutObj.passives) ? loadoutObj.passives : (Array.isArray(loadoutObj.passive) ? loadoutObj.passive : []);
     const skLevels = isPlainObject(loadoutObj.levels) ? loadoutObj.levels : {};
     const targetElem = String(tp.element || '').trim().toLowerCase();
-    const effCdr = eq.cdr + (pb ? num(pb.cdr, 0) : 0);
-    const cdrCapPct = Math.min(85, 65 + Math.min(20, eq.gemCdrCap));
+    const effCdr = eq.cdr + Math.min(30, effInt * 0.2) + (pb ? num(pb.cdr, 0) : 0);
+    const cdrCapPct = Math.min(80, 60 + Math.min(20, eq.gemCdrCap));
     if (skById && core.length > 0) {
       let sum = 0;
       let valid = 0;
@@ -2501,7 +2582,7 @@
         const maxLv = Math.max(1, num(sk.maxLevel, 5));
         const curLv = num(skLevels[skId], 0) > 0 ? Math.min(maxLv, num(skLevels[skId], maxLv)) : maxLv;
         const lvScale = 0.5 + 0.5 * (curLv / maxLv);
-        const cd = Math.max(0.35, num(sk.cooldown, 2.5) * (1 - cdrFrac));
+        const cd = Math.max(0.85, num(sk.cooldown, 2.5) * (1 - cdrFrac));
         sum += (Math.max(1, num(sk.multiplier, 2.2)) * lvScale * Math.max(1, num(sk.hits, 1))) / cd;
         valid++;
         const skEl = String(sk.element || '').trim().toLowerCase();
@@ -2542,10 +2623,9 @@
 
     const posAtk = Math.max(eq.shortAtk, eq.longAtk);
     const masteryPct = isMag ? eq.elemMastery + eq.magicDmg * 0.5 : eq.dotMastery * 0.6 + eq.dotDmg * 0.3 + eq.comboMastery * 0.35;
-    const cardBonusMul = o.ignoreCards === true
-      ? (1 + Math.min(20, eq.cardSlotsTotal) * 0.035)
-      : (1 + Math.min(20, eq.cardCount) * 0.04);
-    const gemBonusMul = 1 + Math.min(20, eq.gemCount) * 0.025;
+    // Real card & gem stats are already summed in eq; keep only a tiny slot tie-breaker when card-stripped
+    const cardBonusMul = o.ignoreCards === true ? (1 + Math.min(20, eq.cardSlotsTotal) * 0.005) : 1.0;
+    const gemBonusMul = 1.0;
     const aspdMul = 1 + Math.min(0.6, Math.max(-0.5, eq.aspdPct / 100)) * 0.45;
     const elemBonusMul = (1 + Math.max(0, eq.vsElemDmg) / 100) * (1 + Math.max(0, selfAllElemDmgPct + selfNeutralDmgPct) / 100);
     const critRateCap = Math.min(1.0, 0.80 + Math.min(0.20, eq.gemCritCap / 100));
@@ -3000,12 +3080,12 @@
     // 4) Cards socketed on active party members' gear (including swapped-off pieces)
     const pool = [];
     const seenInst = new Set();
-    const pushCardInst = (instKey, uid, aegis, fromHeroName, fromPieceUid, fromSlotKey) => {
+    const pushCardInst = (instKey, uid, aegis, fromHeroName, fromPieceUid, fromSlotKey, cardSlot) => {
       if (!aegis || seenInst.has(instKey)) return;
       const stats = resolveCardStats(aegis);
       if (!stats) return;
       seenInst.add(instKey);
-      pool.push({ instKey, uid, aegis, stats, fromHeroName, fromPieceUid, fromSlotKey, used: false });
+      pool.push({ instKey, uid, aegis, stats, fromHeroName, fromPieceUid, fromSlotKey, cardSlot: cardSlot || '', used: false });
     };
 
     for (let i = 0; i < inv.length; i++) {
@@ -3015,14 +3095,14 @@
       const inf = inferItemSlotAndKind(it);
       if (inf.category === 'card') {
         const uid = getItemUid(it);
-        pushCardInst(`loose:${uid || i}`, uid, getItemDefId(it), '', '', '');
+        pushCardInst(`loose:${uid || i}`, uid, getItemDefId(it), '', '', '', String(it.slot || it.loc || ''));
       } else if (inf.category === 'equip' && Array.isArray(it.cards) && it.cards.length > 0) {
         const pUid = getItemUid(it);
         if (!pUid || equippedUids.has(pUid)) continue;
         for (let ci = 0; ci < it.cards.length; ci++) {
           const cd = it.cards[ci];
           const aegis = typeof cd === 'string' ? cd : getItemDefId(cd);
-          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, 'bolsa', pUid, inf.slot || '');
+          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, 'bolsa', pUid, inf.slot || '', '');
         }
       }
     }
@@ -3041,7 +3121,7 @@
         for (let ci = 0; ci < piece.cards.length; ci++) {
           const cd = piece.cards[ci];
           const aegis = typeof cd === 'string' ? cd : getItemDefId(cd);
-          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, bName, pUid, normSk);
+          pushCardInst(`sock:${pUid}:${ci}`, getItemUid(cd), aegis, bName, pUid, normSk, '');
         }
       });
     }
@@ -3143,7 +3223,7 @@
           for (let pi = 0; pi < pool.length; pi++) {
             const pc = pool[pi];
             if (pc.used || pc.fromPieceUid === pieceUid) continue;
-            if (!isCardCompatibleWithSlot({ aegis: pc.aegis }, sk)) continue;
+            if (!isCardCompatibleWithSlot({ aegis: pc.aegis, slot: pc.cardSlot || '', fromSlotKey: pc.fromSlotKey || '' }, sk)) continue;
             if (seenAegis.has(pc.aegis)) continue;
             seenAegis.add(pc.aegis);
             shortlist.push({ pc, sc: scoreCard(pc.stats, hero, role, isMag, summonerFlag) });
@@ -3163,21 +3243,45 @@
               overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
               overrideHomunByHeroId: ovHomunByHero,
             }).modeDps;
-            const thresholdDps = kept ? keptDps * 1.001 : keptDps;
-            bestDps = thresholdDps;
-            for (let ti = 0; ti < topList.length; ti++) {
-              const cand = topList[ti].pc;
-              const trialArr = nextCards.slice();
-              trialArr[ci] = cand.aegis;
-              rollingCards[mem.heroId][sk] = trialArr.filter(Boolean);
-              const tDps = evaluateTeamDps(s, members, invMap, mode, {
-                targetProfile: tp, overrideEquipByHeroId: ovEqByHero,
-                overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
-                overrideHomunByHeroId: ovHomunByHero,
-              }).modeDps;
-              if (tDps > bestDps || (Math.abs(tDps - keptDps) < 1 && !kept && topList[ti].sc > keptPre)) {
-                bestDps = tDps;
-                best = cand;
+            if (!kept) {
+              // Empty slot: fill with best compatible non-negative card (tie-break by role card score so supports never stay empty)
+              let bestPre = -Infinity;
+              bestDps = -1;
+              for (let ti = 0; ti < topList.length; ti++) {
+                const cand = topList[ti].pc;
+                const candSc = topList[ti].sc;
+                const trialArr = nextCards.slice();
+                trialArr[ci] = cand.aegis;
+                rollingCards[mem.heroId][sk] = trialArr.filter(Boolean);
+                const tDps = evaluateTeamDps(s, members, invMap, mode, {
+                  targetProfile: tp, overrideEquipByHeroId: ovEqByHero,
+                  overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
+                  overrideHomunByHeroId: ovHomunByHero,
+                }).modeDps;
+                if (tDps < keptDps * 0.999) continue;
+                if (!best || tDps > bestDps + 0.5 || (Math.abs(tDps - bestDps) <= 0.5 && candSc > bestPre)) {
+                  bestDps = tDps;
+                  bestPre = candSc;
+                  best = cand;
+                }
+              }
+            } else {
+              const thresholdDps = keptDps * 1.001;
+              bestDps = thresholdDps;
+              for (let ti = 0; ti < topList.length; ti++) {
+                const cand = topList[ti].pc;
+                const trialArr = nextCards.slice();
+                trialArr[ci] = cand.aegis;
+                rollingCards[mem.heroId][sk] = trialArr.filter(Boolean);
+                const tDps = evaluateTeamDps(s, members, invMap, mode, {
+                  targetProfile: tp, overrideEquipByHeroId: ovEqByHero,
+                  overrideCardsByHeroId: rollingCards, overrideLoadoutByHeroId: ovLoadByHero,
+                  overrideHomunByHeroId: ovHomunByHero,
+                }).modeDps;
+                if (tDps > bestDps) {
+                  bestDps = tDps;
+                  best = cand;
+                }
               }
             }
           }
@@ -3258,15 +3362,33 @@
 
     const isLearned = (id) => num(curLevels[id], 0) > 0 || curCores.indexOf(id) >= 0 || curSups.indexOf(id) >= 0 || curPass.indexOf(id) >= 0;
     const firstLvCost = (sk) => (Array.isArray(sk.costPerLv) && sk.costPerLv.length > 0 ? Math.max(1, num(sk.costPerLv[0], 1)) : 1);
+    const nextLevels = Object.assign({}, curLevels);
+    curCores.concat(curSups, curPass).forEach((id) => {
+      if (num(nextLevels[id], 0) <= 0 && !Object.prototype.hasOwnProperty.call(curLevels, id)) nextLevels[id] = 1;
+    });
+    const hasRequirements = (sk) => {
+      if (!Array.isArray(sk.requires) || sk.requires.length === 0) return true;
+      for (let i = 0; i < sk.requires.length; i++) {
+        const req = sk.requires[i];
+        if (Array.isArray(req) && req.length >= 2) {
+          if (num(nextLevels[req[0]], 0) < num(req[1], 1)) return false;
+        }
+      }
+      return true;
+    };
 
     const scoreCore = (sk) => {
       // Pure heal/resurrection skills belong at the bottom in boss DPS modes (HP_BASILICA stays an attack core!)
       if (isBossMode && (sk.isHeal || /^(AC_HEAL|AL_HEAL|PR_SANCTUARY|PR_RESURRECTION)$/i.test(sk.id))) return 0.01;
       let sc = (Math.max(0.5, num(sk.multiplier, 1)) * Math.max(1, num(sk.hits, 1))) / Math.max(0.4, num(sk.cooldown, 2.5));
       if (sk.tier === '3') sc *= 1.35;
+      if (/SUMMONPLANT/i.test(sk.id)) sc *= 1.5;
       const el = String(sk.element || '').toLowerCase();
       if (el && targetElem && ELEMENT_VS_MULT[el] && ELEMENT_VS_MULT[el][targetElem] !== undefined) sc *= ELEMENT_VS_MULT[el][targetElem];
-      if (!isLearned(sk.id)) sc *= 0.88;
+      if (!isLearned(sk.id)) {
+        const maxLv = Math.max(1, num(sk.maxLevel, 5));
+        sc *= 0.5 + 0.5 * (1 / maxLv);
+      }
       return sc;
     };
 
@@ -3274,10 +3396,11 @@
       let sc = 0;
       const isParty = sk.isPartyBuff || sk.scope === 'party';
       if (role === 'support' && isParty) sc += 120;
+      const lvForScore = isLearned(sk.id) ? Math.max(1, num(nextLevels[sk.id], 1)) : 1;
       const efs = Array.isArray(sk.effects) ? sk.effects : [];
       for (let i = 0; i < efs.length; i++) {
         const ef = efs[i];
-        const v = ef.perLv * Math.max(1, num(curLevels[sk.id], sk.maxLevel || 5));
+        const v = ef.perLv * lvForScore;
         if (ef.stat === 'atk_pct' || ef.stat === 'matk_pct') sc += v * (isParty ? 650 : 250);
         else if (ef.stat === 'boss_dmg') sc += v * (isBossMode ? 550 : 120);
         else if (ef.stat === 'str' || ef.stat === 'int' || ef.stat === 'dex') sc += v * (isParty ? 3.5 : 1.5);
@@ -3296,10 +3419,11 @@
 
     const scorePassive = (sk) => {
       let sc = 0;
+      const lvForScore = isLearned(sk.id) ? Math.max(1, num(nextLevels[sk.id], 1)) : 1;
       const efs = Array.isArray(sk.effects) ? sk.effects : [];
       for (let i = 0; i < efs.length; i++) {
         const ef = efs[i];
-        const v = ef.perLv * Math.max(1, num(curLevels[sk.id], sk.maxLevel || 5));
+        const v = ef.perLv * lvForScore;
         if (ef.stat === 'buff_potency') sc += role === 'support' ? (180 + v * 1400) : (10 + v * 60);
         else if (ef.stat === 'boss_dmg') sc += isBossMode ? 120 + v * 500 : 15;
         else if (ef.stat === 'boss_dmg_por_membro') sc += isBossMode ? 140 + v * PARTY_SIZE * 500 : 15;
@@ -3319,8 +3443,15 @@
       return sc;
     };
 
-    // Never slot an unlearned skill that cannot be learned with the hero's remaining freePts
-    let ptsBudget = freePts;
+    // Single unified freePts budget across selection + learning + top-up
+    const learn = [];
+    let ptsLeft = freePts;
+    const upsertLearn = (skillId, name, fromLv, toLv) => {
+      const ex = learn.find((l) => l.skillId === skillId);
+      if (ex) ex.toLv = Math.max(ex.toLv, toLv);
+      else learn.push({ skillId, name, fromLv, toLv });
+    };
+
     const pickTop = (slotName, scorer, count, fallbackArr) => {
       const cands = eligible.filter((sk) => sk.slot === slotName);
       if (cands.length === 0) return fallbackArr.slice(0, count);
@@ -3328,18 +3459,25 @@
       const picked = [];
       for (let i = 0; i < cands.length && picked.length < count; i++) {
         const sk = cands[i];
-        if (isLearned(sk.id)) {
+        if (num(nextLevels[sk.id], 0) > 0) {
           picked.push(sk.id);
-        } else if (ptsBudget >= firstLvCost(sk)) {
-          ptsBudget -= firstLvCost(sk);
+        } else if (hasRequirements(sk) && ptsLeft >= firstLvCost(sk)) {
+          ptsLeft -= firstLvCost(sk);
+          nextLevels[sk.id] = 1;
+          upsertLearn(sk.id, sk.name || sk.id, 0, 1);
           picked.push(sk.id);
         }
       }
-      // If fewer than count picked, pad with already-learned skills from fallbackArr
+      // Hard invariant backfill: only already-learned skills (never push Lv 0 skills that Builder drops)
       for (let fi = 0; fi < fallbackArr.length && picked.length < count; fi++) {
-        if (picked.indexOf(fallbackArr[fi]) < 0) picked.push(fallbackArr[fi]);
+        const fid = fallbackArr[fi];
+        if (picked.indexOf(fid) < 0 && num(nextLevels[fid], 0) > 0) picked.push(fid);
       }
-      return picked;
+      for (let i = 0; i < cands.length && picked.length < count; i++) {
+        const sid = cands[i].id;
+        if (picked.indexOf(sid) < 0 && num(nextLevels[sid], 0) > 0) picked.push(sid);
+      }
+      return picked.filter((id) => num(nextLevels[id], 0) > 0).slice(0, count);
     };
 
     // Priority order for spending freePts: SPICE (boss passives) -> ENGINE (party buffs) -> CORE
@@ -3347,29 +3485,8 @@
     const nextSups = pickTop('ENGINE', scoreSupport, 2, curSups);
     const nextCores = pickTop('CORE', scoreCore, 3, curCores);
 
-    // Spend available freePts: 1) learn unlearned chosen skills, 2) top up already-learned chosen skills (SPICE -> ENGINE -> CORE)
-    const learn = [];
-    const nextLevels = Object.assign({}, curLevels);
-    let ptsLeft = freePts;
+    // Spend any remaining freePts topping up chosen skills (SPICE -> ENGINE -> CORE)
     const chosen = nextPass.concat(nextSups, nextCores);
-    for (let i = 0; i < chosen.length; i++) {
-      const sid = chosen[i];
-      const curLv = Math.round(num(nextLevels[sid], 0));
-      if (curLv > 0) continue;
-      const sk = eligible.find((x) => x.id === sid);
-      if (!sk) continue;
-      const maxLv = Math.max(1, num(sk.maxLevel, 5));
-      const costs = Array.isArray(sk.costPerLv) && sk.costPerLv.length ? sk.costPerLv : [1];
-      let targetLv = 0;
-      for (let lv = 0; lv < maxLv; lv++) {
-        const c = num(costs[lv], 1);
-        if (ptsLeft >= c) { ptsLeft -= c; targetLv++; } else break;
-      }
-      if (targetLv > 0) {
-        nextLevels[sid] = targetLv;
-        learn.push({ skillId: sid, name: sk.name || sid, fromLv: 0, toLv: targetLv });
-      }
-    }
     for (let i = 0; i < chosen.length && ptsLeft > 0; i++) {
       const sid = chosen[i];
       const curLv = Math.round(num(nextLevels[sid], 0));
@@ -3384,8 +3501,9 @@
         if (ptsLeft >= c) { ptsLeft -= c; targetLv++; } else break;
       }
       if (targetLv > curLv) {
+        const origLv = Math.round(num(curLevels[sid], 0));
         nextLevels[sid] = targetLv;
-        learn.push({ skillId: sid, name: sk.name || sid, fromLv: curLv, toLv: targetLv });
+        upsertLearn(sid, sk.name || sid, origLv, targetLv);
       }
     }
 
