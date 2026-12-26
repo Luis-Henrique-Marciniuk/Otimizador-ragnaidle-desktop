@@ -1812,13 +1812,17 @@
   function getActionAutoApplySupport(action, saveOpt, invMapOpt) {
     const save = saveOpt || STATE.save;
     const invMap = invMapOpt || INVENTORY_INDEX.map;
-    if (hasLiveGameBridge()) {
-      return { supported: true, channel: 'bridge', reasonPt: 'Bridge ao vivo', reasonEn: 'Live bridge' };
+    const esmMod = getCachedGameEsmModule();
+    const cat = String((action && action.category) || 'equip');
+    if (esmMod && (cat === 'cards' || cat === 'gems')) {
+      const fnName = cat === 'cards' ? 'inv_socket_card' : 'gema_engastar';
+      if (typeof esmMod[fnName] === 'function' || (esmMod.actions && typeof esmMod.actions[fnName] === 'function')) {
+        return { supported: true, channel: 'esm_store', reasonPt: 'Acao ESM permitida', reasonEn: 'Allowed ESM action' };
+      }
     }
     if (!save || !STATE.saveKey || !STATE.saveKey.startsWith(SAVE_PREFIX) || STATE.saveKey.endsWith('::guest')) {
       return { supported: false, channel: 'manual_only', reasonPt: 'Sem save v3 valido', reasonEn: 'No valid v3 save' };
     }
-    const cat = String((action && action.category) || 'equip');
     const heroes = Array.isArray(save.heroes) ? save.heroes : [];
     const hero = heroes[action && action.heroIndex];
     if (cat === 'characters') {
@@ -2349,6 +2353,9 @@
         ['instanceActive', 'instancia ativa', 'active instance'],
         ['activeInstance', 'instancia ativa', 'active instance'],
         ['towerRunning', 'Torre em execucao', 'Tower run active'],
+        ['covilRunning', 'Covil em execucao', 'Lair run active'],
+        ['covilActive', 'Covil ativo', 'Lair active'],
+        ['lairRunning', 'Covil em execucao', 'Lair run active'],
         ['abyssRunning', 'Abismo em execucao', 'Abyss run active'],
         ['wbActive', 'World Boss em andamento', 'World Boss active'],
         ['guildBossActive', 'Boss do Cla em andamento', 'Guild Boss active'],
@@ -2614,6 +2621,293 @@
     return audit;
   }
 
+  // ----------------------------- Inline ESM Store (/assets/jogo-*.js), Allowlist & Catalog Resilience
+  const PERMITIDAS = Object.freeze(new Set([
+    'inv_socket_card',
+    'inv_unsocket_card',
+    'gema_engastar',
+    'equip_swap',
+    'party_swap',
+    'skills_apply',
+    'stats_apply',
+  ]));
+
+  const GAME_ESM_URL_RE = /^https:\/\/www\.ragnaidle\.com\.br\/assets\/jogo-[a-zA-Z0-9._-]+\.js(?:\?.*)?$/;
+
+  function getCachedGameEsmModule() {
+    return (STATE.gameModuleCache && STATE.gameModuleCache.mod && typeof STATE.gameModuleCache.mod === 'object')
+      ? STATE.gameModuleCache.mod
+      : null;
+  }
+
+  function discoverGameEsmUrl() {
+    const normalizeUrl = (raw) => {
+      if (!raw || typeof raw !== 'string') return '';
+      const s = raw.trim();
+      if (GAME_ESM_URL_RE.test(s)) return s;
+      if (s.startsWith('/assets/jogo-')) {
+        const full = `${GAME_ORIGIN}${s}`;
+        if (GAME_ESM_URL_RE.test(full)) return full;
+      }
+      return '';
+    };
+    try {
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        const scripts = document.querySelectorAll('script[type="module"][src], link[rel="modulepreload"][href]');
+        for (let i = 0; i < scripts.length; i++) {
+          const el = scripts[i];
+          const src = (typeof el.getAttribute === 'function' ? (el.getAttribute('src') || el.getAttribute('href')) : '') || el.src || el.href || '';
+          const match = normalizeUrl(src);
+          if (match) return match;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
+        const entries = performance.getEntriesByType('resource') || [];
+        for (let i = 0; i < entries.length; i++) {
+          const match = normalizeUrl(entries[i] && entries[i].name);
+          if (match) return match;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return '';
+  }
+
+  async function loadGameEsmModuleAsync(loaderFnOpt) {
+    const url = discoverGameEsmUrl();
+    if (!url) return null;
+    if (STATE.gameModuleCache && STATE.gameModuleCache.url === url && STATE.gameModuleCache.mod) {
+      return STATE.gameModuleCache.mod;
+    }
+    try {
+      let mod = null;
+      if (typeof loaderFnOpt === 'function') {
+        mod = await loaderFnOpt(url);
+      } else {
+        if (window.location.origin !== GAME_ORIGIN) return null;
+        // Dynamic import strictly restricted to same-origin /assets/jogo-*.js
+        const dynImport = new Function('u', 'return import(u)');
+        mod = await dynImport(url);
+      }
+      if (mod && typeof mod === 'object') {
+        STATE.gameModuleCache = { url, mod, loadedAt: Date.now() };
+        if (STATE.save) {
+          STATE.activeBazarUidSet = extractActiveBazarUidSet(STATE.save, mod);
+          STATE.catalogStatus = evaluateLocalCatalogStatus(STATE.save, mod);
+          scheduleRender();
+        }
+        return mod;
+      }
+    } catch (err) {
+      recordError('esmStore.load', err);
+    }
+    return null;
+  }
+
+  function extractActiveBazarUidSet(save, esmModOpt) {
+    const uids = new Set();
+    const pushListing = (entry) => {
+      if (!entry) return;
+      if (typeof entry === 'string' || typeof entry === 'number') {
+        uids.add(String(entry));
+        return;
+      }
+      if (typeof entry !== 'object') return;
+      const status = String(entry.status || entry.state || '').toLowerCase();
+      if (status === 'cancelled' || status === 'canceled' || status === 'sold' || status === 'expired' || status === 'ended') {
+        return;
+      }
+      if (entry.active === false) return;
+      const candidates = [entry.itemUid, entry.uid, entry.instanceId, entry.item && entry.item.uid, entry.item && entry.item.id];
+      for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i] !== undefined && candidates[i] !== null && String(candidates[i]) !== '') {
+          uids.add(String(candidates[i]));
+        }
+      }
+    };
+    const scanContainer = (src) => {
+      if (!src || typeof src !== 'object') return;
+      const listKeys = ['bazar', 'bazaar', 'marketListings', 'activeListings', 'bazarListings', 'anuncios', 'listings'];
+      for (let i = 0; i < listKeys.length; i++) {
+        const val = src[listKeys[i]];
+        if (Array.isArray(val)) {
+          for (let j = 0; j < val.length; j++) pushListing(val[j]);
+        } else if (isPlainObject(val)) {
+          if (Array.isArray(val.active)) val.active.forEach(pushListing);
+          if (Array.isArray(val.listings)) val.listings.forEach(pushListing);
+          if (Array.isArray(val.items)) val.items.forEach(pushListing);
+          Object.keys(val).forEach((k) => {
+            if (k !== 'active' && k !== 'listings' && k !== 'items') pushListing(val[k]);
+          });
+        }
+      }
+    };
+    scanContainer(save);
+    const mod = esmModOpt || getCachedGameEsmModule();
+    if (mod && typeof mod === 'object') {
+      scanContainer(mod);
+      if (typeof mod.getActiveListings === 'function') {
+        try {
+          const list = mod.getActiveListings();
+          if (Array.isArray(list)) list.forEach(pushListing);
+        } catch (_) { /* ignore */ }
+      }
+      if (mod.account && typeof mod.account === 'object') scanContainer(mod.account);
+    }
+    return uids;
+  }
+
+  function isItemListedInBazar(item, bazarUidSetOpt) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.listedInBazar === true || item.bazarListed === true || item.inBazar === true || item.isListed === true) {
+      return true;
+    }
+    if (item.listingId !== undefined && item.listingId !== null && String(item.listingId) !== '') {
+      return true;
+    }
+    const uidSet = bazarUidSetOpt instanceof Set ? bazarUidSetOpt : STATE.activeBazarUidSet;
+    if (uidSet && uidSet.size > 0) {
+      const uid = item.uid !== undefined && item.uid !== null ? String(item.uid) : (item.instanceId !== undefined && item.instanceId !== null ? String(item.instanceId) : '');
+      if (uid && uidSet.has(uid)) return true;
+      if (item.id !== undefined && item.id !== null && uidSet.has(String(item.id))) return true;
+    }
+    return false;
+  }
+
+  function hydrateInventoryFromServerIfAvailable() {
+    const mod = getCachedGameEsmModule();
+    if (!mod) return { invoked: false, ok: false, reason: 'esm_module_unavailable' };
+    const fn = typeof mod.hydrateInventoryFromServer === 'function'
+      ? mod.hydrateInventoryFromServer
+      : (mod.actions && typeof mod.actions.hydrateInventoryFromServer === 'function' ? mod.actions.hydrateInventoryFromServer : null);
+    if (!fn) return { invoked: false, ok: false, reason: 'hydrate_fn_absent' };
+    try {
+      const res = fn.call(mod.actions && typeof mod.actions.hydrateInventoryFromServer === 'function' ? mod.actions : mod);
+      if (res && typeof res.then === 'function') {
+        res.catch((err) => recordError('esmStore.hydrate', err));
+      }
+      return { invoked: true, ok: true, reason: 'hydrated' };
+    } catch (err) {
+      recordError('esmStore.hydrate', err);
+      return { invoked: true, ok: false, reason: err && err.message ? String(err.message) : 'hydrate_error' };
+    }
+  }
+
+  function callGameAllowedAction(actionName, payload) {
+    const name = String(actionName || '').trim();
+    if (!PERMITIDAS.has(name)) {
+      return { executed: false, ok: false, reason: 'action_not_allowed', action: name };
+    }
+    const lock = detectActiveCombatOrInstanceLock(STATE.save);
+    if (lock && lock.locked) {
+      return { executed: false, ok: false, reason: 'combat_locked', action: name, lock };
+    }
+    const mod = getCachedGameEsmModule();
+    if (!mod) {
+      return { executed: false, ok: false, reason: 'esm_module_unavailable', action: name };
+    }
+    const ctx = (mod.actions && typeof mod.actions[name] === 'function') ? mod.actions : mod;
+    const fn = ctx && typeof ctx[name] === 'function' ? ctx[name] : null;
+    if (!fn) {
+      return { executed: false, ok: false, reason: 'action_not_exposed_by_esm', action: name };
+    }
+    try {
+      const res = fn.call(ctx, payload || {});
+      const ok = res === undefined ? true : !(res && res.ok === false);
+      hydrateInventoryFromServerIfAvailable();
+      return {
+        executed: ok,
+        ok,
+        channel: 'esm_store',
+        action: name,
+        reason: res && res.reason ? String(res.reason) : (ok ? 'esm_action_ok' : 'esm_action_rejected'),
+      };
+    } catch (err) {
+      recordError('esmAction.' + name, err);
+      return { executed: false, ok: false, reason: 'esm_action_error', action: name };
+    }
+  }
+
+  function validateMonsterDummyCatalog(rawOl) {
+    const warnings = [];
+    const entries = [];
+    let skippedCount = 0;
+    if (!rawOl || typeof rawOl !== 'object') {
+      return { validCount: 0, skippedCount: 0, warnings: ['monster_catalog_missing'], entries };
+    }
+    const list = Array.isArray(rawOl) ? rawOl : Object.keys(rawOl).map((k) => Object.assign({ _key: k }, rawOl[k] && typeof rawOl[k] === 'object' ? rawOl[k] : null));
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (!e || typeof e !== 'object') {
+        skippedCount++;
+        warnings.push(`ol_entry_null_${i}`);
+        continue;
+      }
+      const id = e.id || e.aegis || e._key || '';
+      const hp = Number(e.hp);
+      if (!id || !Number.isFinite(hp) || hp <= 0) {
+        skippedCount++;
+        warnings.push(`ol_entry_malformed_${String(id || i)}`);
+        continue;
+      }
+      entries.push({
+        id: String(id),
+        name: String(e.name || id),
+        hp,
+        def: Number.isFinite(Number(e.def)) ? Number(e.def) : 0,
+        mdef: Number.isFinite(Number(e.mdef)) ? Number(e.mdef) : 0,
+        element: String(e.element || 'neutral').toLowerCase(),
+        race: String(e.race || 'formless').toLowerCase(),
+        size: String(e.size || 'medium').toLowerCase(),
+      });
+    }
+    return { validCount: entries.length, skippedCount, warnings: warnings.slice(0, 20), entries };
+  }
+
+  function evaluateLocalCatalogStatus(save, esmModOpt) {
+    const mod = esmModOpt || getCachedGameEsmModule();
+    const warnings = [];
+    const hasModItems = !!(mod && (isPlainObject(mod.itemCatalog) || isPlainObject(mod.items) || Array.isArray(mod.items)));
+    const hasModCards = !!(mod && (isPlainObject(mod.cardCatalog) || isPlainObject(mod.cards) || Array.isArray(mod.cards)));
+    const hasInlineCards = Object.keys(CARD_SLOT_CATALOG).length > 0;
+    const rawOl = mod ? (mod.Ol || mod.monsterCatalog || mod.dummies || null) : null;
+    const olRes = validateMonsterDummyCatalog(rawOl);
+    const hasLocalItemCatalog = hasModItems;
+    const hasLocalCardCatalog = hasModCards || hasInlineCards;
+    const hasMonsterCatalog = olRes.validCount > 0;
+    if (!hasLocalItemCatalog) warnings.push('item_catalog_absent');
+    if (!hasModCards) warnings.push('card_catalog_partial_local');
+    if (!hasMonsterCatalog) warnings.push('monster_catalog_absent');
+    if (olRes.skippedCount > 0) warnings.push(`monster_catalog_skipped:${olRes.skippedCount}`);
+    const partialSimulation = !hasLocalItemCatalog || !hasModCards || !hasMonsterCatalog;
+    return {
+      hasLocalItemCatalog,
+      hasLocalCardCatalog,
+      hasModCards,
+      hasMonsterCatalog,
+      partialSimulation,
+      warnings,
+      monsterCatalogSummary: { validCount: olRes.validCount, skippedCount: olRes.skippedCount },
+      saveHasInventory: !!(save && (Array.isArray(save.inventory) || isPlainObject(save.inventory))),
+    };
+  }
+
+  function renderPartialCatalogNotice() {
+    const st = STATE.catalogStatus;
+    if (!st || !st.partialSimulation) return '';
+    return `<div class="rio-card" style="margin-bottom:7px;padding:6px 8px;border-color:rgba(240,168,60,0.55);background:rgba(68,46,16,0.34);">
+      <div class="rio-row">
+        <strong style="font-size:10.5px;color:#ffd486;">${L('Simulacao parcial (catalogo local ausente)', 'Partial simulation (local catalog missing)')}</strong>
+        <span class="rio-badge warn">${L('Parcial', 'Partial')}</span>
+      </div>
+      <div class="rio-sub" style="margin-top:2px;">${L(
+        'Itens/cartas/monstros usam metadados do save e regras locais quando o modulo do jogo nao expoe o catalogo completo.',
+        'Items/cards/monsters use save metadata and local rules when the game module does not expose the full catalog.'
+      )}</div>
+    </div>`;
+  }
+
   function readLiveHostStateProbe(targetSeq, targetParty) {
     const checkCandidate = (obj, source) => {
       const saveObj = unwrapSaveContainer(obj);
@@ -2626,39 +2920,23 @@
     };
 
     try {
-      const bridgeNames = ['__ragnaidleBridge', 'ragnaidle', '__RAGNAIDLE__', '__GAME__', 'game'];
-      for (let i = 0; i < bridgeNames.length; i++) {
-        const bName = bridgeNames[i];
-        const br = window[bName];
-        if (!br || typeof br !== 'object') continue;
-        let stateCandidate = null;
-        if (typeof br.getSave === 'function') {
-          try { stateCandidate = br.getSave(); } catch (_) { /* ignore */ }
+      const esmMod = getCachedGameEsmModule();
+      if (esmMod) {
+        const candidates = [
+          typeof esmMod.getSave === 'function' ? esmMod.getSave() : null,
+          esmMod.save || null,
+          esmMod.account || null,
+          esmMod.state || null,
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+          const checked = checkCandidate(candidates[i], 'esm_store');
+          if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
+          if (checked) return checked;
         }
-        if (!stateCandidate && typeof br.getState === 'function') {
-          try { stateCandidate = br.getState(); } catch (_) { /* ignore */ }
+        if (Array.isArray(esmMod.heroes) && esmMod.heroes.length > 0) {
+          const partyMatches = checkPartyEqual(esmMod.party, targetParty);
+          return { found: true, liveSeq: null, partyMatches, source: 'esm_store:heroes' };
         }
-        if (!stateCandidate && br.save) stateCandidate = br.save;
-        if (!stateCandidate && br.state) stateCandidate = br.state;
-        const checked = checkCandidate(stateCandidate, `bridge:${bName}`);
-        if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
-        if (checked) return checked;
-      }
-    } catch (_) { /* ignore */ }
-
-    try {
-      const storeNames = ['__GAME_STATE__', '__STORE__', '__RAGNAIDLE_STORE__', 'gameState', 'saveData', 'appState', 'store', '__ZUSTAND__', '__REDUX_STORE__'];
-      for (let i = 0; i < storeNames.length; i++) {
-        const sName = storeNames[i];
-        const st = window[sName];
-        if (!st || typeof st !== 'object') continue;
-        let stateCandidate = st;
-        if (typeof st.getState === 'function') {
-          try { stateCandidate = st.getState(); } catch (_) { stateCandidate = st; }
-        }
-        const checked = checkCandidate(stateCandidate, `store:${sName}`);
-        if (checked && checked.liveSeq === Number(targetSeq) && checked.partyMatches) return checked;
-        if (checked) return checked;
       }
     } catch (_) { /* ignore */ }
 
@@ -2712,134 +2990,20 @@
       if (responded && respondedHooks.indexOf(hook) < 0) respondedHooks.push(hook);
     };
 
-    // 1. Bridge hooks (preferred live host path)
+    // 1. Live ESM module hydration (strictly read/hydrate only; mutations go through PERMITIDAS allowlist)
     try {
-      const bridgeNames = ['__ragnaidleBridge', 'ragnaidle', '__RAGNAIDLE__', '__GAME__', 'game'];
-      const mutMethods = ['applySave', 'setSave', 'hydrateSave', 'loadSave', 'replaceState', 'setState'];
-      for (let i = 0; i < bridgeNames.length; i++) {
-        const bName = bridgeNames[i];
-        const br = window[bName];
-        if (!br || typeof br !== 'object') continue;
-        for (let m = 0; m < mutMethods.length; m++) {
-          const fnName = mutMethods[m];
-          if (typeof br[fnName] === 'function') {
-            attemptedHook = true;
-            const hookId = `bridge:${bName}.${fnName}`;
-            if (!primaryChannel) primaryChannel = hookId;
-            try {
-              if (fnName === 'setState') {
-                br[fnName]((prev) => (prev && typeof prev === 'object' ? Object.assign({}, prev, mutatedSave) : mutatedSave));
-              } else {
-                br[fnName](mutatedSave, { saveKey, saveSeq: targetSeq });
-              }
-              pushHook(hookId, 'bridge', true, 'invoked');
-            } catch (err) {
-              pushHook(hookId, 'bridge', false, err && err.message ? err.message : 'error');
-            }
-            break;
-          }
-        }
-        const refreshMethods = ['syncState', 'refreshState', 'reloadSave'];
-        for (let rm = 0; rm < refreshMethods.length; rm++) {
-          const rName = refreshMethods[rm];
-          if (typeof br[rName] === 'function') {
-            attemptedHook = true;
-            const rHookId = `bridge:${bName}.${rName}`;
-            if (!primaryChannel) primaryChannel = rHookId;
-            try {
-              br[rName]();
-              pushHook(rHookId, 'bridge', true, 'refresh_invoked');
-            } catch (err) {
-              pushHook(rHookId, 'bridge', false, err && err.message ? err.message : 'error');
-            }
-            break;
-          }
+      const esmMod = getCachedGameEsmModule();
+      if (esmMod) {
+        const hyd = hydrateInventoryFromServerIfAvailable();
+        if (hyd.invoked) {
+          attemptedHook = true;
+          if (!primaryChannel) primaryChannel = 'esm_store:hydrateInventoryFromServer';
+          pushHook('esm_store:hydrateInventoryFromServer', 'esm_store', hyd.ok, hyd.reason);
         }
       }
     } catch (_) { /* ignore */ }
 
-    // 2. Global stores (Zustand/Redux or plain save objects)
-    try {
-      const storeNames = ['__GAME_STATE__', '__STORE__', '__RAGNAIDLE_STORE__', 'gameState', 'saveData', 'appState', 'store', '__ZUSTAND__', '__REDUX_STORE__'];
-      for (let i = 0; i < storeNames.length; i++) {
-        const sName = storeNames[i];
-        const st = window[sName];
-        if (!st || typeof st !== 'object') continue;
-        if (typeof st.setState === 'function') {
-          const cur = typeof st.getState === 'function' ? st.getState() : null;
-          if (isSaveLikeObject(cur) || (cur && (isSaveLikeObject(cur.save) || isSaveLikeObject(cur.game) || isSaveLikeObject(cur.data)))) {
-            attemptedHook = true;
-            const hookId = `store:${sName}.setState`;
-            if (!primaryChannel) primaryChannel = hookId;
-            try {
-              st.setState((prev) => {
-                if (isSaveLikeObject(prev)) {
-                  const next = Object.assign({}, prev);
-                  applyMutatedSaveFields(next, mutatedSave);
-                  return next;
-                }
-                if (prev && isSaveLikeObject(prev.save)) {
-                  return Object.assign({}, prev, { save: mutatedSave });
-                }
-                if (prev && isSaveLikeObject(prev.game)) {
-                  return Object.assign({}, prev, { game: mutatedSave });
-                }
-                if (prev && isSaveLikeObject(prev.data)) {
-                  return Object.assign({}, prev, { data: mutatedSave });
-                }
-                return prev;
-              });
-              pushHook(hookId, 'store', true, 'zustand_setState');
-            } catch (err) {
-              pushHook(hookId, 'store', false, err && err.message ? err.message : 'error');
-            }
-          }
-        } else if (typeof st.dispatch === 'function') {
-          const cur = typeof st.getState === 'function' ? st.getState() : null;
-          if (isSaveLikeObject(cur) || (cur && (isSaveLikeObject(cur.save) || isSaveLikeObject(cur.game) || isSaveLikeObject(cur.data)))) {
-            attemptedHook = true;
-            const hookId = `store:${sName}.dispatch`;
-            if (!primaryChannel) primaryChannel = hookId;
-            try {
-              st.dispatch({ type: 'ragnaidle/SYNC_SAVE', payload: mutatedSave, saveKey, saveSeq: targetSeq });
-              pushHook(hookId, 'store', true, 'redux_dispatch');
-            } catch (err) {
-              pushHook(hookId, 'store', false, err && err.message ? err.message : 'error');
-            }
-          }
-        } else if (isSaveLikeObject(st)) {
-          if (applyMutatedSaveFields(st, mutatedSave)) {
-            attemptedHook = true;
-            const hookId = `store:${sName}`;
-            if (!primaryChannel) primaryChannel = hookId;
-            pushHook(hookId, 'store', true, 'plain_object_patched');
-          }
-        } else if (isSaveLikeObject(st.save)) {
-          if (applyMutatedSaveFields(st.save, mutatedSave)) {
-            attemptedHook = true;
-            const hookId = `store:${sName}.save`;
-            if (!primaryChannel) primaryChannel = hookId;
-            pushHook(hookId, 'store', true, 'plain_save_patched');
-          }
-        } else if (isSaveLikeObject(st.game)) {
-          if (applyMutatedSaveFields(st.game, mutatedSave)) {
-            attemptedHook = true;
-            const hookId = `store:${sName}.game`;
-            if (!primaryChannel) primaryChannel = hookId;
-            pushHook(hookId, 'store', true, 'plain_game_patched');
-          }
-        } else if (isSaveLikeObject(st.data)) {
-          if (applyMutatedSaveFields(st.data, mutatedSave)) {
-            attemptedHook = true;
-            const hookId = `store:${sName}.data`;
-            if (!primaryChannel) primaryChannel = hookId;
-            pushHook(hookId, 'store', true, 'plain_data_patched');
-          }
-        }
-      }
-    } catch (_) { /* ignore */ }
-
-    // 3. Bounded React Fiber probe (<= 400 nodes across #root/#app/#game/body children, excluding #rio-root)
+    // 2. Bounded React Fiber probe (<= 400 nodes across #root/#app/#game/body children, excluding #rio-root)
     try {
       const roots = collectFiberProbeRoots();
       for (let r = 0; r < roots.length; r++) {
@@ -3175,7 +3339,19 @@
             const actualSp = h && c.skField ? num(h[c.skField], 0) : null;
             const branchMismatch = Boolean(c.expectedBranch && actualBranch !== String(c.expectedBranch).toLowerCase());
             const spMismatch = Boolean(c.skField && c.expectedSkillPoints !== null && actualSp !== Number(c.expectedSkillPoints));
-            if (branchMismatch || spMismatch) {
+            let levelsMismatch = false;
+            if (isPlainObject(c.expectedLevels)) {
+              const curLvMap = (h && isPlainObject(h.loadout) && isPlainObject(h.loadout.levels)) ? h.loadout.levels : (h && isPlainObject(h.skills) ? h.skills : null);
+              const lKeys = Object.keys(c.expectedLevels);
+              for (let lk = 0; lk < lKeys.length; lk++) {
+                const key = lKeys[lk];
+                if (!curLvMap || num(curLvMap[key], -1) !== num(c.expectedLevels[key], -1)) {
+                  levelsMismatch = true;
+                  break;
+                }
+              }
+            }
+            if (branchMismatch || spMismatch || levelsMismatch) {
               if (failedDomains.indexOf('skills') < 0) failedDomains.push('skills');
               failedDetails.push(`skills:${c.heroName || c.heroIndex}`);
               if (c.stepId) stepProofs[c.stepId] = { statusCode: 'REVERTIDO_PELO_HOST', detailPt: `Skills revertidas (${actualBranch || '-'})`, detailEn: `Skills reverted (${actualBranch || '-'})` };
@@ -3189,7 +3365,25 @@
             const c = checks.stats[i];
             const h = heroesArr[c.heroIndex];
             const actualPts = h && c.statField ? num(h[c.statField], 0) : (h && isPlainObject(h.stats) ? num(h.stats.unspent, 0) : null);
-            if (c.expectedStatPoints !== null && actualPts !== Number(c.expectedStatPoints)) {
+            let statValsMismatch = false;
+            if (isPlainObject(c.expectedStatSnapshot)) {
+              const sObj = h && isPlainObject(h.stats) ? h.stats : null;
+              const sKeys = Object.keys(c.expectedStatSnapshot);
+              for (let sk = 0; sk < sKeys.length; sk++) {
+                const key = sKeys[sk];
+                if (!sObj || num(sObj[key], -1) !== num(c.expectedStatSnapshot[key], -1)) {
+                  statValsMismatch = true;
+                  break;
+                }
+              }
+            }
+            if (Array.isArray(c.expectedSArray)) {
+              const hs = h && Array.isArray(h.s) ? h.s : null;
+              if (!hs || hs.length < c.expectedSArray.length || c.expectedSArray.some((v, idx) => num(hs[idx], -1) !== num(v, -1))) {
+                statValsMismatch = true;
+              }
+            }
+            if ((c.expectedStatPoints !== null && actualPts !== Number(c.expectedStatPoints)) || statValsMismatch) {
               if (failedDomains.indexOf('stats') < 0) failedDomains.push('stats');
               failedDetails.push(`stats:${c.heroName || c.heroIndex}`);
               if (c.stepId) stepProofs[c.stepId] = { statusCode: 'REVERTIDO_PELO_HOST', detailPt: `Atributos revertidos (livres: ${actualPts})`, detailEn: `Stats reverted (free: ${actualPts})` };
@@ -3370,6 +3564,12 @@
         if (typeof window.addEventListener === 'function') {
           window.addEventListener('beforeunload', finalize, true);
           window.addEventListener('pagehide', finalize, true);
+          CLEANUP_FNS.push(() => {
+            try {
+              window.removeEventListener('beforeunload', finalize, true);
+              window.removeEventListener('pagehide', finalize, true);
+            } catch (_) { /* ignore */ }
+          });
         }
       } catch (_) { /* ignore */ }
     }
@@ -3390,6 +3590,7 @@
       return null;
     }
     if (!pending || !pending.saveKey) return null;
+    hydrateInventoryFromServerIfAvailable();
     const rb = verifyCommittedSaveReadback(pending);
     if (rb.reverted) {
       markExecutionLogHostReverted(rb, 'reverted_after_reload');
@@ -3472,6 +3673,7 @@
         expectedChecks: expectedChecks || null,
         committedAt: nowMs,
       };
+      hydrateInventoryFromServerIfAvailable();
       const readback = verifyCommittedSaveReadback(payload);
       if (readback.reverted) {
         return { ok: false, reason: 'storage_readback_mismatch', readback };
@@ -3878,6 +4080,9 @@
     lastLiveSyncDiagnostics: null,
     lastCommittedPayload: null,
     lastStorageAudit: null,
+    gameModuleCache: null,
+    activeBazarUidSet: new Set(),
+    catalogStatus: null,
     needsGameReloadHint: false,
     updateDiagnostics: {
       lastUpdateCheck: '',
@@ -4175,16 +4380,19 @@
   }
 
   // Deterministic safety precedence:
-  // 1) matFav === true (hard veto)
+  // 1) matFav === true OR active Bazar listing (hard veto)
   // 2) refine >= minRefineProtect OR aegis === true (protected)
   // 3) identified === false (quarantine)
-  function classifyItemSafety(item, minRefineOverride) {
+  function classifyItemSafety(item, minRefineOverride, bazarUidSetOpt) {
     const minRefine = minRefineOverride !== undefined ? num(minRefineOverride, 7) : getMinRefineProtect();
     if (!item || typeof item !== 'object') {
       return { eligible: false, precedence: 99, vetoReason: 'missing' };
     }
     if (isItemMatFav(item)) {
       return { eligible: false, precedence: 1, vetoReason: 'matFav' };
+    }
+    if (isItemListedInBazar(item, bazarUidSetOpt)) {
+      return { eligible: false, precedence: 1, vetoReason: 'bazarListed' };
     }
     if (getItemRefine(item) >= minRefine) {
       return { eligible: false, precedence: 2, vetoReason: 'minRefineProtect' };
@@ -6875,6 +7083,9 @@
       lastExecutionLog: STATE.lastExecutionLog,
       lastLiveSyncDiagnostics: STATE.lastLiveSyncDiagnostics,
       storageAudit: STATE.lastStorageAudit,
+      catalogStatus: STATE.catalogStatus,
+      esmStoreLoaded: !!getCachedGameEsmModule(),
+      bazarProtectedCount: STATE.activeBazarUidSet ? STATE.activeBazarUidSet.size : 0,
       modulesAffected: report.modulesAffected,
       missingFields: report.missingFields,
       invalidValues: report.invalidValues,
@@ -7017,67 +7228,8 @@
     scheduleRender();
   }
 
-  function tryExecuteViaGameBridge(action) {
-    const bridge = window.__ragnaidleBridge;
-    if (!bridge || typeof bridge !== 'object') {
-      return { executed: false, reason: 'no_live_bridge' };
-    }
-    const cat = String((action && action.category) || 'equip');
-    try {
-      if (cat === 'characters') {
-        const fn = typeof bridge.swapParty === 'function'
-          ? bridge.swapParty
-          : (typeof bridge.setParty === 'function' ? bridge.setParty : null);
-        if (!fn) return { executed: false, reason: 'no_live_bridge' };
-        const res = fn.call(bridge, {
-          party: action.toPartyNames || action.toLabel,
-          expectedWorldEpoch: action.worldEpoch,
-        });
-        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
-      }
-      if (cat === 'gems' || cat === 'cards' || cat === 'skills' || cat === 'stats') {
-        if (typeof bridge.applyAction !== 'function') {
-          return { executed: false, reason: 'no_live_bridge' };
-        }
-        const res = bridge.applyAction({
-          category: cat,
-          heroIndex: action.heroIndex,
-          heroId: action.heroId,
-          slot: action.slotKey,
-          fromUid: action.fromUid,
-          toUid: action.toUid,
-          toLabel: action.toLabel,
-          expectedWorldEpoch: action.worldEpoch,
-        });
-        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
-      }
-      if (typeof bridge.equipItem === 'function') {
-        const res = bridge.equipItem({
-          heroIndex: action.heroIndex,
-          heroId: action.heroId,
-          slot: action.nativeSlotKey || action.slotKey,
-          uid: action.toUid,
-          uid2: action.toUid2 || null,
-          expectedFromUid: action.fromUid,
-          expectedFromUid2: action.fromUid2 || null,
-          expectedWorldEpoch: action.worldEpoch,
-        });
-        return { executed: !!(res && res.ok !== false), reason: res && res.reason ? String(res.reason) : 'bridge_ok' };
-      }
-    } catch (err) {
-      recordError('gameBridge.' + cat, err);
-      return { executed: false, reason: 'bridge_error' };
-    }
-    return { executed: false, reason: 'no_live_bridge' };
-  }
-
   // ----------------------- Detailed Before -> After Simulation Report (6 Domains)
   const SIM_CATEGORIES = ['equip', 'gems', 'cards', 'skills', 'stats', 'characters'];
-
-  function computeTeamDpsSnapshot(members, mode, targetNum, perHeroBonusPctMap) {
-    const evalRes = evaluateFormationMetrics(members, mode, targetNum, perHeroBonusPctMap);
-    return { modeDps: evalRes.teamModeDps, wbDps: evalRes.teamWbDps, evalRes };
-  }
 
   function computeGapSnapshot(mode, targetNum, scoreValue, wipeRiskPct) {
     const nextNum = targetNum + 1;
@@ -9492,8 +9644,23 @@
           continue;
         }
 
-        let res = tryExecuteViaGameBridge(act);
-        if (!res.executed && res.reason === 'no_live_bridge') {
+        let res = { executed: false, reason: 'use_save_v3' };
+        if (getCachedGameEsmModule() && (cat === 'cards' || cat === 'gems')) {
+          const allowedName = cat === 'cards' ? 'inv_socket_card' : 'gema_engastar';
+          const esmAttempt = callGameAllowedAction(allowedName, {
+            heroIndex: act.heroIndex,
+            heroId: act.heroId,
+            slot: act.nativeSlotKey || act.slotKey,
+            fromUid: act.fromUid,
+            toUid: act.toUid,
+            itemId: act.toItemId,
+            expectedWorldEpoch: act.worldEpoch,
+          });
+          if (esmAttempt.executed || esmAttempt.reason === 'combat_locked') {
+            res = esmAttempt;
+          }
+        }
+        if (!res.executed && res.reason !== 'combat_locked') {
           const prevHeroRef = Array.isArray(saveClone.heroes) ? saveClone.heroes[act.heroIndex] : null;
           // Capture prevUid(s) BEFORE mutating saveClone
           const preEquipEntries = [];
@@ -9538,6 +9705,9 @@
               expectedChecks.gems.push({ stepId: act.id, heroIndex: act.heroIndex, heroName: act.heroName, slotKey: act.slotKey, nativeKey: curE.nativeKey || act.slotKey, prevUid: preGemUid, expectedUid: String(act.toUid || ''), expectedItemId: String(act.toItemId || '') });
             } else if (cat === 'skills' && cHero) {
               const skField = Object.prototype.hasOwnProperty.call(cHero, 'skillPoints') ? 'skillPoints' : (Object.prototype.hasOwnProperty.call(cHero, 'unspentSkillPoints') ? 'unspentSkillPoints' : '');
+              const expectedLevels = (isPlainObject(cHero.loadout) && isPlainObject(cHero.loadout.levels))
+                ? Object.assign({}, cHero.loadout.levels)
+                : (isPlainObject(cHero.skills) ? Object.assign({}, cHero.skills) : null);
               expectedChecks.skills.push({
                 stepId: act.id,
                 heroIndex: act.heroIndex,
@@ -9545,17 +9715,26 @@
                 expectedBranch: isPlainObject(cHero.loadout) && cHero.loadout.branch ? String(cHero.loadout.branch) : '',
                 skField,
                 expectedSkillPoints: skField ? num(cHero[skField], 0) : null,
+                expectedLevels,
               });
             } else if (cat === 'stats' && cHero) {
               const statField = Object.prototype.hasOwnProperty.call(cHero, 'statPoints') ? 'statPoints'
                 : (Object.prototype.hasOwnProperty.call(cHero, 'attributePoints') ? 'attributePoints'
                   : (Object.prototype.hasOwnProperty.call(cHero, 'freeStats') ? 'freeStats' : ''));
+              const expectedStatSnapshot = isPlainObject(cHero.stats)
+                ? ['str', 'agi', 'vit', 'int', 'dex', 'luk'].reduce((acc, sk) => {
+                  if (cHero.stats[sk] !== undefined) acc[sk] = num(cHero.stats[sk], 0);
+                  return acc;
+                }, {})
+                : null;
               expectedChecks.stats.push({
                 stepId: act.id,
                 heroIndex: act.heroIndex,
                 heroName: act.heroName,
                 statField,
                 expectedStatPoints: statField ? num(cHero[statField], 0) : (isPlainObject(cHero.stats) ? num(cHero.stats.unspent, 0) : null),
+                expectedStatSnapshot: expectedStatSnapshot && Object.keys(expectedStatSnapshot).length ? expectedStatSnapshot : null,
+                expectedSArray: Array.isArray(cHero.s) && cHero.s.length >= 6 ? cHero.s.slice(0, 6) : null,
               });
             }
           }
@@ -10034,10 +10213,6 @@
       scheduleRender();
     }, 4200);
     scheduleRender();
-  }
-
-  function hasLiveGameBridge() {
-    return !!(window.__ragnaidleBridge && typeof window.__ragnaidleBridge === 'object');
   }
 
   function getPendingManualSteps() {
@@ -10762,6 +10937,7 @@
 
     return `
       ${renderExecutionToggleBar()}
+      ${renderPartialCatalogNotice()}
       <div class="rio-hero-card ${fresh.pulsing && fresh.changedHero ? 'rio-pulse' : ''}">
         <div class="rio-row" style="margin-bottom:4px;">
           <strong style="color:var(--rio-gold-hi);font-size:12.5px;">${L('Onde voce vai jogar?', 'Where are you playing?')}</strong>
@@ -10867,6 +11043,7 @@
 
     return `
       ${renderExecutionToggleBar()}
+      ${renderPartialCatalogNotice()}
       <div class="rio-card" style="border-color:var(--rio-gold);">
         <div class="rio-row" style="margin-bottom:4px;">
           <strong style="color:var(--rio-gold-hi);">${L('Equipamentos, Gemas & Cartas', 'Equipment, Gems & Cards')}</strong>
@@ -10920,6 +11097,7 @@
 
     return `
       ${renderExecutionToggleBar()}
+      ${renderPartialCatalogNotice()}
       <div class="rio-card" style="border-color:var(--rio-gold);">
         <div class="rio-row" style="margin-bottom:4px;">
           <strong style="color:var(--rio-gold-hi);">${L('Skills & Atributos', 'Skills & Stats')}</strong>
@@ -11174,7 +11352,6 @@
     } : null);
     const curLock = detectActiveCombatOrInstanceLock(STATE.save);
     const lockCls = curLock.locked ? 'err' : 'ok';
-    const lockTxt = getLang() === 'en' ? curLock.detailEn : curLock.detailPt;
     const stBadge = lsDiag
       ? `<span class="rio-badge ${(lsDiag.status === 'LIVE_SYNC_OK' || lsDiag.status === 'RELOAD_PERSISTED_OK') ? 'ok' : ((lsDiag.status === 'COMBAT_LOCKED' || lsDiag.status === 'REVERTIDO_PELO_HOST') ? 'err' : 'warn')}" title="${esc(lsDiag.status)}">${esc(humanLiveSyncBadge(lsDiag.status))}</span>`
       : `<span class="rio-badge">${L('Aguardando uso', 'Awaiting use')}</span>`;
@@ -11209,6 +11386,7 @@
         </div>
       </div>
       ${renderEquipConfirmationCard()}
+      ${renderPartialCatalogNotice()}
       ${renderLastExecutionLogCard()}
       <details class="rio-details" style="margin-bottom:8px;">
         <summary>
@@ -11570,6 +11748,8 @@
     const read = readSaveReadOnly(!!force);
     if (read.dirty || force) {
       if (read.save) {
+        STATE.activeBazarUidSet = extractActiveBazarUidSet(read.save, getCachedGameEsmModule());
+        STATE.catalogStatus = evaluateLocalCatalogStatus(read.save, getCachedGameEsmModule());
         observeCombatTelemetryFromSave(read.save);
         readLiveContentState(read.save);
         recordCalibrationObservation(read.save);
@@ -11872,6 +12052,17 @@
       getFreshnessSummary,
       ABYSS_DIFFICULTIES,
       ABYSS_MAP_ORDER,
+      PERMITIDAS,
+      discoverGameEsmUrl,
+      loadGameEsmModuleAsync,
+      getCachedGameEsmModule,
+      callGameAllowedAction,
+      hydrateInventoryFromServerIfAvailable,
+      extractActiveBazarUidSet,
+      isItemListedInBazar,
+      validateMonsterDummyCatalog,
+      evaluateLocalCatalogStatus,
+      getCatalogStatus: () => STATE.catalogStatus,
       ABYSS_GLOBAL_RULES,
       ABYSS_MAP_CATALOG,
       getAbyssMap,
@@ -12001,6 +12192,7 @@
   } catch (_) { /* standalone browser */ }
 
   postDesktop('profile_config_pull', {});
+  loadGameEsmModuleAsync().catch(() => {});
   refreshCycle(true);
   verifyPendingReloadReadback();
   postDesktop('status', { state: 'assistant' });

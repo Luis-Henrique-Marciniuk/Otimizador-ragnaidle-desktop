@@ -18,3 +18,5 @@ license.json
 *.key
 *.pem
 issuer-keys/
+ref/
+backups/
