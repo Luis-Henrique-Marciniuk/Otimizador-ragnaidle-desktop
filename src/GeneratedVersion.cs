@@ -3,6 +3,6 @@ namespace RagnaIdleDesktop
 {
     public static class GeneratedVersion
     {
-        public const string AppVersion = "1.0.9";
+        public const string AppVersion = "1.0.10";
     }
 }

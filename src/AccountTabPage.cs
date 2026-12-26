@@ -76,7 +76,7 @@ namespace RagnaIdleDesktop
             _webViewDir = ProfileManager.GetProfileWebViewDir(_profileName);
             _lang = I18n.LoadProfileLang(_profileName);
             _json = new JavaScriptSerializer();
-            _json.MaxJsonLength = 2 * 1024 * 1024;
+            _json.MaxJsonLength = 32 * 1024 * 1024;
             _baseTrayState = TrayState.Paused;
             _appDir = AppDomain.CurrentDomain.BaseDirectory;
             _lastLoadedScriptSha = string.Empty;
@@ -260,6 +260,7 @@ namespace RagnaIdleDesktop
                 _initialized = true;
                 _baseTrayState = TrayState.Running;
                 UpdateLicenseBannerUi();
+                TryPushNormalizedCatalogSync();
                 RaiseStateChanged();
             }
             catch (Exception ex)
@@ -455,6 +456,7 @@ namespace RagnaIdleDesktop
                 + _json.Serialize(_lastLoadedScriptVersion ?? string.Empty)
                 + ",\"sha256\":" + _json.Serialize(_lastLoadedScriptSha ?? string.Empty) + "}";
             PostHostMessage(envelope);
+            TryPushNormalizedCatalogSync();
         }
 
         public async Task ReloadPageAsync(string appDir)
@@ -534,6 +536,24 @@ namespace RagnaIdleDesktop
             payload["failureReason"] = diag.FailureReason ?? string.Empty;
             string envelope = "{\"source\":\"rio_host\",\"type\":\"update_diag_sync\",\"diag\":" + _json.Serialize(payload) + "}";
             PostHostMessage(envelope);
+        }
+
+        private void TryPushNormalizedCatalogSync()
+        {
+            try
+            {
+                LocalCatalogValidationResult res = LocalCatalogSync.TryLoadAndValidate(_appDir);
+                bool canSend = IsLicenseValid && res != null && res.IsValid && !string.IsNullOrEmpty(res.RawJson);
+                LocalCatalogSync.WriteHostCatalogLog(_profileName, res, canSend);
+                if (canSend)
+                {
+                    string envelope = "{\"source\":\"rio_host\",\"type\":\"catalog_sync\",\"catalog\":" + res.RawJson + "}";
+                    PostHostMessage(envelope);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private void PostHostMessage(string envelope)
@@ -936,6 +956,7 @@ namespace RagnaIdleDesktop
                 {
                     PushProfileConfigJson(ProfileConfigStore.LoadConfigJson(_profileName));
                     PushUpdateDiagnostics(Updater.LastDiagnostics);
+                    TryPushNormalizedCatalogSync();
                 }
                 else if (string.Equals(type, "profile_config_patch", StringComparison.OrdinalIgnoreCase))
                 {

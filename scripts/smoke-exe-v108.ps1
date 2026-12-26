@@ -221,7 +221,7 @@ try {
         if ($children | Where-Object { $_.Name -match 'msedgewebview2' }) {
             $wv2ChildSeen = $true
         }
-        if ($windowReady -and $wv2DirReady -and $wv2ChildSeen) {
+        if ($windowReady -and $wv2DirReady -and $wv2ChildSeen -and (Test-Path -LiteralPath (Join-Path $SmokeProfileDir 'catalog-sync.log'))) {
             break
         }
         Start-Sleep -Milliseconds 400
@@ -229,8 +229,14 @@ try {
 
     $title = ''
     try { $Proc.Refresh(); $title = $Proc.MainWindowTitle } catch { }
-    $exeOk = (-not $exitedEarly) -and $windowReady -and $wv2DirReady
-    $detail = "pid=$($Proc.Id) exitedEarly=$exitedEarly windowReady=$windowReady title='$title' wv2DirReady=$wv2DirReady wv2ChildSeen=$wv2ChildSeen runtimePresent=$([bool]$wv2RuntimeFound)"
+    $catLogPath = Join-Path $SmokeProfileDir 'catalog-sync.log'
+    $catLogSeen = Test-Path -LiteralPath $catLogPath
+    $catLogLine = ''
+    if ($catLogSeen) {
+        $catLogLine = (Get-Content -LiteralPath $catLogPath -Tail 1 -ErrorAction SilentlyContinue | Out-String).Trim()
+    }
+    $exeOk = (-not $exitedEarly) -and $windowReady -and $wv2DirReady -and $catLogSeen
+    $detail = "pid=$($Proc.Id) exitedEarly=$exitedEarly windowReady=$windowReady title='$title' wv2DirReady=$wv2DirReady wv2ChildSeen=$wv2ChildSeen runtimePresent=$([bool]$wv2RuntimeFound) hostCatalogLog=$catLogSeen [$catLogLine]"
     if ($exitedEarly) {
         $detail += " exitCode=$($Proc.ExitCode)"
     }
@@ -460,9 +466,11 @@ function makeSave(extra) {
       assert.ok(d.catalogStatus && typeof d.catalogStatus.partialSimulation === 'boolean');
       assert.strictEqual(typeof d.esmStoreLoaded, 'boolean');
       assert.strictEqual(typeof d.bazarProtectedCount, 'number');
-      assert.ok(d.storageAudit && typeof d.storageAudit === 'object');
+      assert.ok(d.storageAudit && Array.isArray(d.storageAudit.localKeys) && Array.isArray(d.storageAudit.localGameKeys));
+      assert.strictEqual(d.storageAudit.localKeys.length, d.storageAudit.localGameKeys.length);
+      assert.ok(d.storageAudit.localKeys.length >= 1, 'localKeys must be populated');
       assert.strictEqual(diagRaw.includes('SECRET_SHOULD_NOT_LEAK'), false, 'Auth token leaked into diagnostic JSON');
-      emit('RUN-03', 'Diagnostic JSON contract & zero auth leak', true, `partialSimulation=${d.catalogStatus.partialSimulation} esmStoreLoaded=${d.esmStoreLoaded} bazarProtectedCount=${d.bazarProtectedCount} localKeys=${(d.storageAudit.localKeys || []).length} authLeaked=false`);
+      emit('RUN-03', 'Diagnostic JSON contract & zero auth leak', true, `partialSimulation=${d.catalogStatus.partialSimulation} esmStoreLoaded=${d.esmStoreLoaded} bazarProtectedCount=${d.bazarProtectedCount} localKeys=${d.storageAudit.localKeys.length} authLeaked=false`);
     } catch (e) {
       emit('RUN-03', 'Diagnostic JSON contract & zero auth leak', false, e.message);
     }
@@ -513,7 +521,16 @@ function makeSave(extra) {
       assert.strictEqual(rbFail.ok, false);
       assert.strictEqual(rbFail.reason, 'no_committed_payload');
 
-      emit('RUN-04', 'Runtime invariants (PERMITIDAS, locks, bazar, readback)', true, 'allowlist=OK locks(tower/covil/wb)=OK bazarVeto=OK readback(CONFIRMADO_NO_SAVE,REVERTIDO_PELO_HOST,NO_OP,FALHOU_path)=OK');
+      // Extended planning smoke checks (Covil 3F, Deck Rotation, liberar[])
+      const covil = env.dbg.buildCovilThreePhasePlan(save, {});
+      assert.strictEqual(covil.phases.length, 3);
+      assert.ok(covil.phase3Deck && covil.phase3Deck.members.length === 4);
+      const rot = env.dbg.buildDeckRotationPlan(save, { covilPhases: covil });
+      assert.ok(rot.decks.covil_phase3 && rot.rotationSteps.length === 8);
+      const rel = env.dbg.buildCardReleaseAndSwapPlan(save, ['h1', 'h2', 'h3', 'h4'], { minRefineProtect: 7 });
+      assert.ok(Array.isArray(rel.liberar) && Array.isArray(rel.blocked));
+
+      emit('RUN-04', 'Runtime invariants (PERMITIDAS, locks, bazar, readback, plans)', true, 'allowlist=OK locks(tower/covil/wb)=OK bazarVeto=OK readback(CONFIRMADO_NO_SAVE,REVERTIDO_PELO_HOST,NO_OP,FALHOU_path)=OK covil3F=OK decks=OK liberar=OK');
     } catch (e) {
       emit('RUN-04', 'Runtime invariants (PERMITIDAS, locks, bazar, readback)', false, e.message);
     }

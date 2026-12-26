@@ -50,28 +50,28 @@ function normalizeCardSlotGroup(raw) {
   const s = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
   if (s === 'armor' || s === 'armour' || s === 'body' || s === 'armadura') return 'armor';
-  if (s === 'righthand' || s === 'weapon' || s === 'mainhand' || s === 'arma') return 'rightHand';
-  if (s === 'lefthand' || s === 'shield' || s === 'offhand' || s === 'escudo') return 'leftHand';
+  if (s === 'righthand' || s === 'right_hand' || s === 'both_hand' || s === 'weapon' || s === 'mainhand' || s === 'arma') return 'rightHand';
+  if (s === 'lefthand' || s === 'left_hand' || s === 'shield' || s === 'offhand' || s === 'escudo') return 'leftHand';
   if (s === 'garment' || s === 'robe' || s === 'cloak' || s === 'manteau' || s === 'capa') return 'garment';
   if (s === 'shoes' || s === 'footgear' || s === 'boots' || s === 'botas') return 'shoes';
-  if (s === 'head' || s === 'headtop' || s === 'headmid' || s === 'headlow' || s === 'headgear' || s === 'helm' || s === 'topo') return 'headTop';
-  if (s === 'acc' || s === 'acc1' || s === 'acc2' || s === 'accessory' || s === 'accessories' || s === 'acessorio') return 'acc';
+  if (s === 'head' || s === 'headtop' || s === 'head_top' || s === 'costume_head_top' || s === 'headmid' || s === 'head_mid' || s === 'headlow' || s === 'head_low' || s === 'headgear' || s === 'helm' || s === 'topo') return 'headTop';
+  if (s === 'acc' || s === 'acc1' || s === 'acc2' || s === 'accessory' || s === 'accessories' || s === 'both_accessory' || s === 'right_accessory' || s === 'left_accessory' || s === 'acessorio') return 'acc';
   return '';
 }
 
 function normalizeEquipSlot(raw) {
   const s = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
-  if (s === 'righthand' || s === 'weapon' || s === 'mainhand' || s === 'arma') return 'rightHand';
-  if (s === 'lefthand' || s === 'shield' || s === 'offhand' || s === 'escudo') return 'leftHand';
+  if (s === 'righthand' || s === 'right_hand' || s === 'both_hand' || s === 'weapon' || s === 'mainhand' || s === 'arma') return 'rightHand';
+  if (s === 'lefthand' || s === 'left_hand' || s === 'shield' || s === 'offhand' || s === 'escudo') return 'leftHand';
   if (s === 'armor' || s === 'armour' || s === 'body' || s === 'armadura') return 'armor';
   if (s === 'garment' || s === 'robe' || s === 'cloak' || s === 'manteau' || s === 'capa') return 'garment';
   if (s === 'shoes' || s === 'footgear' || s === 'boots' || s === 'botas') return 'shoes';
-  if (s === 'headtop' || s === 'head' || s === 'headgear' || s === 'helm' || s === 'topo') return 'headTop';
-  if (s === 'headmid' || s === 'mid' || s === 'meio') return 'headMid';
-  if (s === 'headlow' || s === 'low' || s === 'baixo') return 'headLow';
-  if (s === 'acc1' || s === 'accessory1' || s === 'ring1') return 'acc1';
-  if (s === 'acc2' || s === 'accessory2' || s === 'ring2') return 'acc2';
+  if (s === 'headtop' || s === 'head_top' || s === 'costume_head_top' || s === 'head' || s === 'headgear' || s === 'helm' || s === 'topo') return 'headTop';
+  if (s === 'headmid' || s === 'head_mid' || s === 'mid' || s === 'meio') return 'headMid';
+  if (s === 'headlow' || s === 'head_low' || s === 'low' || s === 'baixo') return 'headLow';
+  if (s === 'acc1' || s === 'accessory1' || s === 'ring1' || s === 'both_accessory' || s === 'right_accessory') return 'acc1';
+  if (s === 'acc2' || s === 'accessory2' || s === 'ring2' || s === 'left_accessory') return 'acc2';
   if (s === 'acc' || s === 'accessory' || s === 'accessories' || s === 'acessorio') return 'acc1';
   return '';
 }
@@ -161,6 +161,9 @@ function validateMonsterCatalog(raw) {
       floor: floorNum !== null && floorNum > 0 ? Math.round(floorNum) : null,
       mode: String(e.mode || '').trim().toLowerCase(),
       tags: Array.isArray(e.tags) ? e.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [],
+      drops: Array.isArray(e.drops)
+        ? e.drops.map((d) => (typeof d === 'string' ? d.trim() : (d && d.item ? String(d.item).trim() : ''))).filter(Boolean).slice(0, 8)
+        : [],
     };
     entries.push(rec);
     addLookupAliases(byId, rec, [rec.id, rec.name, e.aegis]);
@@ -195,13 +198,21 @@ function validateItemCatalog(raw) {
     }
 
     const rawKind = String(e.kind || e.type || e.category || 'equip').trim().toLowerCase();
-    const rawSlot = e.slot || e.equipSlot || e.slotType || e.wearSlot || e.part || e.position || '';
+    const rawSlot = e.slot || e.equipSlot || e.loc || e.slotType || e.wearSlot || e.part || e.position || '';
     const slot = normalizeEquipSlot(rawSlot);
     const kind = /(card|carta)/.test(rawKind)
       ? 'card'
       : (/(gem|gema|rune|runa|jewel|orb)/.test(rawKind)
         ? 'gem'
-        : (/(material|mat|consum|potion|etc|misc)/.test(rawKind) ? 'material' : 'equip'));
+        : (/(material|mat|consum|potion|etc|misc|healing|usable|delayconsume|ammo|cash|petarmor)/.test(rawKind) ? 'material' : 'equip'));
+
+    const stats = sanitizeStatsMap(e.stats || e.affixes || e.bonuses);
+    const topNumericKeys = ['atk', 'matk', 'def', 'mdef'];
+    for (let ti = 0; ti < topNumericKeys.length; ti++) {
+      const tk = topNumericKeys[ti];
+      const nv = Number(e[tk]);
+      if (stats[tk] === undefined && Number.isFinite(nv) && nv > 0) stats[tk] = nv;
+    }
 
     const rec = {
       id,
@@ -209,10 +220,14 @@ function validateItemCatalog(raw) {
       name: String(e.name || e.aegis || id).trim(),
       kind,
       slot,
+      loc: e.loc ? String(e.loc).trim() : '',
+      subType: e.subType ? String(e.subType).trim() : '',
+      rarity: e.rarity ? String(e.rarity).trim().toLowerCase() : '',
+      reqLv: Math.max(0, Math.round(toFiniteNumber(e.reqLv, 0))),
       refineable: e.refineable !== false,
       maxCards: Math.max(0, Math.round(toFiniteNumber(e.maxCards !== undefined ? e.maxCards : e.slots, 0))),
       maxGems: Math.max(0, Math.round(toFiniteNumber(e.maxGems !== undefined ? e.maxGems : e.gemSlots, 0))),
-      stats: sanitizeStatsMap(e.stats || e.affixes || e.bonuses),
+      stats,
     };
     entries.push(rec);
     addLookupAliases(byId, rec, [rec.id, rec.aegis, rec.name, e.defId]);
@@ -245,7 +260,7 @@ function validateCardCatalog(raw) {
       pushWarning(warnings, `card_entry_missing_id:${list[i].key}`);
       continue;
     }
-    const rawSlot = e.slotGroup || e.slot || e.equipSlot || e.targetSlot || e.compoundOn || e.location || '';
+    const rawSlot = e.slotGroup || e.slot || e.equipSlot || e.loc || e.targetSlot || e.compoundOn || e.location || '';
     const slotGroup = normalizeCardSlotGroup(rawSlot);
     if (!slotGroup || CANONICAL_CARD_SLOTS.indexOf(slotGroup) < 0) {
       skippedCount++;
@@ -286,7 +301,13 @@ function validateSkillCatalog(raw) {
       pushWarning(warnings, `skill_entry_invalid_type:${list[i].key}`);
       continue;
     }
-    const id = String(e.id || e.aegis || e._key || '').trim();
+    // Skip map objects accidentally matched as skills (e.g., gamedata::M has biome + mobs[])
+    if (e.biome !== undefined && Array.isArray(e.mobs) && e.skill_id === undefined && e.max_lv === undefined && e.cooldown_s === undefined) {
+      skippedCount++;
+      pushWarning(warnings, `skill_entry_is_map_object:${list[i].key}`);
+      continue;
+    }
+    const id = String(e.skill_id || e.id || e.aegis || e._key || '').trim();
     if (!id) {
       skippedCount++;
       pushWarning(warnings, `skill_entry_missing_id:${list[i].key}`);
@@ -294,18 +315,30 @@ function validateSkillCatalog(raw) {
     }
     const roleRaw = String(e.roleHint || e.role || '').trim().toLowerCase();
     const roleHint = (roleRaw === 'dps' || roleRaw === 'tank' || roleRaw === 'support') ? roleRaw : '';
-    const dmgRaw = String(e.damageType || e.elementType || '').trim().toLowerCase();
-    const damageType = (dmgRaw === 'magic' || dmgRaw === 'magical') ? 'magic' : 'physical';
+    const dmgRaw = String(e.damageType || e.dmg_type || e.elementType || '').trim().toLowerCase();
+    const damageType = (dmgRaw === 'magic' || dmgRaw === 'magical' || dmgRaw === 'matk') ? 'magic' : 'physical';
+    const maxLevel = Math.max(1, Math.round(toFiniteNumber(e.maxLevel !== undefined ? e.maxLevel : e.max_lv, 10)));
+    const baseModPct = toFiniteNumber(e.base_mod_pct, null);
+    const perLevelPct = toFiniteNumber(e.per_level_pct, 0);
+    const computedMul = baseModPct !== null
+      ? Math.max(0, (baseModPct + perLevelPct * Math.max(0, maxLevel - 1)) / 100)
+      : Math.max(0, toFiniteNumber(e.multiplier, 1));
 
     const rec = {
       id,
       name: String(e.name || id).trim(),
-      classId: String(e.classId || e.job || '').trim().toLowerCase(),
+      classId: String(e.classId || e.base_class || e.job || '').trim().toLowerCase(),
+      branch: e.branch ? String(e.branch).trim() : '',
       roleHint,
       damageType,
-      maxLevel: Math.max(1, Math.round(toFiniteNumber(e.maxLevel, 10))),
-      multiplier: Math.max(0, toFiniteNumber(e.multiplier, 1)),
-      cooldown: Math.max(0, toFiniteNumber(e.cooldown, 0)),
+      element: e.element ? String(e.element).trim().toLowerCase() : '',
+      archetype: e.archetype ? String(e.archetype).trim().toLowerCase() : '',
+      scalingStat: e.scaling_stat ? String(e.scaling_stat).trim().toLowerCase() : '',
+      hits: Math.max(1, Math.round(toFiniteNumber(e.hits, 1))),
+      maxLevel,
+      multiplier: Number(computedMul.toFixed(4)),
+      cooldown: Math.max(0, toFiniteNumber(e.cooldown !== undefined ? e.cooldown : e.cooldown_s, 0)),
+      spCost: Math.max(0, toFiniteNumber(e.sp_cost, 0)),
       isPartyBuff: e.isPartyBuff === true || e.partyBuff === true,
       isHeal: e.isHeal === true || e.heal === true,
     };
@@ -334,10 +367,47 @@ function validateGemRangesCatalog(raw) {
       pushWarning(warnings, `gem_range_invalid_type:${list[i].key}`);
       continue;
     }
-    const stat = String(e.stat || e.key || e.id || e._key || '').trim().toLowerCase();
+    const stat = String(e.stat || e.key || e.s || e.id || e._key || '').trim().toLowerCase();
     const id = String(e.id || e._key || stat).trim();
-    const minVal = Number(e.min !== undefined ? e.min : 0);
-    const maxVal = Number(e.max);
+    let minVal = Number(e.min !== undefined ? e.min : 0);
+    let maxVal = Number(e.max);
+    let byRarity = null;
+    // Support official RagnaIdle gamedata::ge (`faixa: [min, max]`, `{ min, max }`, or `{ rare: [1,3], epic: [2,5], legendary: [4,8], mythic: [6,12] }`) and gemasFaixas::Q (`normal: [min, max]`)
+    if (!Number.isFinite(maxVal)) {
+      const faixa = e.faixa !== undefined ? e.faixa : (e.normal !== undefined ? e.normal : null);
+      if (Array.isArray(faixa) && faixa.length >= 2) {
+        minVal = Number(faixa[0]);
+        maxVal = Number(faixa[1]);
+      } else if (isPlainObject(faixa)) {
+        if (faixa.max !== undefined) {
+          minVal = Number(faixa.min !== undefined ? faixa.min : 0);
+          maxVal = Number(faixa.max);
+        } else {
+          let lo = Infinity;
+          let hi = -Infinity;
+          const rarityMap = {};
+          const fKeys = Object.keys(faixa);
+          for (let fi = 0; fi < fKeys.length; fi++) {
+            const fk = fKeys[fi];
+            const pair = faixa[fk];
+            if (Array.isArray(pair) && pair.length >= 2) {
+              const p0 = Number(pair[0]);
+              const p1 = Number(pair[1]);
+              if (Number.isFinite(p0) && Number.isFinite(p1) && p0 <= p1) {
+                rarityMap[String(fk).toLowerCase()] = [p0, p1];
+                if (p0 < lo) lo = p0;
+                if (p1 > hi) hi = p1;
+              }
+            }
+          }
+          if (Object.keys(rarityMap).length > 0 && Number.isFinite(lo) && Number.isFinite(hi)) {
+            minVal = lo;
+            maxVal = hi;
+            byRarity = rarityMap;
+          }
+        }
+      }
+    }
     if (!stat) {
       skippedCount++;
       pushWarning(warnings, `gem_range_missing_stat:${list[i].key}`);
@@ -355,8 +425,13 @@ function validateGemRangesCatalog(raw) {
       min: minVal,
       max: maxVal,
       tier: Math.max(1, Math.round(toFiniteNumber(e.tier, 1))),
-      unit: String(e.unit || 'flat').trim().toLowerCase(),
+      unit: String(e.unit || e.un || 'flat').trim().toLowerCase(),
     };
+    if (byRarity) rec.byRarity = byRarity;
+    if (Array.isArray(e.tipos)) rec.tipos = e.tipos.map((t) => String(t).trim().toLowerCase()).filter(Boolean);
+    if (e.grupo) rec.grupo = String(e.grupo).trim().toLowerCase();
+    if (e.motor) rec.motor = String(e.motor).trim().toLowerCase();
+    if (e.nome) rec.nome = String(e.nome).trim();
     entries.push(rec);
     addLookupAliases(byId, rec, [rec.id, rec.stat]);
   }
@@ -445,9 +520,22 @@ function normalizeCatalogBundle(rawBundle, fileReportOpt, thresholdsOpt) {
     return val;
   };
 
+  const rawItemsInput = pickEntriesOrRaw(d.items || d.itemCatalog);
   const monsters = validateMonsterCatalog(pickEntriesOrRaw(d.monsters || d.dummies || d.Ol || d.ol));
-  const items = validateItemCatalog(pickEntriesOrRaw(d.items || d.itemCatalog));
-  const cards = validateCardCatalog(pickEntriesOrRaw(d.cards || d.cardCatalog));
+  const items = validateItemCatalog(rawItemsInput);
+  let cardsSource = pickEntriesOrRaw(d.cards || d.cardCatalog);
+  if ((!cardsSource || typeof cardsSource !== 'object') && rawItemsInput && typeof rawItemsInput === 'object') {
+    const itemList = toEntryList(rawItemsInput);
+    const extractedCards = [];
+    for (let i = 0; i < itemList.length; i++) {
+      const it = itemList[i].item;
+      if (!isPlainObject(it)) continue;
+      const t = String(it.type || it.kind || '').trim().toLowerCase();
+      if (t === 'card' || t === 'carta') extractedCards.push(it);
+    }
+    if (extractedCards.length > 0) cardsSource = extractedCards;
+  }
+  const cards = validateCardCatalog(cardsSource);
   const skills = validateSkillCatalog(pickEntriesOrRaw(d.skills || d.skillCatalog));
   const gemRanges = validateGemRangesCatalog(pickEntriesOrRaw(d.gemRanges || d.gems || d.gemCatalog));
 

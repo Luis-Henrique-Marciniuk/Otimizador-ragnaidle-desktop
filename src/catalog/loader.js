@@ -58,11 +58,38 @@ function safeReadJsonFile(filePath) {
   }
 }
 
+function buildCompactSerializableBundle(bundle) {
+  const srcDomains = bundle && bundle.domains && typeof bundle.domains === 'object' ? bundle.domains : {};
+  const compactDomains = {};
+  for (const k of Object.keys(srcDomains)) {
+    const dom = srcDomains[k];
+    if (!dom || typeof dom !== 'object') {
+      compactDomains[k] = dom;
+      continue;
+    }
+    compactDomains[k] = {
+      validCount: dom.validCount,
+      skippedCount: dom.skippedCount,
+      warnings: Array.isArray(dom.warnings) ? dom.warnings.slice(0, 20) : [],
+      entries: Array.isArray(dom.entries) ? dom.entries : [],
+    };
+  }
+  return {
+    schemaVersion: bundle.schemaVersion,
+    source: bundle.source,
+    normalizedAt: bundle.normalizedAt,
+    domains: compactDomains,
+    report: bundle.report,
+    status: bundle.status,
+  };
+}
+
 function writeJsonAtomic(outPath, payload) {
   const dir = path.dirname(outPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${outPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  const serializable = buildCompactSerializableBundle(payload);
+  fs.writeFileSync(tmpPath, JSON.stringify(serializable) + '\n', 'utf8');
   fs.renameSync(tmpPath, outPath);
 }
 
