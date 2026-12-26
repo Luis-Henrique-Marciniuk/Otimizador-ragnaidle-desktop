@@ -332,6 +332,28 @@ function validateSkillCatalog(raw) {
       ? Math.max(0, (baseModPct + perLevelPct * Math.max(0, maxLevel - 1)) / 100)
       : Math.max(0, toFiniteNumber(e.multiplier, 1));
 
+    const rawSlot = String(e.slot || '').trim().toUpperCase();
+    const slot = (rawSlot === 'CORE' || rawSlot === 'ENGINE' || rawSlot === 'SPICE') ? rawSlot : '';
+    const scope = String(e.scope || '').trim().toLowerCase();
+    const class3 = String(e.class3 || '').trim().toUpperCase();
+    const classT = String(e.classT || '').trim().toUpperCase();
+    const class2 = String(e.class2 || '').trim().toUpperCase();
+    const tier = e.tier !== undefined && e.tier !== null ? String(e.tier).trim().toUpperCase() : '';
+    const duration = Math.max(0, toFiniteNumber(e.duration_s, 0));
+    const costPerLv = Array.isArray(e.cost_per_lv)
+      ? e.cost_per_lv.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 0)
+      : [];
+    const effects = [];
+    if (Array.isArray(e.effects)) {
+      for (let ei = 0; ei < e.effects.length; ei++) {
+        const ef = e.effects[ei];
+        if (!isPlainObject(ef) || !ef.stat) continue;
+        const perLv = Number(ef.per_lv !== undefined ? ef.per_lv : ef.perLv);
+        if (!Number.isFinite(perLv) || perLv === 0) continue;
+        effects.push({ stat: String(ef.stat).trim().toLowerCase(), perLv });
+      }
+    }
+
     const rec = {
       id,
       name: String(e.name || id).trim(),
@@ -347,9 +369,18 @@ function validateSkillCatalog(raw) {
       multiplier: Number(computedMul.toFixed(4)),
       cooldown: Math.max(0, toFiniteNumber(e.cooldown !== undefined ? e.cooldown : e.cooldown_s, 0)),
       spCost: Math.max(0, toFiniteNumber(e.sp_cost, 0)),
-      isPartyBuff: e.isPartyBuff === true || e.partyBuff === true,
+      isPartyBuff: e.isPartyBuff === true || e.partyBuff === true || scope === 'party',
       isHeal: e.isHeal === true || e.heal === true,
     };
+    if (slot) rec.slot = slot;
+    if (class3) rec.class3 = class3;
+    if (classT) rec.classT = classT;
+    if (class2) rec.class2 = class2;
+    if (tier) rec.tier = tier;
+    if (scope) rec.scope = scope;
+    if (duration > 0) rec.duration = duration;
+    if (costPerLv.length > 0) rec.costPerLv = costPerLv;
+    if (effects.length > 0) rec.effects = effects;
     entries.push(rec);
     addLookupAliases(byId, rec, [rec.id, rec.name, e.aegis]);
   }

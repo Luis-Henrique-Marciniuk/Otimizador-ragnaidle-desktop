@@ -1544,8 +1544,189 @@ function runTests() {
     }
   }
 
+  // 19) v1.1.6: buffPotency fix, team-DPS equip ranking (squared crit E*E), skill/homun/card optimizers & Builder #z round-trip
+  {
+    const dir = makeTempDir('rio-cat-p19-');
+    const outFile = path.join(dir, 'norm19.json');
+    try {
+      fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify({
+        domains: {
+          monsters: [
+            { id: 1002, name: 'Twisted God Freyja', hp: 5000000, def: 320, mdef: 320, element: 'holy', race: 'angel', size: 'medium', isBoss: true },
+          ],
+          items: {
+            Robe_Of_Judgement: { id: 200, aegis: 'Robe_Of_Judgement', name: 'Manto Clerical', type: 'Armor', loc: 'Armor', def: 100, slots: 1, reqLv: 100, rarity: 'epic' },
+            Robe_Of_Affection_Cobica: { id: 201, aegis: 'Robe_Of_Affection_Cobica', name: 'Vestes Sagradas', type: 'Armor', loc: 'Armor', def: 140, slots: 2, reqLv: 130, rarity: 'legendary' },
+            Shawl_Of_Affection: { id: 202, aegis: 'Shawl_Of_Affection', name: 'Xale da Devocao', type: 'Armor', loc: 'Garment', def: 30, slots: 1, reqLv: 100, rarity: 'epic' },
+            Ulfhedinn_Virtude: { id: 203, aegis: 'Ulfhedinn_Virtude', name: 'Manto da Vigilia', type: 'Armor', loc: 'Garment', def: 60, slots: 2, reqLv: 130, rarity: 'legendary' },
+            Ati_Atihan_Hat__Virtude: { id: 204, aegis: 'Ati_Atihan_Hat__Virtude', name: 'Mascara do Animo', type: 'Armor', loc: 'Head_Low', def: 15, slots: 1, reqLv: 100, rarity: 'epic' },
+            Hyegun_Hat_Virtude: { id: 205, aegis: 'Hyegun_Hat_Virtude', name: 'Chapeu Hyegun', type: 'Armor', loc: 'Head_Low', def: 30, slots: 1, reqLv: 130, rarity: 'legendary' },
+            Tidal_Shoes_Virtude: { id: 206, aegis: 'Tidal_Shoes_Virtude', name: 'Botas da Diligencia', type: 'Armor', loc: 'Shoes', def: 40, slots: 2, reqLv: 130, rarity: 'legendary' },
+            Supplement_Part_Agi_Virtude: { id: 207, aegis: 'Supplement_Part_Agi_Virtude', name: 'Botas da Prudencia', type: 'Armor', loc: 'Shoes', def: 50, slots: 2, reqLv: 150, rarity: 'mythic' },
+            Green_Operation_Coat_Cobica: { id: 208, aegis: 'Green_Operation_Coat_Cobica', name: 'Bata Cirurgica', type: 'Armor', loc: 'Armor', def: 150, slots: 2, reqLv: 150, rarity: 'mythic' },
+            Orc_Load_Card: { id: 4090, aegis: 'Orc_Load_Card', name: 'Orc Lord Card', type: 'Card', loc: 'Armor' },
+            AngerMoonlight_Card: { id: 4091, aegis: 'AngerMoonlight_Card', name: 'Anger Moonlight Card', type: 'Card', loc: 'Armor' },
+            Eddga_Card: { id: 4092, aegis: 'Eddga_Card', name: 'Eddga Card', type: 'Card', loc: 'Shoes' },
+            Poring_Card: { id: 4001, aegis: 'Poring_Card', name: 'Poring Card', type: 'Card', loc: 'Armor' },
+            Sohee_Card: { id: 4002, aegis: 'Sohee_Card', name: 'Sohee Card', type: 'Card', loc: 'Shoes' },
+          },
+          cards: [
+            { id: 4090, aegis: 'Orc_Load_Card', name: 'Orc Lord Card', type: 'Card', loc: 'Armor' },
+            { id: 4091, aegis: 'AngerMoonlight_Card', name: 'Anger Moonlight Card', type: 'Card', loc: 'Armor' },
+            { id: 4092, aegis: 'Eddga_Card', name: 'Eddga Card', type: 'Card', loc: 'Shoes' },
+            { id: 4001, aegis: 'Poring_Card', name: 'Poring Card', type: 'Card', loc: 'Armor' },
+            { id: 4002, aegis: 'Sohee_Card', name: 'Sohee Card', type: 'Card', loc: 'Shoes' },
+          ],
+          skills: [
+            { skill_id: 'GN_CARTCANNON', name: 'Cart Cannon', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 400, per_level_pct: 58, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_CARTTORNADO', name: 'Cart Tornado', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 3, base_mod_pct: 340, per_level_pct: 48, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_SUMMONPLANT', name: 'Summon Plant', slot: 'CORE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cooldown_s: 2, base_mod_pct: 135, per_level_pct: 20, element: 'NEUTRAL', hits: 1 },
+            { skill_id: 'GN_BOSSMASTERY_GN', name: 'Special Pharmacy', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 10, cost_per_lv: [1,1,2,2,3,3,4,4,5,5], effects: [{ stat: 'boss_dmg', per_lv: 0.03 }] },
+            { skill_id: 'GN_PLANTMASTERY', name: 'Plant Cultivation', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 10, cost_per_lv: [1,1,2,2,3,3,4,4,5,5], effects: [{ stat: 'summon_dmg', per_lv: 0.05 }] },
+            { skill_id: 'GN_CHEMMASTERY', name: 'Chem Mastery', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 10, cost_per_lv: [1,1,2,2,3,3,4,4,5,5], effects: [{ stat: 'dot_dmg', per_lv: 0.04 }, { stat: 'str_to_int', per_lv: 0.05 }, { stat: 'int_to_str', per_lv: 0.05 }] },
+            { skill_id: 'GN_CALLHOMUN', name: 'Call Homunculus', slot: 'SPICE', base_class: 'MERCHANT', branch: 'ALL', class3: 'GENETIC', tier: 3, max_lv: 5, cost_per_lv: [1,2,3,4,5], effects: [{ stat: 'summon_dmg', per_lv: 0.1 }] },
+            { skill_id: 'CG_MARIONETTE', name: 'Controle Marionete', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', classT: 'CLOWN', tier: 'T', scope: 'party', duration_s: 40, cooldown_s: 50, max_lv: 5, effects: [{ stat: 'str', per_lv: 6 }] },
+            { skill_id: 'MI_WINDWALK_MI', name: 'Wind Walk', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', class3: 'MINSTREL', tier: 3, cooldown_s: 60, max_lv: 5, effects: [{ stat: 'flee', per_lv: 7 }, { stat: 'move_spd', per_lv: 0.037 }] },
+            { skill_id: 'MI_TALENT', name: 'Talent', slot: 'ENGINE', base_class: 'ARCHER', branch: 'ALL', class3: 'MINSTREL', tier: 3, scope: 'party', cooldown_s: 60, max_lv: 5, effects: [{ stat: 'dex', per_lv: 6 }] },
+          ],
+        },
+      }), 'utf8');
+      fs.writeFileSync(path.join(dir, 'equip-rules.json'), JSON.stringify({
+        specialItems: {
+          items: {
+            Robe_Of_Judgement: { name: 'Manto Clerical', rarity: 'epic', onlyLine: 'Acolyte', reqLv: 100 },
+            Robe_Of_Affection_Cobica: { name: 'Vestes Sagradas', rarity: 'legendary', onlyLine: 'Acolyte', reqLv: 130 },
+            Shawl_Of_Affection: { name: 'Xale da Devocao', rarity: 'epic', onlyLine: 'Acolyte', reqLv: 100 },
+            Ulfhedinn_Virtude: { name: 'Manto da Vigilia', rarity: 'legendary', reqLv: 130 },
+            Ati_Atihan_Hat__Virtude: { name: 'Mascara do Animo', rarity: 'epic', reqLv: 100 },
+            Hyegun_Hat_Virtude: { name: 'Chapeu Hyegun', rarity: 'legendary', reqLv: 130 },
+            Tidal_Shoes_Virtude: { name: 'Botas da Diligencia', rarity: 'legendary', reqLv: 130 },
+            Supplement_Part_Agi_Virtude: { name: 'Botas da Prudencia', rarity: 'mythic', reqLv: 150 },
+          },
+          effects: {
+            Robe_Of_Judgement: { mdef: 6, vit: 4, buffPotency: 17 },
+            Robe_Of_Affection_Cobica: { mdef: 12, dmgRed: 8, comboMastery: 34 },
+            Shawl_Of_Affection: { mdef: 6, flee: 15, buffPotency: 17 },
+            Ulfhedinn_Virtude: { dmgRed: 8, hpPct: 22, mdef: 10 },
+            Ati_Atihan_Hat__Virtude: { buffPotency: 10, hpPct: 12, vit: 4 },
+            Tidal_Shoes_Virtude: { atkPct: 5, agi: 6, critDmg: 15 },
+            Supplement_Part_Agi_Virtude: { aspd: 12, crit: 15, critDmg: 60, cdr: 15 },
+          },
+          refineFx: {
+            Supplement_Part_Agi_Virtude: Array.from({ length: 21 }, (_, idx) => (idx === 20 ? { critDmg: 60 } : null)),
+            Tidal_Shoes_Virtude: Array.from({ length: 21 }, (_, idx) => (idx === 20 ? { atkPct: 15 } : null)),
+          },
+        },
+      }), 'utf8');
+
+      loadCatalogFromRef({ refDir: dir, outFile, writeOutput: true });
+      const diskRaw = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+
+      const save19 = makeSampleSave({
+        heroes: [
+          {
+            id: 'h_gen', name: 'MarinaSilva', job: 'Genetic', classKey: 'Merchant|B|third', role: 'dps', baseLevel: 175,
+            skillPoints: 30,
+            stats: { str: 130, agi: 6, vit: 130, int: 92, dex: 5, luk: 130 },
+            equip: {
+              armor: { uid: 'gen_ar', aegis: 'Green_Operation_Coat_Cobica', slot: 'armor', refine: 20, awaken: 10, slots: 2, cards: ['Poring_Card', 'Poring_Card'], identified: true },
+              shoes: { uid: 'gen_sh', aegis: 'Tidal_Shoes_Virtude', slot: 'shoes', refine: 15, awaken: 8, slots: 2, cards: ['Sohee_Card'], identified: true },
+            },
+            loadout: {
+              cores: ['GN_SUMMONPLANT', 'GN_CARTCANNON', 'GN_CARTTORNADO'],
+              supports: ['GN_HELLPLANT', 'GN_MERCHMASTERY'],
+              passives: ['GN_CHEMMASTERY', 'GN_PLANTMASTERY', 'GN_CALLHOMUN'],
+              levels: { GN_SUMMONPLANT: 5, GN_CARTCANNON: 5, GN_CARTTORNADO: 5, GN_CHEMMASTERY: 10, GN_PLANTMASTERY: 10, GN_CALLHOMUN: 5 },
+              companion: { homun: { species: 'bayeri', pratos: { bayeri: { Clover: 70 }, eleanor: { Meat: 70 } } } },
+            },
+          },
+          {
+            id: 'h_ab', name: 'Jesus', job: 'Arch Bishop', classKey: 'Acolyte|A|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 4, vit: 130, int: 130, dex: 130, luk: 92 },
+            equip: {
+              armor: { uid: 'ab_ar', aegis: 'Robe_Of_Affection_Cobica', slot: 'armor', refine: 18, awaken: 8, identified: true },
+              garment: { uid: 'ab_ga', aegis: 'Ulfhedinn_Virtude', slot: 'garment', refine: 18, awaken: 10, identified: true },
+              headLow: { uid: 'ab_hl', aegis: 'Hyegun_Hat_Virtude', slot: 'headLow', refine: 15, awaken: 0, identified: true },
+            },
+          },
+          {
+            id: 'h_min', name: 'BuffOPai', job: 'Minstrel', classKey: 'Archer|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 4, agi: 130, vit: 8, int: 130, dex: 130, luk: 92 },
+            loadout: {
+              cores: [], supports: ['MI_TALENT', 'MI_WINDWALK_MI'], passives: [],
+              levels: { MI_TALENT: 5, MI_WINDWALK_MI: 5, CG_MARIONETTE: 5 },
+            },
+            equip: {},
+          },
+          {
+            id: 'h_sr', name: 'KarateKid', job: 'Soul Reaper', classKey: 'Taekwon|B|third', role: 'support', baseLevel: 175,
+            stats: { str: 8, agi: 130, vit: 10, int: 130, dex: 130, luk: 91 },
+            equip: {},
+          },
+        ],
+        inventory: [
+          { uid: 'bag_prud', aegis: 'Supplement_Part_Agi_Virtude', slot: 'shoes', refine: 20, awaken: 0, slots: 2, cards: [], identified: true },
+          { uid: 'bag_judg', aegis: 'Robe_Of_Judgement', slot: 'armor', refine: 20, awaken: 9, identified: true },
+          { uid: 'bag_shawl', aegis: 'Shawl_Of_Affection', slot: 'garment', refine: 20, awaken: 9, identified: true },
+          { uid: 'bag_ati', aegis: 'Ati_Atihan_Hat__Virtude', slot: 'headLow', refine: 20, awaken: 9, identified: true },
+          { uid: 'card_ol', aegis: 'Orc_Load_Card', kind: 'card', slot: 'armor', identified: true },
+          { uid: 'card_am', aegis: 'AngerMoonlight_Card', kind: 'card', slot: 'armor', identified: true },
+          { uid: 'card_ed1', aegis: 'Eddga_Card', kind: 'card', slot: 'shoes', identified: true },
+          { uid: 'card_ed2', aegis: 'Eddga_Card', kind: 'card', slot: 'shoes', identified: true },
+        ],
+      });
+
+      const { dbg } = createOptimizerSandbox(save19);
+      dbg.setNormalizedLocalCatalog(diskRaw);
+      const sim = dbg.buildDetailedSimulationReport(save19, { mode: 'wb_freya', force: true });
+      const payload = dbg.buildOfficialBuilderPayload(save19, sim);
+      const plain = (x) => JSON.parse(JSON.stringify(x));
+
+      // 1) buffPotency gear beats defensive robes on Arch Bishop
+      const abSwaps = sim.items.filter((x) => x.heroId === 'h_ab');
+      assert.ok(abSwaps.some((x) => x.slotKey === 'armor' && x.toItemId === 'Robe_Of_Judgement'), 'AB must swap to Robe_Of_Judgement (buffPotency 17)');
+      assert.ok(abSwaps.some((x) => x.slotKey === 'garment' && x.toItemId === 'Shawl_Of_Affection'), 'AB must swap to Shawl_Of_Affection (buffPotency 17)');
+      assert.ok(abSwaps.some((x) => x.slotKey === 'headLow' && x.toItemId === 'Ati_Atihan_Hat__Virtude'), 'AB must swap to Ati_Atihan_Hat__Virtude (buffPotency 10)');
+
+      // 2) Team-DPS ranking (with squared crit E*E) prefers Supplement_Part_Agi_Virtude +20 over Tidal_Shoes_Virtude +15 ★8
+      assert.ok(sim.items.some((x) => x.heroId === 'h_gen' && x.slotKey === 'shoes' && x.toItemId === 'Supplement_Part_Agi_Virtude'), 'Genetic must swap to Supplement_Part_Agi_Virtude +20');
+
+      // 3) Skill optimizer chooses GN_BOSSMASTERY_GN + GN_CARTCANNON[0] on Genetic and CG_MARIONETTE on Minstrel
+      const genSp = sim.skillPlan.h_gen;
+      assert.ok(genSp && genSp.passives.includes('GN_BOSSMASTERY_GN'), 'Genetic skill plan must pick GN_BOSSMASTERY_GN');
+      assert.strictEqual(genSp.cores[0], 'GN_CARTCANNON', 'Genetic must place GN_CARTCANNON at core[0]');
+      assert.ok(genSp.learn.some((l) => l.skillId === 'GN_BOSSMASTERY_GN' && l.toLv > 0), 'Genetic must recommend learning GN_BOSSMASTERY_GN');
+      const minSp = sim.skillPlan.h_min;
+      assert.ok(minSp && minSp.supports.includes('CG_MARIONETTE') && !minSp.supports.includes('MI_WINDWALK_MI'), 'Minstrel must pick CG_MARIONETTE over MI_WINDWALK_MI');
+
+      // 4) Homunculus optimizer switches bayeri -> eleanor (Lv 230) on WB
+      assert.strictEqual(sim.companionPlan.h_gen.toSpecies, 'eleanor');
+      assert.strictEqual(sim.companionPlan.h_gen.level, 230);
+
+      // 5) Card optimizer upgrades Poring_Card -> Orc_Load_Card / AngerMoonlight_Card and Sohee_Card -> Eddga_Card
+      const genArmorCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.armor;
+      const genShoesCards = sim.cardPlan.byHeroSlot.h_gen && sim.cardPlan.byHeroSlot.h_gen.shoes;
+      assert.ok(Array.isArray(genArmorCards) && genArmorCards.includes('Orc_Load_Card') && genArmorCards.includes('AngerMoonlight_Card'), `Expected Orc_Load_Card + AngerMoonlight_Card on armor, got ${JSON.stringify(genArmorCards)}`);
+      assert.ok(Array.isArray(genShoesCards) && genShoesCards.includes('Eddga_Card'), `Expected Eddga_Card on shoes, got ${JSON.stringify(genShoesCards)}`);
+
+      // Builder #z reflects ALL 5 upgrades
+      const genB = payload.b.find((h) => h.c === 'Merchant|B|third');
+      assert.ok(genB && genB.o && genB.o.c[0] === 'GN_CARTCANNON' && genB.o.p.includes('GN_BOSSMASTERY_GN'));
+      assert.ok(genB.k.some((pair) => pair[0] === 'GN_BOSSMASTERY_GN' && pair[1] > 0));
+      assert.deepStrictEqual(plain(genB.y), { h: ['eleanor', 230] });
+      const genBShoes = genB.e.find((it) => it[0] === 'shoes');
+      assert.ok(genBShoes && genBShoes[1] === 'Supplement_Part_Agi_Virtude' && genBShoes[4].includes('Eddga_Card'));
+      assert.ok(sim.dps.after.modeDps > sim.dps.before.modeDps * 1.5, `Expected massive DPS jump from all 5 fixes (${sim.dps.before.modeDps} -> ${sim.dps.after.modeDps})`);
+
+      passed++;
+      console.log('PASS 19: v1.1.6 (buffPotency fix, team-DPS equip ranking, skills/homun/cards optimizers & Builder #z) verified');
+    } finally {
+      removeDirRecursive(dir);
+    }
+  }
+
   return Promise.all(awaitPromises).then(() => {
-    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/18`);
+    console.log(`\nALL CATALOG TESTS PASSED: ${passed}/19`);
   });
 }
 
