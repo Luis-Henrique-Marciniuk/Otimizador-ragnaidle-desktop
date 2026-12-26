@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RagnaIdle — Otimizador Local
 // @namespace    ragnaidle-otimizador
-// @version      1.0.8
+// @version      1.0.9
 // @description  Otimizador 100% local para RagnaIdle (read-only save v3, indice incremental de inventory, BALANCE_CONFIG 10 slots + par acc1/acc2, simulador de quartetos 4/16, Fila de Aprovacao atomica com Auto-equipar opt-in e detectSchemaDrift). Sem telemetria e sem servidores externos.
 // @match        https://www.ragnaidle.com.br/play*
 // @grant        none
@@ -33,7 +33,7 @@
   }
 
   // ------------------------------------------------------------ Core Constants
-  const VERSION = '1.0.8';
+  const VERSION = '1.0.9';
   const LEGACY_AUTO = false; // MUST remain false by default: never runs automatically on load.
   const SAVE_PREFIX = 'idle-ragnarok-save-v3::';
   const HOST_SOURCE = 'rio';
@@ -898,25 +898,56 @@
     return m === 'wb' || m === 'wb_freya' || m === 'wb_morroc' || m === 'guild_boss';
   }
 
-  function getActiveContentBossProfile(mode) {
+  function getActiveContentBossProfile(mode, targetNumOpt) {
     const m = String(mode || '').toLowerCase();
-    if (m === 'wb_freya') return Object.assign({}, BOSS_PROFILES.wb_freya);
-    if (m === 'wb_morroc') return Object.assign({}, BOSS_PROFILES.wb_morroc);
-    if (m === 'guild_boss') {
+    let base = null;
+    if (m === 'wb_freya') base = Object.assign({}, BOSS_PROFILES.wb_freya);
+    else if (m === 'wb_morroc') base = Object.assign({}, BOSS_PROFILES.wb_morroc);
+    else if (m === 'guild_boss') {
       const liveGb = STATE && STATE.liveContentState && STATE.liveContentState.guildBoss;
       const fallbackTypeId = (liveGb && liveGb.typeId && GUILD_BOSS_TYPES[liveGb.typeId])
         ? liveGb.typeId
         : GUILD_BOSS_TYPE_ORDER[new Date().getUTCDate() % GUILD_BOSS_TYPE_ORDER.length];
       const baseType = GUILD_BOSS_TYPES[fallbackTypeId] || GUILD_BOSS_TYPES.gb_fire_brute;
-      return liveGb && liveGb.namePt
+      base = liveGb && liveGb.namePt
         ? Object.assign({}, BOSS_PROFILES.guild_boss, baseType, liveGb)
         : Object.assign({}, BOSS_PROFILES.guild_boss, baseType, { detectionMode: 'pending_detection', source: 'preset' });
-    }
-    if (m === 'wb') {
+    } else if (m === 'wb') {
       const activeWb = (STATE && STATE.liveContentState && STATE.liveContentState.activeWorldBoss) || 'wb_morroc';
-      return Object.assign({}, BOSS_PROFILES[activeWb] || BOSS_PROFILES.wb_morroc);
+      base = Object.assign({}, BOSS_PROFILES[activeWb] || BOSS_PROFILES.wb_morroc);
     }
-    return null;
+
+    const catTarget = resolveCatalogTargetProfile(m, targetNumOpt !== undefined ? targetNumOpt : getTarget());
+    if (catTarget) {
+      if (!base) {
+        return Object.assign({}, catTarget, {
+          namePt: catTarget.name,
+          nameEn: catTarget.name,
+          raceKeys: catTarget.race ? [`raca_${catTarget.race}`] : [],
+          sizeKeys: catTarget.size ? [`tam_${catTarget.size}`] : [],
+          weakKeys: catTarget.weakKeys || [],
+          resistKeys: catTarget.resistKeys || [],
+        });
+      }
+      const overlaid = Object.assign({}, base, {
+        hp: catTarget.hp || base.hp,
+        def: catTarget.def !== undefined ? catTarget.def : base.def,
+        mdef: catTarget.mdef !== undefined ? catTarget.mdef : base.mdef,
+        element: catTarget.element || base.element,
+        race: catTarget.race || base.race,
+        size: catTarget.size || base.size,
+        catalogSource: 'normalized_catalog',
+        catalogTargetId: catTarget.id,
+      });
+      if (catTarget.race && (!Array.isArray(overlaid.raceKeys) || overlaid.raceKeys.length === 0)) {
+        overlaid.raceKeys = [`raca_${catTarget.race}`];
+      }
+      if (catTarget.size && (!Array.isArray(overlaid.sizeKeys) || overlaid.sizeKeys.length === 0)) {
+        overlaid.sizeKeys = [`tam_${catTarget.size}`];
+      }
+      return overlaid;
+    }
+    return base;
   }
 
   const FORMULA_PROVENANCE = BALANCE_CONFIG.formulaProvenance;
@@ -2031,11 +2062,22 @@
 
   function getCardTargetSlotGroup(cardItem) {
     if (!cardItem || typeof cardItem !== 'object') return '';
+    // 1) Authoritative normalized local catalog (src/catalog/ / ref/)
+    const catCards = STATE && STATE.normalizedCatalog && STATE.normalizedCatalog.cardsById;
+    if (catCards) {
+      const rec = lookupCatalogRecord(catCards, [cardItem.id, cardItem.aegis, cardItem.defId, cardItem.itemId, cardItem.name]);
+      if (rec && rec.slotGroup) {
+        const grp = normalizeCardSlotGroup(rec.slotGroup);
+        if (grp) return grp;
+      }
+    }
+    // 2) Explicit metadata on the card item itself
     const metaKeys = ['slot', 'equipSlot', 'targetSlot', 'compoundOn', 'location'];
     for (let i = 0; i < metaKeys.length; i++) {
       const grp = normalizeCardSlotGroup(cardItem[metaKeys[i]]);
       if (grp) return grp;
     }
+    // 3) Inline fallback table
     const rawName = String(cardItem.aegis || cardItem.defId || cardItem.itemId || cardItem.name || '').trim().toLowerCase();
     if (rawName && Object.prototype.hasOwnProperty.call(CARD_SLOT_CATALOG, rawName)) {
       return CARD_SLOT_CATALOG[rawName];
@@ -2686,9 +2728,8 @@
         mod = await loaderFnOpt(url);
       } else {
         if (window.location.origin !== GAME_ORIGIN) return null;
-        // Dynamic import strictly restricted to same-origin /assets/jogo-*.js
-        const dynImport = new Function('u', 'return import(u)');
-        mod = await dynImport(url);
+        // Native dynamic import strictly restricted to same-origin /assets/jogo-*.js
+        mod = await import(url);
       }
       if (mod && typeof mod === 'object') {
         STATE.gameModuleCache = { url, mod, loadedAt: Date.now() };
@@ -2829,12 +2870,34 @@
     }
   }
 
+  function normalizeCatalogLookupKey(raw) {
+    return String(raw === undefined || raw === null ? '' : raw)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+  }
+
+  function lookupCatalogRecord(byIdMap, candidates) {
+    if (!byIdMap || typeof byIdMap !== 'object' || !Array.isArray(candidates)) return null;
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (c === undefined || c === null) continue;
+      const lower = String(c).trim().toLowerCase();
+      if (lower && Object.prototype.hasOwnProperty.call(byIdMap, lower)) return byIdMap[lower];
+      const slug = normalizeCatalogLookupKey(c);
+      if (slug && Object.prototype.hasOwnProperty.call(byIdMap, slug)) return byIdMap[slug];
+    }
+    return null;
+  }
+
   function validateMonsterDummyCatalog(rawOl) {
     const warnings = [];
     const entries = [];
+    const byId = {};
     let skippedCount = 0;
     if (!rawOl || typeof rawOl !== 'object') {
-      return { validCount: 0, skippedCount: 0, warnings: ['monster_catalog_missing'], entries };
+      return { validCount: 0, skippedCount: 0, warnings: ['monster_catalog_missing'], entries, byId };
     }
     const list = Array.isArray(rawOl) ? rawOl : Object.keys(rawOl).map((k) => Object.assign({ _key: k }, rawOl[k] && typeof rawOl[k] === 'object' ? rawOl[k] : null));
     for (let i = 0; i < list.length; i++) {
@@ -2844,51 +2907,491 @@
         warnings.push(`ol_entry_null_${i}`);
         continue;
       }
-      const id = e.id || e.aegis || e._key || '';
+      const id = String(e.id || e.aegis || e._key || '').trim();
       const hp = Number(e.hp);
       if (!id || !Number.isFinite(hp) || hp <= 0) {
         skippedCount++;
         warnings.push(`ol_entry_malformed_${String(id || i)}`);
         continue;
       }
-      entries.push({
-        id: String(id),
+      const floorNum = e.floor !== undefined && e.floor !== null && Number.isFinite(Number(e.floor)) && Number(e.floor) > 0
+        ? Math.round(Number(e.floor))
+        : null;
+      const rec = {
+        id,
         name: String(e.name || id),
         hp,
-        def: Number.isFinite(Number(e.def)) ? Number(e.def) : 0,
-        mdef: Number.isFinite(Number(e.mdef)) ? Number(e.mdef) : 0,
+        def: Number.isFinite(Number(e.def)) ? Math.max(0, Number(e.def)) : 0,
+        mdef: Number.isFinite(Number(e.mdef)) ? Math.max(0, Number(e.mdef)) : 0,
+        atk: Number.isFinite(Number(e.atk)) ? Math.max(0, Number(e.atk)) : 0,
+        matk: Number.isFinite(Number(e.matk)) ? Math.max(0, Number(e.matk)) : 0,
         element: String(e.element || 'neutral').toLowerCase(),
         race: String(e.race || 'formless').toLowerCase(),
         size: String(e.size || 'medium').toLowerCase(),
-      });
+        isBoss: e.isBoss === true || e.boss === true || String(e.tier || '').toLowerCase() === 'boss' || String(e.kind || '').toLowerCase() === 'boss',
+        floor: floorNum,
+        mode: String(e.mode || '').trim().toLowerCase(),
+        tags: Array.isArray(e.tags) ? e.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [],
+      };
+      entries.push(rec);
+      const lower = rec.id.toLowerCase();
+      const slug = normalizeCatalogLookupKey(rec.id);
+      if (lower && !byId[lower]) byId[lower] = rec;
+      if (slug && !byId[slug]) byId[slug] = rec;
+      const nSlug = normalizeCatalogLookupKey(rec.name);
+      if (nSlug && !byId[nSlug]) byId[nSlug] = rec;
     }
-    return { validCount: entries.length, skippedCount, warnings: warnings.slice(0, 20), entries };
+    return { validCount: entries.length, skippedCount, warnings: warnings.slice(0, 20), entries, byId };
   }
 
-  function evaluateLocalCatalogStatus(save, esmModOpt) {
+  function normalizeLocalCatalogBundle(rawBundle) {
+    if (!rawBundle || typeof rawBundle !== 'object') return null;
+    const srcDomains = (rawBundle.domains && typeof rawBundle.domains === 'object') ? rawBundle.domains : rawBundle;
+    const pickRaw = (v) => (v && typeof v === 'object' && Array.isArray(v.entries) ? v.entries : v);
+
+    const monsters = validateMonsterDummyCatalog(pickRaw(srcDomains.monsters || srcDomains.dummies || srcDomains.Ol || srcDomains.ol));
+
+    const indexById = (rec, byId, keys) => {
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (!k) continue;
+        const low = String(k).trim().toLowerCase();
+        const sl = normalizeCatalogLookupKey(k);
+        if (low && !Object.prototype.hasOwnProperty.call(byId, low)) byId[low] = rec;
+        if (sl && !Object.prototype.hasOwnProperty.call(byId, sl)) byId[sl] = rec;
+      }
+    };
+
+    const sanitizeStats = (stObj) => {
+      const out = {};
+      if (!stObj || typeof stObj !== 'object' || Array.isArray(stObj)) return out;
+      const ks = Object.keys(stObj);
+      for (let i = 0; i < ks.length; i++) {
+        const n = Number(stObj[ks[i]]);
+        if (Number.isFinite(n)) out[String(ks[i]).trim().toLowerCase()] = n;
+      }
+      return out;
+    };
+
+    // Items
+    const itemsRaw = pickRaw(srcDomains.items || srcDomains.itemCatalog);
+    const itemsEntries = [];
+    const itemsById = {};
+    let itemsSkipped = 0;
+    const itemsWarnings = [];
+    if (itemsRaw && typeof itemsRaw === 'object') {
+      const arr = Array.isArray(itemsRaw)
+        ? itemsRaw
+        : Object.keys(itemsRaw).map((k) => (isPlainObject(itemsRaw[k]) ? Object.assign({ _key: k }, itemsRaw[k]) : itemsRaw[k]));
+      for (let i = 0; i < arr.length; i++) {
+        const e = arr[i];
+        if (!isPlainObject(e)) { itemsSkipped++; continue; }
+        const id = String(e.id || e.aegis || e.defId || e._key || '').trim();
+        if (!id) { itemsSkipped++; continue; }
+        const rawSlot = e.slot || e.equipSlot || e.slotType || e.wearSlot || e.part || e.position || '';
+        const slot = normalizeSlotName(rawSlot) || (/(accessory|acessorio|ring|anel)/i.test(String(rawSlot)) ? 'acc1' : '');
+        const rawKind = String(e.kind || e.type || e.category || 'equip').trim().toLowerCase();
+        const kind = /(card|carta)/.test(rawKind) ? 'card' : (/(gem|gema|rune|runa|jewel|orb)/.test(rawKind) ? 'gem' : (/(material|mat|consum|potion|etc|misc)/.test(rawKind) ? 'material' : 'equip'));
+        const rec = {
+          id,
+          aegis: String(e.aegis || id).trim(),
+          name: String(e.name || e.aegis || id).trim(),
+          kind,
+          slot,
+          refineable: e.refineable !== false,
+          maxCards: Number.isFinite(Number(e.maxCards)) ? Math.max(0, Math.round(Number(e.maxCards))) : 0,
+          maxGems: Number.isFinite(Number(e.maxGems)) ? Math.max(0, Math.round(Number(e.maxGems))) : 0,
+          stats: sanitizeStats(e.stats || e.affixes || e.bonuses),
+        };
+        itemsEntries.push(rec);
+        indexById(rec, itemsById, [rec.id, rec.aegis, rec.name, e.defId]);
+      }
+    } else {
+      itemsWarnings.push('item_catalog_missing');
+    }
+
+    // Cards
+    const cardsRaw = pickRaw(srcDomains.cards || srcDomains.cardCatalog);
+    const cardsEntries = [];
+    const cardsById = {};
+    let cardsSkipped = 0;
+    const cardsWarnings = [];
+    if (cardsRaw && typeof cardsRaw === 'object') {
+      const arr = Array.isArray(cardsRaw)
+        ? cardsRaw
+        : Object.keys(cardsRaw).map((k) => (isPlainObject(cardsRaw[k]) ? Object.assign({ _key: k }, cardsRaw[k]) : cardsRaw[k]));
+      for (let i = 0; i < arr.length; i++) {
+        const e = arr[i];
+        if (!isPlainObject(e)) { cardsSkipped++; continue; }
+        const id = String(e.id || e.aegis || e.defId || e._key || '').trim();
+        const slotGroup = normalizeCardSlotGroup(e.slotGroup || e.slot || e.equipSlot || e.targetSlot || e.compoundOn || e.location || '');
+        if (!id || !slotGroup) { cardsSkipped++; continue; }
+        const rec = {
+          id,
+          aegis: String(e.aegis || id).trim(),
+          name: String(e.name || e.aegis || id).trim(),
+          slotGroup,
+          stats: sanitizeStats(e.stats || e.affixes || e.bonuses),
+          tags: Array.isArray(e.tags) ? e.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : [],
+        };
+        cardsEntries.push(rec);
+        indexById(rec, cardsById, [rec.id, rec.aegis, rec.name, e.defId]);
+      }
+    } else {
+      cardsWarnings.push('card_catalog_missing');
+    }
+
+    // Skills
+    const skillsRaw = pickRaw(srcDomains.skills || srcDomains.skillCatalog);
+    const skillsEntries = [];
+    const skillsById = {};
+    let skillsSkipped = 0;
+    if (skillsRaw && typeof skillsRaw === 'object') {
+      const arr = Array.isArray(skillsRaw)
+        ? skillsRaw
+        : Object.keys(skillsRaw).map((k) => (isPlainObject(skillsRaw[k]) ? Object.assign({ _key: k }, skillsRaw[k]) : skillsRaw[k]));
+      for (let i = 0; i < arr.length; i++) {
+        const e = arr[i];
+        if (!isPlainObject(e)) { skillsSkipped++; continue; }
+        const id = String(e.id || e.aegis || e._key || '').trim();
+        if (!id) { skillsSkipped++; continue; }
+        const roleRaw = String(e.roleHint || e.role || '').trim().toLowerCase();
+        const rec = {
+          id,
+          name: String(e.name || id).trim(),
+          classId: String(e.classId || e.job || '').trim().toLowerCase(),
+          roleHint: (roleRaw === 'dps' || roleRaw === 'tank' || roleRaw === 'support') ? roleRaw : '',
+          damageType: (String(e.damageType || '').toLowerCase() === 'magic') ? 'magic' : 'physical',
+          maxLevel: Number.isFinite(Number(e.maxLevel)) ? Math.max(1, Math.round(Number(e.maxLevel))) : 10,
+          multiplier: Number.isFinite(Number(e.multiplier)) ? Math.max(0, Number(e.multiplier)) : 1,
+          isPartyBuff: e.isPartyBuff === true || e.partyBuff === true,
+          isHeal: e.isHeal === true || e.heal === true,
+        };
+        skillsEntries.push(rec);
+        indexById(rec, skillsById, [rec.id, rec.name, e.aegis]);
+      }
+    }
+
+    // Gem ranges
+    const gemsRaw = pickRaw(srcDomains.gemRanges || srcDomains.gems || srcDomains.gemCatalog);
+    const gemRangesEntries = [];
+    const gemRangesByStat = {};
+    let gemsSkipped = 0;
+    if (gemsRaw && typeof gemsRaw === 'object') {
+      const arr = Array.isArray(gemsRaw)
+        ? gemsRaw
+        : Object.keys(gemsRaw).map((k) => (isPlainObject(gemsRaw[k]) ? Object.assign({ _key: k }, gemsRaw[k]) : gemsRaw[k]));
+      for (let i = 0; i < arr.length; i++) {
+        const e = arr[i];
+        if (!isPlainObject(e)) { gemsSkipped++; continue; }
+        const stat = String(e.stat || e.key || e.id || e._key || '').trim().toLowerCase();
+        const minVal = Number(e.min !== undefined ? e.min : 0);
+        const maxVal = Number(e.max);
+        if (!stat || !Number.isFinite(minVal) || !Number.isFinite(maxVal) || maxVal <= 0 || minVal > maxVal) {
+          gemsSkipped++;
+          continue;
+        }
+        const rec = {
+          id: String(e.id || e._key || stat).trim(),
+          stat,
+          min: minVal,
+          max: maxVal,
+          tier: Number.isFinite(Number(e.tier)) ? Math.max(1, Math.round(Number(e.tier))) : 1,
+          unit: String(e.unit || 'flat').trim().toLowerCase(),
+        };
+        gemRangesEntries.push(rec);
+        indexById(rec, gemRangesByStat, [rec.stat, rec.id]);
+      }
+    }
+
+    const inReport = isPlainObject(rawBundle.report) ? rawBundle.report : {};
+    const truncatedFiles = Array.isArray(inReport.truncatedFiles) ? inReport.truncatedFiles.slice() : [];
+    const missingFiles = Array.isArray(inReport.missingFiles) ? inReport.missingFiles.slice() : [];
+
+    return {
+      source: String(rawBundle.source || 'ref_local'),
+      monsters,
+      monstersById: monsters.byId,
+      items: { validCount: itemsEntries.length, skippedCount: itemsSkipped, warnings: itemsWarnings, entries: itemsEntries },
+      itemsById,
+      cards: { validCount: cardsEntries.length, skippedCount: cardsSkipped, warnings: cardsWarnings, entries: cardsEntries },
+      cardsById,
+      skills: { validCount: skillsEntries.length, skippedCount: skillsSkipped, entries: skillsEntries },
+      skillsById,
+      gemRanges: { validCount: gemRangesEntries.length, skippedCount: gemsSkipped, entries: gemRangesEntries },
+      gemRangesByStat,
+      report: {
+        filesLoaded: Array.isArray(inReport.filesLoaded) ? inReport.filesLoaded.slice() : [],
+        missingFiles,
+        truncatedFiles,
+        warnings: Array.isArray(inReport.warnings) ? inReport.warnings.slice(0, 40) : [],
+      },
+    };
+  }
+
+  function setNormalizedLocalCatalog(rawBundle, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const fromHostSync = Boolean(o.fromHostSync);
+    const allowClear = o.allowClear === true;
+    const reject = (reason, truncatedCount) => {
+      STATE.lastCatalogSyncRejection = {
+        rejectedAt: new Date().toISOString(),
+        reason,
+        truncatedCount: Number(truncatedCount) || 0,
+      };
+      const curStatus = STATE.catalogStatus || evaluateLocalCatalogStatus(STATE.save, getCachedGameEsmModule(), STATE.normalizedCatalog);
+      return Object.assign({}, curStatus, { rejected: true, rejectionReason: reason });
+    };
+
+    if (rawBundle === null || rawBundle === undefined) {
+      if (allowClear && !fromHostSync) {
+        STATE.normalizedCatalog = null;
+        STATE.lastCatalogSyncRejection = null;
+        STATE.catalogStatus = evaluateLocalCatalogStatus(STATE.save, getCachedGameEsmModule(), null);
+        STATE.lastSimulation = null;
+        STATE.lastPlan = null;
+        STATE.lastContentMatrix = null;
+        scheduleRender();
+        return STATE.catalogStatus;
+      }
+      return reject('null_or_missing_payload', 0);
+    }
+
+    let parsedBundle = rawBundle;
+    if (typeof rawBundle === 'string') {
+      try {
+        parsedBundle = JSON.parse(rawBundle);
+      } catch (_) {
+        return reject('invalid_json_string', 1);
+      }
+    }
+
+    if (!isPlainObject(parsedBundle)) {
+      return reject('invalid_payload_type', 0);
+    }
+
+    const candidate = normalizeLocalCatalogBundle(parsedBundle);
+    if (!candidate) {
+      return reject('normalization_failed', 0);
+    }
+    const candidateStatus = evaluateLocalCatalogStatus(STATE.save, getCachedGameEsmModule(), candidate);
+    const hasAnyValid = (
+      candidate.items.validCount
+      + candidate.cards.validCount
+      + candidate.monsters.validCount
+      + candidate.skills.validCount
+      + candidate.gemRanges.validCount
+    ) > 0;
+    const truncatedCount = Array.isArray(candidate.report.truncatedFiles) ? candidate.report.truncatedFiles.length : 0;
+    const hasTruncated = truncatedCount > 0;
+    const hasPriorValid = !!(STATE.normalizedCatalog && STATE.catalogStatus && STATE.catalogStatus.partialSimulation === false);
+
+    if (
+      (fromHostSync && (!hasAnyValid || (hasTruncated && candidateStatus.partialSimulation)))
+      || (hasPriorValid && (!hasAnyValid || hasTruncated || candidateStatus.partialSimulation))
+    ) {
+      const reason = hasTruncated
+        ? 'truncated_payload'
+        : (!hasAnyValid ? 'empty_or_invalid_payload' : 'incomplete_payload');
+      return reject(reason, truncatedCount);
+    }
+
+    STATE.normalizedCatalog = candidate;
+    STATE.lastCatalogSyncRejection = null;
+    STATE.catalogStatus = candidateStatus;
+    STATE.lastSimulation = null;
+    STATE.lastPlan = null;
+    STATE.lastContentMatrix = null;
+    scheduleRender();
+    return STATE.catalogStatus;
+  }
+
+  function getNormalizedLocalCatalog() {
+    return STATE.normalizedCatalog;
+  }
+
+  function resolveCatalogTargetProfile(mode, targetNum) {
+    const cat = STATE && STATE.normalizedCatalog;
+    if (!cat || !cat.monsters || !Array.isArray(cat.monsters.entries) || cat.monsters.entries.length === 0) {
+      return null;
+    }
+    const entries = cat.monsters.entries;
+    const m = String(mode || '').toLowerCase();
+    const tNum = Math.max(1, Math.round(num(targetNum, 1)));
+
+    const elementWeakMap = {
+      fire: ['ele_water', 'ele_agua'],
+      water: ['ele_wind', 'ele_vento'],
+      earth: ['ele_fire', 'ele_fogo'],
+      wind: ['ele_earth', 'ele_terra'],
+      shadow: ['ele_holy', 'ele_sagrado'],
+      dark: ['ele_holy', 'ele_sagrado'],
+      undead: ['ele_fire', 'ele_holy', 'ele_fogo', 'ele_sagrado'],
+      holy: ['ele_shadow', 'ele_dark', 'ele_sombrio'],
+    };
+
+    const buildMitigation = (targetObj) => {
+      const def = Math.max(0, num(targetObj.def, 0));
+      const mdef = Math.max(0, num(targetObj.mdef, 0));
+      // RO-inspired smooth mitigation factor capped safely for simulation
+      const defMitigation = Math.max(0.35, Math.min(1.0, 1 - (def / (def + 650))));
+      const mdefMitigation = Math.max(0.35, Math.min(1.0, 1 - (mdef / (mdef + 550))));
+      return { defMitigation, mdefMitigation };
+    };
+
+    if (m === 'torre') {
+      const torreEntries = entries.filter((e) => e.mode === 'torre' || (e.tags && e.tags.indexOf('torre') >= 0) || e.floor !== null);
+      const pool = torreEntries.length > 0 ? torreEntries : entries;
+      const pickClosest = (subset) => {
+        if (!subset.length) return null;
+        let best = subset[0];
+        let bestDist = best.floor !== null ? Math.abs(best.floor - tNum) : 9999;
+        for (let i = 1; i < subset.length; i++) {
+          const cur = subset[i];
+          const d = cur.floor !== null ? Math.abs(cur.floor - tNum) : 9999;
+          if (d < bestDist) {
+            best = cur;
+            bestDist = d;
+          }
+        }
+        return best;
+      };
+      const bossTarget = pickClosest(pool.filter((e) => e.isBoss));
+      const areaTarget = pickClosest(pool.filter((e) => !e.isBoss));
+      const primary = bossTarget || areaTarget;
+      if (!primary) return null;
+      const mit = buildMitigation(primary);
+      return {
+        source: 'normalized_catalog',
+        id: primary.id,
+        name: primary.name,
+        floor: primary.floor !== null ? primary.floor : tNum,
+        hp: primary.hp,
+        def: primary.def,
+        mdef: primary.mdef,
+        element: primary.element,
+        race: primary.race,
+        size: primary.size,
+        areaTarget,
+        bossTarget,
+        weakKeys: elementWeakMap[primary.element] || [],
+        resistKeys: primary.element && primary.element !== 'neutral' ? [`ele_${primary.element}`] : [],
+        defMitigation: mit.defMitigation,
+        mdefMitigation: mit.mdefMitigation,
+        harmonicWeight: (areaTarget && bossTarget) ? 0.5 : 0,
+      };
+    }
+
+    const matchTokens = m === 'wb_freya'
+      ? ['freya']
+      : (m === 'wb_morroc' ? ['morroc'] : (m === 'guild_boss' ? ['guild', 'cla', 'boss'] : (m === 'abismo' ? ['abismo', 'abyss', 'ifrit', 'faceworm', 'detardeurus', 'morroc'] : [m])));
+    let matched = entries.find((e) => e.mode === m || (e.tags && e.tags.indexOf(m) >= 0));
+    if (!matched) {
+      matched = entries.find((e) => {
+        const hay = `${e.id} ${e.name}`.toLowerCase();
+        return matchTokens.some((tok) => tok && hay.indexOf(tok) >= 0);
+      });
+    }
+    if (!matched) return null;
+    const mit = buildMitigation(matched);
+    return {
+      source: 'normalized_catalog',
+      id: matched.id,
+      name: matched.name,
+      hp: matched.hp,
+      def: matched.def,
+      mdef: matched.mdef,
+      element: matched.element,
+      race: matched.race,
+      size: matched.size,
+      areaTarget: null,
+      bossTarget: matched,
+      weakKeys: elementWeakMap[matched.element] || [],
+      resistKeys: matched.element && matched.element !== 'neutral' ? [`ele_${matched.element}`] : [],
+      defMitigation: mit.defMitigation,
+      mdefMitigation: mit.mdefMitigation,
+      harmonicWeight: 0,
+    };
+  }
+
+  function evaluateLocalCatalogStatus(save, esmModOpt, normalizedCatOpt) {
     const mod = esmModOpt || getCachedGameEsmModule();
+    const normCat = normalizedCatOpt !== undefined ? normalizedCatOpt : (STATE && STATE.normalizedCatalog ? STATE.normalizedCatalog : null);
     const warnings = [];
-    const hasModItems = !!(mod && (isPlainObject(mod.itemCatalog) || isPlainObject(mod.items) || Array.isArray(mod.items)));
-    const hasModCards = !!(mod && (isPlainObject(mod.cardCatalog) || isPlainObject(mod.cards) || Array.isArray(mod.cards)));
+
+    const countObjOrArr = (val) => (Array.isArray(val) ? val.length : (isPlainObject(val) ? Object.keys(val).length : 0));
+    const modItemCount = mod ? Math.max(countObjOrArr(mod.itemCatalog), countObjOrArr(mod.items)) : 0;
+    const modCardCount = mod ? Math.max(countObjOrArr(mod.cardCatalog), countObjOrArr(mod.cards)) : 0;
     const hasInlineCards = Object.keys(CARD_SLOT_CATALOG).length > 0;
     const rawOl = mod ? (mod.Ol || mod.monsterCatalog || mod.dummies || null) : null;
     const olRes = validateMonsterDummyCatalog(rawOl);
-    const hasLocalItemCatalog = hasModItems;
+
+    const normItemCount = normCat && normCat.items ? normCat.items.validCount : 0;
+    const normCardCount = normCat && normCat.cards ? normCat.cards.validCount : 0;
+    const normMonsterCount = normCat && normCat.monsters ? normCat.monsters.validCount : 0;
+    const normSkillCount = normCat && normCat.skills ? normCat.skills.validCount : 0;
+    const normGemCount = normCat && normCat.gemRanges ? normCat.gemRanges.validCount : 0;
+
+    const counts = {
+      items: Math.max(normItemCount, modItemCount),
+      cards: Math.max(normCardCount, modCardCount),
+      monsters: Math.max(normMonsterCount, olRes.validCount),
+      skills: normSkillCount,
+      gemRanges: normGemCount,
+    };
+    const skippedCounts = {
+      items: normCat && normCat.items ? normCat.items.skippedCount : 0,
+      cards: normCat && normCat.cards ? normCat.cards.skippedCount : 0,
+      monsters: (normCat && normCat.monsters ? normCat.monsters.skippedCount : 0) + olRes.skippedCount,
+      skills: normCat && normCat.skills ? normCat.skills.skippedCount : 0,
+      gemRanges: normCat && normCat.gemRanges ? normCat.gemRanges.skippedCount : 0,
+    };
+
+    const truncatedFiles = (normCat && normCat.report && Array.isArray(normCat.report.truncatedFiles))
+      ? normCat.report.truncatedFiles.slice()
+      : [];
+    const hasRequiredDomainTruncation = truncatedFiles.some((tf) => {
+      const dom = String((tf && tf.domain) || '').trim();
+      return !dom || dom === 'combined' || dom === 'items' || dom === 'cards' || dom === 'monsters';
+    });
+
+    const hasLocalItemCatalog = counts.items >= 1;
+    const hasModCards = modCardCount >= 1 || normCardCount >= 1;
     const hasLocalCardCatalog = hasModCards || hasInlineCards;
-    const hasMonsterCatalog = olRes.validCount > 0;
-    if (!hasLocalItemCatalog) warnings.push('item_catalog_absent');
-    if (!hasModCards) warnings.push('card_catalog_partial_local');
-    if (!hasMonsterCatalog) warnings.push('monster_catalog_absent');
-    if (olRes.skippedCount > 0) warnings.push(`monster_catalog_skipped:${olRes.skippedCount}`);
-    const partialSimulation = !hasLocalItemCatalog || !hasModCards || !hasMonsterCatalog;
+    const hasMonsterCatalog = counts.monsters >= 1;
+    const hasSkillsCatalog = counts.skills >= 1;
+    const hasGemRangesCatalog = counts.gemRanges >= 1;
+
+    const missingDomains = [];
+    if (!hasLocalItemCatalog) { missingDomains.push('items'); warnings.push('item_catalog_absent'); }
+    if (!hasModCards) { missingDomains.push('cards'); warnings.push('card_catalog_partial_local'); }
+    if (!hasMonsterCatalog) { missingDomains.push('monsters'); warnings.push('monster_catalog_absent'); }
+    if (!hasSkillsCatalog) missingDomains.push('skills');
+    if (!hasGemRangesCatalog) missingDomains.push('gemRanges');
+    if (skippedCounts.monsters > 0) warnings.push(`monster_catalog_skipped:${skippedCounts.monsters}`);
+    if (hasRequiredDomainTruncation) warnings.push('required_domain_truncated_json');
+
+    const partialSimulation = !hasLocalItemCatalog || !hasModCards || !hasMonsterCatalog || hasRequiredDomainTruncation;
+    const source = (normCat && (normItemCount > 0 || normCardCount > 0 || normMonsterCount > 0))
+      ? normCat.source
+      : (mod && (modItemCount > 0 || modCardCount > 0 || olRes.validCount > 0) ? 'esm_store' : 'none');
+
     return {
+      source,
       hasLocalItemCatalog,
       hasLocalCardCatalog,
       hasModCards,
+      hasInlineCards,
       hasMonsterCatalog,
+      hasSkillsCatalog,
+      hasGemRangesCatalog,
       partialSimulation,
+      counts,
+      skippedCounts,
+      missingDomains,
+      truncatedFiles,
       warnings,
-      monsterCatalogSummary: { validCount: olRes.validCount, skippedCount: olRes.skippedCount },
+      monsterCatalogSummary: { validCount: counts.monsters, skippedCount: skippedCounts.monsters },
       saveHasInventory: !!(save && (Array.isArray(save.inventory) || isPlainObject(save.inventory))),
     };
   }
@@ -2896,15 +3399,24 @@
   function renderPartialCatalogNotice() {
     const st = STATE.catalogStatus;
     if (!st || !st.partialSimulation) return '';
+    const truncCount = Array.isArray(st.truncatedFiles) ? st.truncatedFiles.length : 0;
+    const missingReq = (Array.isArray(st.missingDomains) ? st.missingDomains : []).filter((d) => d === 'items' || d === 'cards' || d === 'monsters');
+    const detailPt = truncCount > 0
+      ? `Arquivos truncados/invalidos detectados (${truncCount}). Corrija ref/ ou recarregue o catalogo.`
+      : (missingReq.length > 0
+        ? `Dominios pendentes: ${missingReq.join(', ')}. Usando metadados do save e regras locais ate completar.`
+        : 'Itens/cartas/monstros usam metadados do save e regras locais quando o catalogo completo esta ausente.');
+    const detailEn = truncCount > 0
+      ? `Truncated/invalid files detected (${truncCount}). Fix ref/ or reload the catalog.`
+      : (missingReq.length > 0
+        ? `Pending domains: ${missingReq.join(', ')}. Using save metadata and local rules until complete.`
+        : 'Items/cards/monsters use save metadata and local rules when the full catalog is missing.');
     return `<div class="rio-card" style="margin-bottom:7px;padding:6px 8px;border-color:rgba(240,168,60,0.55);background:rgba(68,46,16,0.34);">
       <div class="rio-row">
         <strong style="font-size:10.5px;color:#ffd486;">${L('Simulacao parcial (catalogo local ausente)', 'Partial simulation (local catalog missing)')}</strong>
         <span class="rio-badge warn">${L('Parcial', 'Partial')}</span>
       </div>
-      <div class="rio-sub" style="margin-top:2px;">${L(
-        'Itens/cartas/monstros usam metadados do save e regras locais quando o modulo do jogo nao expoe o catalogo completo.',
-        'Items/cards/monsters use save metadata and local rules when the game module does not expose the full catalog.'
-      )}</div>
+      <div class="rio-sub" style="margin-top:2px;">${L(detailPt, detailEn)}</div>
     </div>`;
   }
 
@@ -4081,6 +4593,8 @@
     lastCommittedPayload: null,
     lastStorageAudit: null,
     gameModuleCache: null,
+    normalizedCatalog: null,
+    lastCatalogSyncRejection: null,
     activeBazarUidSet: new Set(),
     catalogStatus: null,
     needsGameReloadHint: false,
@@ -4330,6 +4844,18 @@
 
   function inferItemSlotAndKind(item) {
     if (!item || typeof item !== 'object') return { category: 'other', slot: '', inferredFromAegis: false };
+    const catItems = STATE && STATE.normalizedCatalog && STATE.normalizedCatalog.itemsById;
+    if (catItems) {
+      const catRec = lookupCatalogRecord(catItems, [item.id, item.aegis, item.defId, item.itemId, item.name]);
+      if (catRec && (catRec.slot || catRec.kind)) {
+        return {
+          category: catRec.kind || (catRec.slot ? 'equip' : 'other'),
+          slot: catRec.slot || '',
+          inferredFromAegis: false,
+          fromCatalog: true,
+        };
+      }
+    }
     const explicitSlot = item.slot || item.equipSlot || item.slotType || item.equipType || item.wearSlot || item.part || item.position;
     if (explicitSlot) {
       const normExp = normalizeSlotName(explicitSlot);
@@ -5188,7 +5714,34 @@
     const loadout = parseLoadoutScale(hero);
     const asc = parseAscensionBonus(hero, saveOpt || STATE.save);
     const parsed = extractItemStatsAndConfidence(item);
-    const st = parsed.stats;
+    const st = Object.assign({}, parsed.stats);
+    const catItems = STATE && STATE.normalizedCatalog && STATE.normalizedCatalog.itemsById;
+    if (catItems) {
+      const catRec = lookupCatalogRecord(catItems, [item.id, item.aegis, item.defId, item.itemId, item.name]);
+      if (catRec && catRec.stats && typeof catRec.stats === 'object') {
+        Object.keys(catRec.stats).forEach((ck) => {
+          if (st[ck] === undefined) st[ck] = num(catRec.stats[ck], 0);
+        });
+      }
+    }
+    let gemRollQualityBonus = 0;
+    const catGemRanges = STATE && STATE.normalizedCatalog && STATE.normalizedCatalog.gemRangesByStat;
+    if (catGemRanges && Array.isArray(item.gems)) {
+      for (let gi = 0; gi < item.gems.length; gi++) {
+        const g = item.gems[gi];
+        if (!g || typeof g !== 'object') continue;
+        const gStats = isPlainObject(g.stats) ? g.stats : g;
+        Object.keys(gStats).forEach((gk) => {
+          const val = Number(gStats[gk]);
+          if (!Number.isFinite(val) || val <= 0) return;
+          const rng = lookupCatalogRecord(catGemRanges, [gk]);
+          if (rng && rng.max > rng.min) {
+            const pct = Math.max(0, Math.min(1, (val - rng.min) / (rng.max - rng.min)));
+            gemRollQualityBonus += pct * 6;
+          }
+        });
+      }
+    }
     const ref = getItemRefine(item);
     const awaken = getItemAwakening(item);
     const awakenMul = 1 + awaken * num(BALANCE_CONFIG.archetypes && BALANCE_CONFIG.archetypes.awakeningPerStar, 0.08);
@@ -5236,7 +5789,7 @@
     // Map-aware subtle scaling + Boss element/race/size profile matching (Freya vs. Morroc vs. Guild Boss)
     const mapStr = String(currentMap || '').toLowerCase();
     const mapSurvMul = /(torre|tower|abismo|abyss|pesadelo|nightmare|covil|lair)/.test(mapStr) ? 1.15 : 1.0;
-    const bossProfile = getActiveContentBossProfile(modeOpt || getMode());
+    const bossProfile = getActiveContentBossProfile(modeOpt || getMode(), getTarget());
     if (bossProfile) {
       const rKeys = Array.isArray(bossProfile.raceKeys) ? bossProfile.raceKeys : [];
       const sKeys = Array.isArray(bossProfile.sizeKeys) ? bossProfile.sizeKeys : [];
@@ -5259,7 +5812,8 @@
     let score = ((combat * loadout.combatMul * loadout.skillMul * presetCfg.combatWeight)
       + (survival * presetCfg.survivalWeight * mapSurvMul)
       + refBonus
-      + slotBonus) * awakenMul
+      + slotBonus
+      + gemRollQualityBonus) * awakenMul
       + (zenyPct * (num(rw.zenyBonus, 100) / 100) * presetCfg.zenyWeight)
       + (expPct * (num(rw.expBonus, 80) / 100) * presetCfg.expWeight)
       + (dropPct * (num(rw.dropBonus, 100) / 100) * presetCfg.dropWeight);
@@ -6359,6 +6913,9 @@
     const abyssDom = safeMode === 'abismo' ? scanAbyssDomVerdict() : { verdict: 'none' };
 
     let modeBonusMul = 1.0;
+    const catalogTarget = resolveCatalogTargetProfile(safeMode, targetCount);
+    let harmonicWeightUsed = 0;
+    let avgTargetMit = 1.0;
     if (isWbLikeMode(safeMode)) {
       modeBonusMul = wbModeBonusMul;
     } else if (safeMode === 'torre') {
@@ -6383,6 +6940,11 @@
       const role = normalizeRole(h.role);
       const bonusPct = Math.min(60, Math.max(0, num(bonusMap[h.heroId], 0)));
       let baseHeroDps = Math.max(0, num(h.burst, 0)) * (1 + bonusPct / 100);
+      if (catalogTarget) {
+        const tMit = h.damageType === 'magic' ? catalogTarget.mdefMitigation : catalogTarget.defMitigation;
+        baseHeroDps *= tMit;
+        avgTargetMit = i === 0 ? tMit : ((avgTargetMit * i + tMit) / (i + 1));
+      }
       if (abyssSpecialActive) {
         const isMagic = h.damageType === 'magic';
         if (abyssMapId === 'rudus_3') {
@@ -6430,7 +6992,17 @@
     let netPerHour = 0;
 
     if (safeMode === 'torre') {
-      threat = mCfg.baseFloorThreat + targetCount * mCfg.threatPerFloor;
+      if (catalogTarget && catalogTarget.areaTarget && catalogTarget.bossTarget && teamModeDps > 0) {
+        const areaHpFactor = Math.max(0.4, Math.min(2.5, catalogTarget.areaTarget.hp / Math.max(1, catalogTarget.bossTarget.hp)));
+        const areaDps = teamModeDps * (1 + Math.min(0.35, (1 / areaHpFactor) * 0.08));
+        const bossDps = teamModeDps * Math.max(0.55, Math.min(1.0, avgTargetMit));
+        teamModeDps = Math.round((2 * areaDps * bossDps) / Math.max(1, areaDps + bossDps));
+        harmonicWeightUsed = catalogTarget.harmonicWeight;
+      }
+      const catThreatScale = catalogTarget && catalogTarget.hp
+        ? Math.max(0.75, Math.min(2.5, Math.log10(Math.max(10, catalogTarget.hp)) / 5.0))
+        : 1.0;
+      threat = (mCfg.baseFloorThreat + targetCount * mCfg.threatPerFloor) * catThreatScale;
       const survMargin = (sumSurv * (hasTank ? 1.25 : 0.88) * (hasSupport ? 1.22 : 0.90)) / Math.max(1, threat);
       wipeRiskPct = Math.max(0, Math.min(99, (1.35 - survMargin) * 65));
       // DPS-first: rank by effective DPS/s first; survival_adaptive blends mitigation + wipe penalty
@@ -6510,6 +7082,10 @@
         abyssDifficulty: safeMode === 'abismo' ? abyssDiff : null,
         abyssSpecialActive,
         abyssRuleTag: abyssSpecialActive ? abyssMapCfg.specialRuleNamePt : null,
+        catalogTargetUsed: !!catalogTarget,
+        catalogTargetId: catalogTarget ? catalogTarget.id : null,
+        targetDefMitigation: Number(avgTargetMit.toFixed(3)),
+        harmonicWeightUsed,
         strategyPt: strategy.pt,
         strategyEn: strategy.en,
       },
@@ -7084,6 +7660,7 @@
       lastLiveSyncDiagnostics: STATE.lastLiveSyncDiagnostics,
       storageAudit: STATE.lastStorageAudit,
       catalogStatus: STATE.catalogStatus,
+      lastCatalogSyncRejection: STATE.lastCatalogSyncRejection,
       esmStoreLoaded: !!getCachedGameEsmModule(),
       bazarProtectedCount: STATE.activeBazarUidSet ? STATE.activeBazarUidSet.size : 0,
       modulesAffected: report.modulesAffected,
@@ -11777,6 +12354,8 @@
       setLang(data.lang, true);
     } else if (data.type === 'profile_config_sync' && data.config) {
       applyIncomingProfileConfig(data.config);
+    } else if (data.type === 'catalog_sync') {
+      setNormalizedLocalCatalog(data.catalog, { fromHostSync: true });
     } else if (data.type === 'focus_approval_queue') {
       STATE.panelOpen = true;
       STATE.activeTab = 'queue';
@@ -12063,6 +12642,11 @@
       validateMonsterDummyCatalog,
       evaluateLocalCatalogStatus,
       getCatalogStatus: () => STATE.catalogStatus,
+      normalizeLocalCatalogBundle,
+      setNormalizedLocalCatalog,
+      getNormalizedLocalCatalog,
+      getLastCatalogSyncRejection: () => STATE.lastCatalogSyncRejection,
+      resolveCatalogTargetProfile,
       ABYSS_GLOBAL_RULES,
       ABYSS_MAP_CATALOG,
       getAbyssMap,
